@@ -1,5 +1,16 @@
 # doorking-cloud-sdk
 
+> **Status: not approved for live sends.** This repository is now the `doorking-cloud` sidecar service. Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts`.
+>
+> Fix these before the first live send:
+>
+> - The check that only the intended gate is ticked and the click on Send happen in separate browser steps, so the page could change in between.
+> - A session slot is freed before its Chromium process has exited.
+> - `newContext`, `newPage`, `route` and dialog calls have no deadline and could hang.
+> - A field that is still being edited may not be saved before the next click.
+>
+> The usage below and in `docs/` and `docs7/` still describes the old client API, which has been removed.
+
 TypeScript SDK for automating **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`) via `playwright-core`. Supports credential login, Chrome CDP attach, multi-gate extraction, full CRUD, **Send Data**, **Receive Transactions**, live **Relay Control**, and all system configuration popups.
 
 ## Install
@@ -20,7 +31,7 @@ npm run build
 ## Quick Start
 
 ```ts
-import { DoorKingClient } from "doorking-cloud-sdk";
+import { DoorKingClient } from 'doorking-cloud-sdk';
 
 const client = await DoorKingClient.login({
   username: process.env.DK_USERNAME!,
@@ -52,7 +63,7 @@ try {
 Or attach to an already-logged-in Chrome window started with `--remote-debugging-port=9222`:
 
 ```ts
-const client = await DoorKingClient.connectOverCDP({ cdpUrl: "http://localhost:9222" });
+const client = await DoorKingClient.connectOverCDP({ cdpUrl: 'http://localhost:9222' });
 ```
 
 ### Local Login Smoke Test
@@ -69,7 +80,7 @@ npm run test:login
   ```bash
   npx playwright-core install chromium --with-deps
   ```
-  *(Or in Docker, use `mcr.microsoft.com/playwright:v1.50.0-noble`, or install system `chromium` and pass `executablePath: "/usr/bin/chromium"`.)*
+  _(Or in Docker, use `mcr.microsoft.com/playwright:v1.50.0-noble`, or install system `chromium` and pass `executablePath: "/usr/bin/chromium"`.)_
 - **Auto browser & container flags:** When `channel`/`executablePath` are omitted, `login()` auto-detects Playwright Chromium, system Chrome/Edge, and `/usr/bin/chromium*`. On Linux it automatically adds `--disable-dev-shm-usage` (prevents 64MB `/dev/shm` container crashes) and `--no-sandbox` / `--disable-setuid-sandbox` when running as `root` (override via `launchArgs`).
 - **Always clean up & run sequentially:** Wrap runs in `try { ... } finally { await client.logout().catch(() => {}); await client.close(); }` to avoid orphaned Chromium processes or stale DK Cloud sessions, avoid concurrent calls on one client (ASP.NET per-session lock), and call `waitForIdle(gateId)` between hardware operations.
 

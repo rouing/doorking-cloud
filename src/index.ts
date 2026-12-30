@@ -1,3 +1,108 @@
-export { DoorKingClient } from "./client.js";
-export { FIELD_LIMITS } from "./limits.js";
-export * from "./types.js";
+/**
+ * @module index
+ * Public exports for the DoorKing DK Cloud SDK package.
+ */
+
+export {
+  DoorKingSession,
+  type CreateContextOptions,
+  type LaunchBrowserOptions,
+  type LoginOnContextOptions,
+} from './sdk/session.ts';
+export { canonicalJson } from './sdk/canonical-json.ts';
+export {
+  PRODUCTION_PORTAL_CONTRACT,
+  assertPortalContractVerified,
+  type DeleteConfirmTexts,
+  type PortalContract,
+  type SendGridRowKey,
+  type VerifiedPortalContract,
+} from './sdk/portal-contract.ts';
+export {
+  DkCloudAuthError,
+  DkCloudBusyError,
+  DkCloudConflictError,
+  DkCloudError,
+  DkCloudIncompleteReadError,
+  DkCloudOperationError,
+  DkCloudSessionExpiredError,
+  DkCloudTimeoutError,
+  DkCloudTransportError,
+  DkCloudValidationError,
+  type DkCloudConflictOptions,
+  type DkCloudErrorOptions,
+  type DkCloudOperationErrorCode,
+} from './sdk/errors.ts';
+export { getEntrySystems, getStatistics, verifyGateBinding } from './sdk/entry-systems.ts';
+export {
+  addDirectoryDevice,
+  addResident,
+  addVendor,
+  deleteDirectoryDevice,
+  deleteResident,
+  deleteVendor,
+  exportResidentsCsv,
+  getDirectoryDevices,
+  getResidents,
+  getResidentSettings,
+  getVendors,
+  parseGridExtraDevices,
+  searchResidents,
+  updateDirectoryDevice,
+  updateResident,
+  updateResidentSettings,
+  updateVendor,
+} from './sdk/directory.ts';
+export {
+  allowUpload,
+  changePhoneOrMasterCode,
+  checkRelays,
+  exportTransactions,
+  getActiveSendSlots,
+  getAntiPassBack,
+  getAvailableSecurityLevels,
+  getChangeLog,
+  getDataCommHistory,
+  getDeviceAssociations,
+  getElevatorReferences,
+  getFacilityCodes,
+  getHolidaySchedule,
+  getHoldOpen,
+  getPreferences,
+  getRelayControl,
+  getRelayElevator,
+  getRelaysConfig,
+  getScheduledTransfers,
+  getSecurityLevel,
+  getServerMessages,
+  getSystemInfo,
+  getSystemMessage,
+  getTransactions,
+  resetLastTransactionAddress,
+  setRelayControl,
+  updateAntiPassBack,
+  updateDeviceAssociations,
+  updateElevatorReferences,
+  updateFacilityCodes,
+  updateHolidaySchedule,
+  updateHoldOpen,
+  updatePreferences,
+  updateRelayElevator,
+  updateRelays,
+  updateScheduledTransfers,
+  updateSecurityLevel,
+  updateSystemInfo,
+  updateSystemMessage,
+} from './sdk/configuration.ts';
+export {
+  classifySessionLogEntry,
+  executeCloudStep,
+  getSessionLog,
+  readFullProjection,
+  receiveTransactions,
+  sendData,
+  waitForIdle,
+  type ExecuteCloudStepOptions,
+  type SessionLogStatus,
+} from './sdk/transfer.ts';
+export * from './sdk/types.ts';

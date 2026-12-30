@@ -1,0 +1,2107 @@
+/**
+ * @module test/configuration
+ * Tests for configuration readers/writers, schedule slot checks, Wave 1 Round 1
+ * unit regressions (W-1, W-2, W-12, W-13, W-17, W-18), and defects D-03, D-14..D-19.
+ */
+
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import type { Browser, BrowserContext, Locator, Page } from 'playwright-core';
+import {
+  changePhoneOrMasterCode,
+  exportTransactions,
+  getActiveSendSlots,
+  getAvailableSecurityLevels,
+  getDeviceAssociations,
+  getElevatorReferences,
+  getFacilityCodes,
+  getHolidaySchedule,
+  getPreferences,
+  getRelayElevator,
+  getRelaysConfig,
+  getScheduledTransfers,
+  getSecurityLevel,
+  getSystemMessage,
+  readAntiPassBackFromPage,
+  readDeviceAssociationsFromPage,
+  readElevatorReferencesFromPage,
+  readHolidayScheduleFromPage,
+  readHoldOpenFromPage,
+  readPreferencesFromPage,
+  readRelaysConfigFromPage,
+  readScheduledTransfersFromPage,
+  readSecurityLevelFromPage,
+  readSystemInfoFromPage,
+  readSystemMessageFromPage,
+  resetLastTransactionAddress,
+  setRelayControl,
+  updateAntiPassBack,
+  updateElevatorReferences,
+  updateFacilityCodes,
+  updateHolidaySchedule,
+  updateHoldOpen,
+  updatePreferences,
+  updateRelays,
+  updateScheduledTransfers,
+  updateSecurityLevel,
+  updateSystemInfo,
+  updateSystemMessage,
+} from '../src/sdk/configuration.ts';
+import {
+  DkCloudConflictError,
+  DkCloudIncompleteReadError,
+  DkCloudSessionExpiredError,
+  DkCloudTimeoutError,
+  DkCloudTransportError,
+  DkCloudValidationError,
+} from '../src/sdk/errors.ts';
+import { PRODUCTION_PORTAL_CONTRACT, type PortalContract } from '../src/sdk/portal-contract.ts';
+import type { DoorKingSession } from '../src/sdk/session.ts';
+import type { ScheduledTransfersData, SystemMessageUpdate } from '../src/sdk/types.ts';
+import {
+  launchTestBrowser,
+  openMockSession,
+  startMockPortal,
+  type MockPortalServer,
+} from './fixtures/mock-portal.ts';
+import { SYNTHETIC_PORTAL_CONTRACT } from './fixtures/portal-contract.ts';
+
+class FakeInput {
+  tagName = 'INPUT';
+  type: string;
+  value: string;
+  checked: boolean;
+  readOnly = false;
+  className = '';
+  textContent: string;
+  onclick: string | null;
+  id: string;
+  constructor(
+    id: string,
+    opts: {
+      type?: string;
+      value?: string;
+      checked?: boolean;
+      textContent?: string;
+      onclick?: string | null;
+    } = {},
+  ) {
+    this.id = id;
+    this.type = opts.type ?? 'text';
+    this.value = opts.value ?? '';
+    this.checked = opts.checked ?? false;
+    this.textContent = opts.textContent ?? '';
+    this.onclick = opts.onclick ?? null;
+  }
+  dispatchEvent(_ev: Event): boolean {
+    return true;
+  }
+  getAttribute(name: string): string | null {
+    if (name === 'onclick') {
+      return this.onclick;
+    }
+    return name === 'value' ? this.value : null;
+  }
+  querySelectorAll(): FakeInput[] {
+    return [];
+  }
+}
+
+class FakeSelect {
+  tagName = 'SELECT';
+  value: string;
+  options: Array<{ value: string; text: string }>;
+  selectedIndex: number;
+  id: string;
+  constructor(
+    id: string,
+    opts: {
+      value?: string;
+      selectedIndex?: number;
+      options?: Array<{ value: string; text: string }>;
+    } = {},
+  ) {
+    this.id = id;
+    this.value = opts.value ?? '';
+    this.options = opts.options ?? [{ value: this.value, text: this.value }];
+    this.selectedIndex =
+      opts.selectedIndex ?? this.options.findIndex((o) => o.value === this.value);
+  }
+  dispatchEvent(_ev: Event): boolean {
+    return true;
+  }
+}
+
+function makeScheduleFixture(): ScheduledTransfersData {
+  const days = {
+    sun: false,
+    mon: true,
+    tue: false,
+    wed: false,
+    thu: false,
+    fri: false,
+    sat: false,
+  };
+  return {
+    systems: [
+      {
+        entrySystemId: '10001',
+        enabled: true,
+        name: 'Gate A',
+        schedA: true,
+        schedB: true,
+        schedC: true,
+        schedD: false,
+        lastActivity: null,
+        modifiedSince: '',
+        lastReceived: null,
+      },
+      {
+        entrySystemId: '10002',
+        enabled: false,
+        name: 'Gate B',
+        schedA: true,
+        schedB: false,
+        schedC: false,
+        schedD: false,
+        lastActivity: null,
+        modifiedSince: '',
+        lastReceived: null,
+      },
+    ],
+    slots: [
+      {
+        slot: 'A',
+        days,
+        sendData: true,
+        receiveTransactions: false,
+        repeat: false,
+        time: '06:00',
+      },
+      {
+        slot: 'B',
+        days,
+        sendData: false,
+        receiveTransactions: true,
+        repeat: false,
+        time: '07:00',
+      },
+      {
+        slot: 'C',
+        days,
+        sendData: true,
+        receiveTransactions: false,
+        repeat: false,
+        time: '08:00',
+      },
+      {
+        slot: 'D',
+        days,
+        sendData: true,
+        receiveTransactions: false,
+        repeat: false,
+        time: '09:00',
+      },
+    ],
+  };
+}
+
+function createFakeConfigEnv(opts?: {
+  controls?: Record<string, FakeInput | FakeSelect>;
+  missingIds?: string[];
+  grids?: Record<string, { cols: string[]; rows: Array<Record<string, unknown>> }>;
+  contract?: PortalContract;
+  timeoutMs?: number;
+  gotoDelayMs?: number;
+  onTreeClick?: (id: string, elements: Map<string, FakeInput | FakeSelect>) => void;
+  onClick?: (selector: string, trial: boolean) => void;
+}): {
+  session: DoorKingSession;
+  page: Page;
+  clicks: Array<{ selector: string; trial: boolean }>;
+  treeClicks: string[];
+  elements: Map<string, FakeInput | FakeSelect>;
+} {
+  const missing = new Set(opts?.missingIds ?? []);
+  const clicks: Array<{ selector: string; trial: boolean }> = [];
+  const treeClicks: string[] = [];
+  const elements = new Map<string, FakeInput | FakeSelect>();
+
+  const defaults: Array<FakeInput | FakeSelect> = [
+    new FakeInput('hdnUpdateWarning', { value: 'n' }),
+    new FakeInput('hdnEntrySystemID', { value: '10001' }),
+    new FakeInput('tvw_SelectedNode', { value: 'tvw_3' }),
+    new FakeInput('btnSave', { type: 'button' }),
+    new FakeInput('btn_SysInfo_Save', { type: 'button' }),
+    new FakeInput('btn_HoldOpen_Save', { type: 'button' }),
+    new FakeInput('btn_SecurityLevel_Save', { type: 'button' }),
+    new FakeInput('btn_AntiPassBack_Save', { type: 'button' }),
+    // SysInfo
+    new FakeSelect('ddlSysInfoMemory', { value: '1' }),
+    new FakeInput('txtSysInfoTalkTime', { value: '1:00' }),
+    new FakeSelect('ddlSysInfoDigitsInDirCode', { value: '4' }),
+    new FakeInput('chkSysInfoAntiPassBack', { type: 'checkbox', checked: false }),
+    new FakeSelect('ddlSysInfoServiceType', { value: '1' }),
+    new FakeSelect('ddlSysInfoModelNumber', { value: '1835' }),
+    new FakeSelect('ddlSysInfoAreaCodes', { value: '10' }),
+    new FakeInput('txtSysInfoDialFirst', { value: '' }),
+    new FakeInput('chkSysInfoTransactions', { type: 'checkbox', checked: true }),
+    new FakeInput('chkSysInfoInterfaceWith', { type: 'checkbox', checked: false }),
+    new FakeInput('chkSysInfoTracker', { type: 'checkbox', checked: false }),
+    new FakeInput('chkSysInfoMultipleSystems', { type: 'checkbox', checked: false }),
+    new FakeSelect('ddlSysInfoBaudRate', { value: '9600' }),
+    new FakeSelect('ddlSysInfoTimeZone', { value: '1' }),
+    ...[0, 1, 2].flatMap((i) => [
+      new FakeInput(`txtSysInfoMomentary_${i}`, { value: '9' }),
+      new FakeInput(`txtSysInfoHold_${i}`, { value: '8' }),
+      new FakeInput(`txtSysInfoRelease_${i}`, { value: '7' }),
+      new FakeInput(`txtSysInfoHold1Hr_${i}`, { value: '6' }),
+      new FakeInput(`chkSysInfoPostal${i}`, { type: 'checkbox', checked: false }),
+      new FakeInput(`chkSysInfoRotary${i}`, { type: 'checkbox', checked: false }),
+      new FakeInput(`txtSysInfoEntryCodeFrom${i}`, { value: '' }),
+      new FakeInput(`txtSysInfoEntryCodeTo${i}`, { value: '' }),
+    ]),
+    // HoldOpen slot 1
+    new FakeInput('txtHoldOpenBeginTime_1', { value: '08:00' }),
+    new FakeInput('txtHoldOpenEndTime_1', { value: '17:00' }),
+    ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(
+      (d) => new FakeInput(`chkHoldOpen_${d}_1`, { type: 'checkbox', checked: d === 'Mon' }),
+    ),
+    new FakeInput('chkHoldOpen_Relay_0_1', { type: 'checkbox', checked: true }),
+    // Security
+    new FakeSelect('ddlSecurityLevel', {
+      value: '02',
+      options: [{ value: '02', text: '02' }],
+    }),
+    new FakeInput('btn_SecurityLevel_TZ_1', { type: 'button', value: 'TZ1', textContent: 'TZ1' }),
+    new FakeInput('txtSecurityLevelDescription', { value: 'Standard' }),
+    new FakeInput('txtSecurityLevelBeginTime', { value: '00:00' }),
+    new FakeInput('txtSecurityLevelEndTime', { value: '23:59' }),
+    ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(
+      (d) => new FakeInput(`chkSecurityLevelTime_${d}`, { type: 'checkbox', checked: true }),
+    ),
+    new FakeInput('chkSecurityLevelRelay_0', { type: 'checkbox', checked: true }),
+    // AntiPassBack
+    new FakeSelect('ddlTrueAntiPassBack', { value: '0' }),
+    new FakeSelect('ddlRecordFacilityCounterEvery', { value: '0' }),
+    new FakeInput('chkAntiPassRelayIN_0', { type: 'checkbox', checked: true }),
+    new FakeInput('chkAntiPassRelayOUT_2', { type: 'checkbox', checked: false }),
+    new FakeInput('chkResyncAllDevices', { type: 'checkbox', checked: false }),
+    new FakeInput('chkEnableResyncList', { type: 'checkbox', checked: false }),
+    ...[1, 2, 3, 4, 5].map((i) => new FakeInput(`txtResyncList_${i}`, { value: '' })),
+    new FakeInput('chkResetFacilityCounter', { type: 'checkbox', checked: false }),
+    new FakeInput('txtFacilityCounter', { value: '' }),
+    new FakeInput('chkEnableScheduledResyncAll', { type: 'checkbox', checked: false }),
+    ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(
+      (d) => new FakeInput(`chkEnableScheduledResync_${d}`, { type: 'checkbox', checked: false }),
+    ),
+    new FakeInput('txtEnableScheduledResyncTime', { value: '' }),
+    // Relays.aspx
+    new FakeInput('txtRelay_0_Hdr', { value: '0' }),
+    new FakeInput('chkRelayHoldOpen_0', { type: 'checkbox', checked: false }),
+    new FakeInput('txtRelayDescription_0', { value: 'Main Gate' }),
+    new FakeInput('txtRelayTime_0', { value: '05' }),
+    // FacilityCodes.aspx
+    new FakeInput('chkEnableFacilityCode', { type: 'checkbox', checked: false }),
+    new FakeInput('txtFC_1', { value: '001' }),
+    // HolidaySchedule.aspx (sparse: 1 and 5)
+    new FakeInput('chkHolidaysForSecurityLevels', {
+      type: 'checkbox',
+      checked: false,
+      onclick: "if (!confirm('Convert TZ4 to holidays?')) return false;",
+    }),
+    new FakeInput('txtHoliday_1', { value: 'New Year' }),
+    new FakeSelect('ddlMonth_1', { value: '01' }),
+    new FakeSelect('ddlDay_1', { value: '01' }),
+    new FakeInput('txtHoliday_5', { value: 'Holiday 5' }),
+    new FakeSelect('ddlMonth_5', { value: '12' }),
+    new FakeSelect('ddlDay_5', { value: '25' }),
+    // DeviceAssociation.aspx (sparse: 0 and 3)
+    new FakeInput('txtDevice_0', { value: '100' }),
+    new FakeInput('txtFrom_0', { value: '001' }),
+    new FakeInput('txtTo_0', { value: '010' }),
+    new FakeInput('txtDevice_3', { value: '200' }),
+    new FakeInput('txtFrom_3', { value: '011' }),
+    new FakeInput('txtTo_3', { value: '020' }),
+    // ElevatorReference.aspx (sparse: 1 and 4)
+    new FakeInput('txt_1', { value: 'Floor 1' }),
+    new FakeInput('chk_1_1', { type: 'checkbox', checked: true }),
+    new FakeInput('txt_4', { value: 'Floor 4' }),
+    new FakeInput('chk_4_2', { type: 'checkbox', checked: true }),
+    // SysMsg.aspx (default 8 Line)
+    new FakeInput('rblLines_0', { type: 'radio', checked: false }),
+    new FakeInput('rblLines_1', { type: 'radio', checked: true }),
+    new FakeInput('txtSingleLineMessage', { value: 'SINGLE' }),
+    new FakeInput('txtSingleLineInstructions', { value: 'SINGLE INSTR' }),
+    ...[1, 2, 3, 4].map((i) => new FakeInput(`txt8LineMsg${i}`, { value: `MSG${i}` })),
+    ...[1, 2, 3, 4].map((i) => new FakeInput(`txt8LineInstr${i}`, { value: `INS${i}` })),
+    // Preferences.aspx
+    new FakeInput('txtHistoryEntries', { value: '100' }),
+  ];
+
+  for (const el of defaults) {
+    if (!missing.has(el.id)) {
+      elements.set(el.id, el);
+    }
+  }
+  if (opts?.controls) {
+    for (const [id, el] of Object.entries(opts.controls)) {
+      elements.set(id, el);
+    }
+  }
+
+  const beginListeners: Array<(sender: unknown, args: unknown) => void> = [];
+  const endListeners: Array<(sender: unknown, args: unknown) => void> = [];
+  const fireEndRequest = (element: unknown): void => {
+    const req = {};
+    queueMicrotask(() => {
+      for (const fn of [...beginListeners]) {
+        fn(null, {
+          get_postBackElement: () => element,
+          get_request: () => req,
+        });
+      }
+      for (const fn of [...endListeners]) {
+        fn(null, {
+          get_error: () => null,
+          set_errorHandled: () => {},
+          get_response: () => ({ get_webRequest: () => req, get_aborted: () => false }),
+        });
+      }
+    });
+  };
+
+  const grids = opts?.grids ?? {
+    grdDataTransferSched: {
+      cols: ['EntrySystemID', 'Enabled', 'Sched_A', 'Sched_B', 'Sched_C', 'Sched_D'],
+      rows: [],
+    },
+  };
+
+  const fakeWindow = {
+    Page_IsValid: true,
+    Page_Validators: [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    Sys: {
+      WebForms: {
+        PageRequestManager: {
+          getInstance: () => ({
+            add_beginRequest: (fn: (s: unknown, a: unknown) => void) => {
+              beginListeners.push(fn);
+            },
+            remove_beginRequest: (fn: unknown) => {
+              const i = beginListeners.indexOf(fn as (s: unknown, a: unknown) => void);
+              if (i >= 0) {
+                beginListeners.splice(i, 1);
+              }
+            },
+            add_endRequest: (fn: (s: unknown, a: unknown) => void) => {
+              endListeners.push(fn);
+            },
+            remove_endRequest: (fn: unknown) => {
+              const i = endListeners.indexOf(fn as (s: unknown, a: unknown) => void);
+              if (i >= 0) {
+                endListeners.splice(i, 1);
+              }
+            },
+            get_isInAsyncPostBack: () => false,
+          }),
+        },
+      },
+    },
+    $find: (gridId: string) => {
+      const def = grids[gridId];
+      if (!def) {
+        return null;
+      }
+      return {
+        get_columns: () => ({
+          get_length: () => def.cols.length,
+          get_column: (i: number) => ({ get_key: () => def.cols[i] ?? '' }),
+        }),
+        get_rows: () => ({
+          get_length: () => def.rows.length,
+          get_row: (r: number) => {
+            const row = def.rows[r] ?? {};
+            return {
+              get_dataKey: () => [''],
+              get_element: () => ({ getAttribute: () => null, querySelectorAll: () => [] }),
+              get_cellByColumnKey: (k: string) => ({
+                get_value: () => row[k],
+                set_value: (v: unknown) => {
+                  row[k] = v;
+                },
+              }),
+            };
+          },
+        }),
+        get_behaviors: () => ({ get_paging: () => null, get_editingCore: () => null }),
+      };
+    },
+  };
+
+  const makeTreeLink = (id: string, textContent: string, target: string) => ({
+    id,
+    textContent,
+    getAttribute: () => `javascript:__doPostBack('tvw','${target}')`,
+    click: () => {
+      treeClicks.push(id);
+      const sel = elements.get('tvw_SelectedNode');
+      if (sel instanceof FakeInput) {
+        sel.value = id;
+      }
+      opts?.onTreeClick?.(id, elements);
+      fireEndRequest(null);
+    },
+  });
+  const treeLinks = [
+    makeTreeLink('tvw_3', 'SysInfo', 'SysInfo_10001_1'),
+    makeTreeLink('tvw_4', 'HoldOpen', 'HoldOpen_10001_1'),
+    makeTreeLink('tvw_5', 'Security', 'Security_10001_1'),
+    makeTreeLink('tvw_6', 'AntiPass', 'AntiPass_10001_1'),
+  ];
+  const treeLinkById = new Map(treeLinks.map((link) => [link.id, link]));
+
+  const fakeDocument = {
+    getElementById: (id: string) => treeLinkById.get(id) ?? elements.get(id) ?? null,
+    querySelector: (selector: string) => {
+      const m = /^#([A-Za-z0-9_]+)$/.exec(selector);
+      return m?.[1] ? (elements.get(m[1]) ?? null) : null;
+    },
+    querySelectorAll: (selector: string) => {
+      if (selector === '#tvw a[href]') {
+        return treeLinks;
+      }
+      if (selector === 'input[type="checkbox"][id^="chk_"]') {
+        return Array.from(elements.values()).filter(
+          (el) => el instanceof FakeInput && el.type === 'checkbox' && el.id.startsWith('chk_'),
+        );
+      }
+      return [];
+    },
+  };
+
+  const withGlobals = <T>(fn: () => T): T => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      window: g.window,
+      document: g.document,
+      HTMLElement: g.HTMLElement,
+      HTMLInputElement: g.HTMLInputElement,
+      HTMLSelectElement: g.HTMLSelectElement,
+      HTMLTextAreaElement: g.HTMLTextAreaElement,
+    };
+    g.window = fakeWindow;
+    g.document = fakeDocument;
+    g.HTMLElement = Object;
+    g.HTMLInputElement = FakeInput;
+    g.HTMLSelectElement = FakeSelect;
+    g.HTMLTextAreaElement = class FakeTextArea {};
+    try {
+      return fn();
+    } finally {
+      g.window = saved.window;
+      g.document = saved.document;
+      g.HTMLElement = saved.HTMLElement;
+      g.HTMLInputElement = saved.HTMLInputElement;
+      g.HTMLSelectElement = saved.HTMLSelectElement;
+      g.HTMLTextAreaElement = saved.HTMLTextAreaElement;
+    }
+  };
+
+  let dialogListener:
+    | ((d: {
+        message: () => string;
+        type: () => string;
+        accept: () => Promise<void>;
+        dismiss: () => Promise<void>;
+      }) => void)
+    | null = null;
+  const makeLocator = (selector: string): Locator => {
+    const id = /^#([A-Za-z0-9_]+)$/.exec(selector)?.[1];
+    const getOrCreateEl = (): FakeInput | FakeSelect => {
+      if (id) {
+        const existing = elements.get(id);
+        if (existing) {
+          return existing;
+        }
+        const synthetic = new FakeInput(id);
+        elements.set(id, synthetic);
+        return synthetic;
+      }
+      return new FakeInput(selector);
+    };
+    const runRealClick = (el: FakeInput | FakeSelect): void => {
+      clicks.push({ selector, trial: false });
+      opts?.onClick?.(selector, false);
+      if (id && el instanceof FakeInput && el.type === 'checkbox') {
+        if (el.onclick && /confirm\('([^']*)'\)/.test(el.onclick)) {
+          const match = /confirm\('([^']*)'\)/.exec(el.onclick);
+          dialogListener?.({
+            type: () => 'confirm',
+            message: () => match?.[1] ?? '',
+            accept: async () => {},
+            dismiss: async () => {},
+          });
+        }
+        el.checked = !el.checked;
+      }
+      fireEndRequest(el);
+    };
+    const loc = {
+      page: () => fakePage,
+      count: async () => (id && elements.has(id) ? 1 : 0),
+      isChecked: async () => {
+        const el = id ? elements.get(id) : undefined;
+        return el instanceof FakeInput ? el.checked : false;
+      },
+      getAttribute: async (name: string) => {
+        const el = id ? elements.get(id) : undefined;
+        return el instanceof FakeInput ? el.getAttribute(name) : null;
+      },
+      elementHandle: async () => {
+        const el = getOrCreateEl();
+        return Object.assign(el, {
+          isConnected: true,
+          click: () => runRealClick(el),
+          dispose: async () => {},
+        });
+      },
+      click: async (clickOpts?: { trial?: boolean }) => {
+        const trial = Boolean(clickOpts?.trial);
+        if (trial) {
+          clicks.push({ selector, trial: true });
+          opts?.onClick?.(selector, true);
+          return;
+        }
+        runRealClick(getOrCreateEl());
+      },
+    };
+    return loc as unknown as Locator;
+  };
+
+  const fakePage = {
+    url: () => 'https://access.doorking.com/Popup.aspx',
+    isClosed: () => false,
+    setDefaultTimeout: () => {},
+    goto: async () => {
+      if (opts?.gotoDelayMs) {
+        const realNow = Date.now;
+        const shifted = realNow() + opts.gotoDelayMs;
+        Date.now = () => shifted;
+      }
+    },
+    waitForSelector: async () => {},
+    close: async () => {},
+    on: (
+      ev: string,
+      fn: (d: {
+        message: () => string;
+        type: () => string;
+        accept: () => Promise<void>;
+        dismiss: () => Promise<void>;
+      }) => void,
+    ) => {
+      if (ev === 'dialog') {
+        dialogListener = fn;
+      }
+    },
+    off: (ev: string) => {
+      if (ev === 'dialog') {
+        dialogListener = null;
+      }
+    },
+    evaluate: async (fn: (...args: unknown[]) => unknown, arg?: unknown) =>
+      withGlobals(() => fn(arg)),
+    locator: (selector: string) => makeLocator(selector),
+    click: async (selector: string) => {
+      clicks.push({ selector, trial: false });
+      const id = /^#([A-Za-z0-9_]+)$/.exec(selector)?.[1];
+      fireEndRequest(id ? (elements.get(id) ?? null) : null);
+    },
+  } as unknown as Page;
+
+  const fakeContext = {
+    newPage: async () => fakePage,
+  } as unknown as BrowserContext;
+
+  const session = {
+    baseUrl: 'https://access.doorking.com',
+    timeoutMs: opts?.timeoutMs ?? 5_000,
+    contract: opts?.contract ?? SYNTHETIC_PORTAL_CONTRACT,
+    getPage: () => fakePage,
+    getContext: () => fakeContext,
+    getSessionContext: async () => ({
+      userId: 'testuser',
+      guid: 'test-guid',
+      timezone: 'CST',
+      timezoneId: '1',
+      localUser: false,
+    }),
+    buildPopupUrl: async (path: string) => `https://access.doorking.com/${path}`,
+  } as unknown as DoorKingSession;
+
+  return { session, page: fakePage, clicks, treeClicks, elements };
+}
+
+describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', () => {
+  test('W-12: getActiveSendSlots requires exactly one matching row', () => {
+    const sched = makeScheduleFixture();
+    assert.deepEqual(getActiveSendSlots(sched, '10001'), ['A', 'C']);
+    assert.deepEqual(getActiveSendSlots(sched, '10002'), []);
+    assert.throws(() => getActiveSendSlots(sched, '99999'), DkCloudIncompleteReadError);
+    assert.throws(
+      () =>
+        getActiveSendSlots(
+          {
+            ...sched,
+            systems: [...sched.systems, ...(sched.systems[0] ? [sched.systems[0]] : [])],
+          },
+          '10001',
+        ),
+      DkCloudIncompleteReadError,
+    );
+  });
+
+  test('W-12: page readers fail closed on missing controls and omit absent relay keys', async () => {
+    const sysInfoMissing = createFakeConfigEnv({ missingIds: ['txtSysInfoTalkTime'] });
+    await assert.rejects(
+      () => readSystemInfoFromPage(sysInfoMissing.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const holdOpenMissing = createFakeConfigEnv({ missingIds: ['chkHoldOpen_Fri_1'] });
+    await assert.rejects(
+      () => readHoldOpenFromPage(holdOpenMissing.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const schedMissing = createFakeConfigEnv({ missingIds: ['txtDataTransferSched_A_Time'] });
+    await assert.rejects(
+      () => readScheduledTransfersFromPage(schedMissing.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const relaysMissing = createFakeConfigEnv({ missingIds: ['txtRelayTime_0'] });
+    await assert.rejects(
+      () => readRelaysConfigFromPage(relaysMissing.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const prefsMissing = createFakeConfigEnv({ missingIds: ['txtHistoryEntries'] });
+    await assert.rejects(
+      () => readPreferencesFromPage(prefsMissing.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const sparseEnv = createFakeConfigEnv();
+    const sec = await readSecurityLevelFromPage(sparseEnv.page, '02', 1);
+    assert.deepEqual(Object.keys(sec.relays), ['0']);
+    assert.equal(sec.relays[0], true);
+    assert.equal(1 in sec.relays, false);
+
+    const apb = await readAntiPassBackFromPage(sparseEnv.page);
+    assert.deepEqual(Object.keys(apb.relaysIn), ['0']);
+    assert.deepEqual(Object.keys(apb.relaysOut), ['2']);
+    assert.equal(1 in apb.relaysIn, false);
+    assert.equal(apb.mode, '0');
+    assert.deepEqual(apb.modeOptions, ['0']);
+    assert.equal(apb.recordFacilityCounterEvery, '0');
+    assert.deepEqual(apb.recordFacilityCounterEveryOptions, ['0']);
+
+    const hold = await readHoldOpenFromPage(sparseEnv.page);
+    assert.deepEqual(Object.keys(hold[0]?.relays ?? {}), ['0']);
+    assert.equal(1 in (hold[0]?.relays ?? {}), false);
+  });
+
+  test('W-12 & D-16: sparse rows continue past gaps but fail if a present row lacks paired controls', async () => {
+    const ok = createFakeConfigEnv();
+    assert.deepEqual(
+      (await readDeviceAssociationsFromPage(ok.page)).map((e) => e.index),
+      [0, 3],
+    );
+    assert.deepEqual(
+      (await readHolidayScheduleFromPage(ok.page)).holidays.map((h) => h.seq),
+      [1, 5],
+    );
+    assert.deepEqual(
+      (await readElevatorReferencesFromPage(ok.page)).map((r) => r.index),
+      [1, 4],
+    );
+
+    const brokenHol = createFakeConfigEnv({ missingIds: ['ddlMonth_5'] });
+    await assert.rejects(
+      () => readHolidayScheduleFromPage(brokenHol.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const brokenAssoc = createFakeConfigEnv({ missingIds: ['txtTo_3'] });
+    await assert.rejects(
+      () => readDeviceAssociationsFromPage(brokenAssoc.page),
+      DkCloudIncompleteReadError,
+    );
+  });
+
+  test('W-17: Tracker false with no control succeeds; Tracker true or missing requested fields throw', async () => {
+    const absentTracker = createFakeConfigEnv();
+    await updateRelays(absentTracker.session, '10001', [{ index: 0, time: '07' }], {
+      tracker1Enabled: false,
+      tracker2Enabled: false,
+    });
+
+    await assert.rejects(
+      () =>
+        updateRelays(absentTracker.session, '10001', [{ index: 0, time: '07' }], {
+          tracker1Enabled: true,
+        }),
+      DkCloudIncompleteReadError,
+    );
+
+    const missingRelayTime = createFakeConfigEnv({ missingIds: ['txtRelayTime_0'] });
+    await assert.rejects(
+      () => updateRelays(missingRelayTime.session, '10001', [{ index: 0, time: '07' }]),
+      DkCloudIncompleteReadError,
+    );
+
+    const missingHoldDay = createFakeConfigEnv({
+      missingIds: ['chkHoldOpen_Fri_1'],
+      controls: { tvw_SelectedNode: new FakeInput('tvw_SelectedNode', { value: 'tvw_4' }) },
+    });
+    await assert.rejects(
+      () =>
+        updateHoldOpen(missingHoldDay.session, '10001', [
+          {
+            slot: 1,
+            beginTime: '08:00',
+            endTime: '17:00',
+            days: {
+              sun: false,
+              mon: true,
+              tue: false,
+              wed: false,
+              thu: false,
+              fri: true,
+              sat: false,
+            },
+            relays: { 0: true },
+          },
+        ]),
+      /chkHoldOpen_Fri_1/,
+    );
+
+    const missingMonth = createFakeConfigEnv({ missingIds: ['ddlMonth_1'] });
+    await assert.rejects(
+      () =>
+        updateHolidaySchedule(missingMonth.session, '10001', [
+          { seq: 1, name: 'New Year', month: '01', day: '01' },
+        ]),
+      DkCloudIncompleteReadError,
+    );
+  });
+
+  test('W-18: SysMsg reads active mode plus both text sets and rejects cross-mode writes', async () => {
+    const eightEnv = createFakeConfigEnv();
+    const eight = await readSystemMessageFromPage(eightEnv.page);
+    assert.equal(eight.mode, '8 Line');
+    assert.equal(eight.singleLineMessage, 'SINGLE');
+    assert.equal(eight.singleLineInstructions, 'SINGLE INSTR');
+    assert.deepEqual(eight.eightLineMessages, ['MSG1', 'MSG2', 'MSG3', 'MSG4']);
+    assert.deepEqual(eight.eightLineInstructions, ['INS1', 'INS2', 'INS3', 'INS4']);
+
+    const singleEnv = createFakeConfigEnv({
+      controls: {
+        rblLines_0: new FakeInput('rblLines_0', { type: 'radio', checked: true }),
+        rblLines_1: new FakeInput('rblLines_1', { type: 'radio', checked: false }),
+      },
+    });
+    const single = await readSystemMessageFromPage(singleEnv.page);
+    assert.equal(single.mode, 'Single Line');
+    assert.equal(single.singleLineMessage, 'SINGLE');
+    assert.equal(single.singleLineInstructions, 'SINGLE INSTR');
+    assert.deepEqual(single.eightLineMessages, ['MSG1', 'MSG2', 'MSG3', 'MSG4']);
+    assert.deepEqual(single.eightLineInstructions, ['INS1', 'INS2', 'INS3', 'INS4']);
+
+    const badRadioEnv = createFakeConfigEnv({
+      controls: {
+        rblLines_0: new FakeInput('rblLines_0', { type: 'radio', checked: false }),
+        rblLines_1: new FakeInput('rblLines_1', { type: 'radio', checked: false }),
+      },
+    });
+    await assert.rejects(
+      () => readSystemMessageFromPage(badRadioEnv.page),
+      DkCloudIncompleteReadError,
+    );
+
+    await assert.rejects(
+      () =>
+        updateSystemMessage(eightEnv.session, '10001', {
+          mode: '8 Line',
+          singleLineMessage: 'BAD',
+        } as unknown as SystemMessageUpdate),
+      DkCloudValidationError,
+    );
+
+    await assert.rejects(
+      () =>
+        updateSystemMessage(eightEnv.session, '10001', {
+          mode: 'Single Line',
+          singleLineMessage: 'HI',
+        }),
+      DkCloudValidationError,
+    );
+  });
+
+  test('W-1, W-2, W-13: mutators forward dispatch hooks to every write click and abort on verifyBefore/deadline', async () => {
+    const relayEnv = createFakeConfigEnv({
+      controls: {
+        chkAddlRelaysTracker_1: new FakeInput('chkAddlRelaysTracker_1', {
+          type: 'checkbox',
+          checked: false,
+        }),
+      },
+    });
+    let relayDispatches = 0;
+    await updateRelays(relayEnv.session, '10001', [{ index: 0, time: '06' }], {
+      tracker1Enabled: true,
+      deadlineAt: Date.now() + 5_000,
+      onDispatch: () => {
+        relayDispatches += 1;
+      },
+    });
+    assert.equal(relayDispatches, 2);
+
+    const fcEnv = createFakeConfigEnv();
+    let fcDispatches = 0;
+    await updateFacilityCodes(
+      fcEnv.session,
+      '10001',
+      { enabled: true, codes: [{ index: 1, value: '7' }] },
+      {
+        onDispatch: () => {
+          fcDispatches += 1;
+        },
+      },
+    );
+    assert.equal(fcDispatches, 2);
+
+    const holEnv = createFakeConfigEnv();
+    let holDispatches = 0;
+    await updateHolidaySchedule(
+      holEnv.session,
+      '10001',
+      { holidaysForSecurityLevels: true, holidays: [] },
+      {
+        onDispatch: () => {
+          holDispatches += 1;
+        },
+      },
+    );
+    assert.equal(holDispatches, 2);
+
+    const abortEnv = createFakeConfigEnv();
+    let abortDispatches = 0;
+    await assert.rejects(
+      () =>
+        updateSystemInfo(
+          abortEnv.session,
+          '10001',
+          { talkTime: '2:00' },
+          {
+            onDispatch: () => {
+              abortDispatches += 1;
+            },
+            verifyBefore: (cur) => {
+              assert.equal(cur.talkTime, '1:00');
+              throw new DkCloudConflictError('sysinfo drifted');
+            },
+          },
+        ),
+      DkCloudConflictError,
+    );
+    assert.equal(abortDispatches, 0);
+
+    await assert.rejects(
+      () =>
+        updateSystemInfo(
+          abortEnv.session,
+          '10001',
+          { talkTime: '2:00' },
+          {
+            deadlineAt: Date.now() - 10,
+            onDispatch: () => {
+              abortDispatches += 1;
+            },
+          },
+        ),
+      DkCloudTimeoutError,
+    );
+    assert.equal(abortDispatches, 0);
+  });
+
+  test('dropdowns resolve by trimmed visible label and fail closed on missing, blank, duplicate, or unselected options', async () => {
+    const valid = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoAreaCodes: new FakeSelect('ddlSysInfoAreaCodes', {
+          value: '10',
+          options: [
+            { value: '10', text: ' 10 Area Codes ' },
+            { value: '20', text: '20 Area Codes' },
+          ],
+        }),
+        ddlTrueAntiPassBack: new FakeSelect('ddlTrueAntiPassBack', {
+          value: '0',
+          options: [
+            { value: '0', text: 'Off' },
+            { value: '1', text: 'Standard' },
+          ],
+        }),
+        ddlRecordFacilityCounterEvery: new FakeSelect('ddlRecordFacilityCounterEvery', {
+          value: '0',
+          options: [
+            { value: '0', text: 'Never' },
+            { value: '60', text: 'Hourly' },
+          ],
+        }),
+      },
+    });
+    const sys = await readSystemInfoFromPage(valid.page);
+    assert.equal(sys.areaCodes, '10 Area Codes');
+    assert.deepEqual(sys.areaCodesOptions, ['10 Area Codes', '20 Area Codes']);
+    const apb = await readAntiPassBackFromPage(valid.page);
+    assert.equal(apb.mode, 'Off');
+    assert.deepEqual(apb.modeOptions, ['Off', 'Standard']);
+    assert.equal(apb.recordFacilityCounterEvery, 'Never');
+    assert.deepEqual(apb.recordFacilityCounterEveryOptions, ['Never', 'Hourly']);
+
+    // Write by exact label sets the matching internal option value.
+    let dispatches = 0;
+    await updateSystemInfo(
+      valid.session,
+      '10001',
+      { areaCodes: '20 Area Codes' },
+      {
+        onDispatch: () => {
+          dispatches += 1;
+        },
+      },
+    );
+    assert.equal(dispatches, 1);
+    assert.equal((await readSystemInfoFromPage(valid.page)).areaCodes, '20 Area Codes');
+
+    // Missing or duplicate label on write fails with DkCloudValidationError before any click.
+    dispatches = 0;
+    await assert.rejects(
+      () =>
+        updateSystemInfo(
+          valid.session,
+          '10001',
+          { areaCodes: 'Nonexistent Label' },
+          {
+            onDispatch: () => {
+              dispatches += 1;
+            },
+          },
+        ),
+      DkCloudValidationError,
+    );
+    assert.equal(dispatches, 0);
+
+    const dup = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoAreaCodes: new FakeSelect('ddlSysInfoAreaCodes', {
+          value: '10',
+          options: [
+            { value: '10', text: 'Same Label' },
+            { value: '20', text: 'Same Label' },
+          ],
+        }),
+      },
+    });
+    await assert.rejects(() => readSystemInfoFromPage(dup.page), DkCloudIncompleteReadError);
+    dispatches = 0;
+    await assert.rejects(
+      () =>
+        updateSystemInfo(
+          dup.session,
+          '10001',
+          { areaCodes: 'Same Label' },
+          {
+            onDispatch: () => {
+              dispatches += 1;
+            },
+          },
+        ),
+      DkCloudValidationError,
+    );
+    assert.equal(dispatches, 0);
+
+    const blank = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoAreaCodes: new FakeSelect('ddlSysInfoAreaCodes', {
+          value: '10',
+          options: [{ value: '10', text: '   ' }],
+        }),
+      },
+    });
+    await assert.rejects(() => readSystemInfoFromPage(blank.page), DkCloudIncompleteReadError);
+
+    const unselected = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoAreaCodes: new FakeSelect('ddlSysInfoAreaCodes', {
+          selectedIndex: -1,
+          options: [{ value: '10', text: '10 Area Codes' }],
+        }),
+      },
+    });
+    await assert.rejects(() => readSystemInfoFromPage(unselected.page), DkCloudIncompleteReadError);
+
+    // D-3: non-list dropdown accepts blank/duplicate unselected options when selected option is non-blank.
+    const nonListWithJunk = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoMemory: new FakeSelect('ddlSysInfoMemory', {
+          value: '1',
+          options: [
+            { value: '1', text: '100' },
+            { value: '2', text: '   ' },
+            { value: '3', text: 'Dup' },
+            { value: '4', text: 'Dup' },
+          ],
+        }),
+      },
+    });
+    assert.equal((await readSystemInfoFromPage(nonListWithJunk.page)).memory, '100');
+
+    // Non-list dropdown with blank selected label is still refused.
+    const nonListBlankSelected = createFakeConfigEnv({
+      controls: {
+        ddlSysInfoMemory: new FakeSelect('ddlSysInfoMemory', {
+          value: '2',
+          options: [
+            { value: '1', text: '100' },
+            { value: '2', text: '   ' },
+          ],
+        }),
+      },
+    });
+    await assert.rejects(
+      () => readSystemInfoFromPage(nonListBlankSelected.page),
+      DkCloudIncompleteReadError,
+    );
+  });
+
+  test('schedule without Enabled column refuses instead of reporting no slots', async () => {
+    const missingEnabled = createFakeConfigEnv({
+      grids: {
+        grdDataTransferSched: {
+          cols: ['EntrySystemID', 'Sched_A', 'Sched_B', 'Sched_C', 'Sched_D'],
+          rows: [
+            {
+              EntrySystemID: '10001',
+              Sched_A: true,
+              Sched_B: false,
+              Sched_C: false,
+              Sched_D: false,
+            },
+          ],
+        },
+      },
+    });
+    await assert.rejects(
+      () => readScheduledTransfersFromPage(missingEnabled.page),
+      (err: unknown) => err instanceof DkCloudIncompleteReadError && /Enabled/.test(err.message),
+    );
+
+    const missingSchedCol = createFakeConfigEnv({
+      grids: {
+        grdDataTransferSched: {
+          cols: ['EntrySystemID', 'Enabled', 'Sched_A', 'Sched_B', 'Sched_C'],
+          rows: [
+            {
+              EntrySystemID: '10001',
+              Enabled: true,
+              Sched_A: true,
+              Sched_B: false,
+              Sched_C: false,
+            },
+          ],
+        },
+      },
+    });
+    await assert.rejects(
+      () => readScheduledTransfersFromPage(missingSchedCol.page),
+      (err: unknown) => err instanceof DkCloudIncompleteReadError && /Sched_D/.test(err.message),
+    );
+
+    const stringBoolean = createFakeConfigEnv({
+      grids: {
+        grdDataTransferSched: {
+          cols: ['EntrySystemID', 'Enabled', 'Sched_A', 'Sched_B', 'Sched_C', 'Sched_D'],
+          rows: [
+            {
+              EntrySystemID: '10001',
+              Enabled: 'true',
+              Sched_A: true,
+              Sched_B: false,
+              Sched_C: false,
+              Sched_D: false,
+            },
+          ],
+        },
+      },
+    });
+    await assert.rejects(
+      () => readScheduledTransfersFromPage(stringBoolean.page),
+      (err: unknown) => err instanceof DkCloudIncompleteReadError && /boolean/i.test(err.message),
+    );
+
+    const slotControls: Record<string, FakeInput> = {};
+    for (const s of ['A', 'B', 'C', 'D'] as const) {
+      for (const d of ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const) {
+        slotControls[`chkDataTransferSched_${s}_${d}`] = new FakeInput(
+          `chkDataTransferSched_${s}_${d}`,
+          { type: 'checkbox', checked: d === 'Mon' },
+        );
+      }
+      slotControls[`chkDataTransferSched_${s}_SndDta`] = new FakeInput(
+        `chkDataTransferSched_${s}_SndDta`,
+        { type: 'checkbox', checked: s === 'A' },
+      );
+      slotControls[`chkDataTransferSched_${s}_RcvTran`] = new FakeInput(
+        `chkDataTransferSched_${s}_RcvTran`,
+        { type: 'checkbox', checked: false },
+      );
+      slotControls[`chkDataTransferSched_${s}_Repeat`] = new FakeInput(
+        `chkDataTransferSched_${s}_Repeat`,
+        { type: 'checkbox', checked: false },
+      );
+      slotControls[`txtDataTransferSched_${s}_Time`] = new FakeInput(
+        `txtDataTransferSched_${s}_Time`,
+        { value: '06:00' },
+      );
+    }
+    const valid = createFakeConfigEnv({
+      controls: slotControls,
+      grids: {
+        grdDataTransferSched: {
+          cols: ['EntrySystemID', 'Enabled', 'Sched_A', 'Sched_B', 'Sched_C', 'Sched_D'],
+          rows: [
+            {
+              EntrySystemID: '10001',
+              Enabled: true,
+              Sched_A: true,
+              Sched_B: false,
+              Sched_C: false,
+              Sched_D: false,
+            },
+          ],
+        },
+      },
+    });
+    assert.deepEqual(
+      getActiveSendSlots(await readScheduledTransfersFromPage(valid.page), '10001'),
+      ['A'],
+    );
+  });
+
+  test('empty security levels and elevator screens fail closed', async () => {
+    const emptySec = createFakeConfigEnv({
+      controls: {
+        ddlSecurityLevel: new FakeSelect('ddlSecurityLevel', { value: '', options: [] }),
+      },
+    });
+    await assert.rejects(
+      () => getAvailableSecurityLevels(emptySec.session, '10001'),
+      DkCloudIncompleteReadError,
+    );
+
+    const emptyMatrix = createFakeConfigEnv({
+      missingIds: ['chk_1_1', 'chk_4_2'],
+    });
+    await assert.rejects(
+      () => getRelayElevator(emptyMatrix.session, '10001'),
+      DkCloudIncompleteReadError,
+    );
+
+    const emptyRefs = createFakeConfigEnv({
+      missingIds: ['txt_1', 'txt_4'],
+    });
+    await assert.rejects(
+      () => getElevatorReferences(emptyRefs.session, '10001'),
+      DkCloudIncompleteReadError,
+    );
+    await assert.rejects(
+      () => readElevatorReferencesFromPage(emptyRefs.page),
+      DkCloudIncompleteReadError,
+    );
+  });
+
+  test('second hold-open step sees a concurrent portal edit', async () => {
+    let refreshes = 0;
+    const env = createFakeConfigEnv({
+      controls: { tvw_SelectedNode: new FakeInput('tvw_SelectedNode', { value: 'tvw_4' }) },
+      onTreeClick: (id, elements) => {
+        if (id === 'tvw_4') {
+          refreshes += 1;
+          if (refreshes === 2) {
+            const begin = elements.get('txtHoldOpenBeginTime_1');
+            if (begin instanceof FakeInput) {
+              begin.value = '09:30';
+            }
+          }
+        }
+      },
+    });
+
+    const slot = {
+      slot: 1 as const,
+      beginTime: '08:00',
+      endTime: '17:00',
+      days: {
+        sun: false,
+        mon: true,
+        tue: false,
+        wed: false,
+        thu: false,
+        fri: false,
+        sat: false,
+      },
+      relays: { 0: true },
+    };
+
+    await updateHoldOpen(env.session, '10001', [slot]);
+
+    let observedBeginTime = '';
+    await updateHoldOpen(env.session, '10001', [{ ...slot, beginTime: '10:00' }], {
+      verifyBefore: (slots) => {
+        observedBeginTime = slots[0]?.beginTime ?? '';
+      },
+    });
+
+    assert.equal(refreshes, 2);
+    assert.equal(observedBeginTime, '09:30');
+
+    // Reads on Security must not force-refresh an already selected tree node (116 TZ reads).
+    const secEnv = createFakeConfigEnv({
+      controls: {
+        tvw_SelectedNode: new FakeInput('tvw_SelectedNode', { value: 'tvw_5' }),
+        btn_SecurityLevel_TZ_2: new FakeInput('btn_SecurityLevel_TZ_2', {
+          type: 'button',
+          value: 'TZ2',
+          textContent: 'TZ2',
+        }),
+      },
+    });
+    await getSecurityLevel(secEnv.session, '10001', '02', 1);
+    await getSecurityLevel(secEnv.session, '10001', '02', 2);
+    assert.deepEqual(secEnv.treeClicks, []);
+  });
+
+  test('Y-8: updateHolidaySchedule verifies onclick against holidayToggleConfirm before clicking', async () => {
+    const cases: Array<{
+      label: string;
+      contract: PortalContract;
+      onclick: string | null;
+      expectedReason: string;
+    }> = [
+      {
+        label: 'unset production contract refuses toggle',
+        contract: PRODUCTION_PORTAL_CONTRACT,
+        onclick: "if (!confirm('Convert TZ4 to holidays?')) return false;",
+        expectedReason: 'portal_contract_unverified',
+      },
+      {
+        label: 'mismatched onclick text refuses toggle',
+        contract: SYNTHETIC_PORTAL_CONTRACT,
+        onclick: "if (!confirm('Wrong holiday prompt?')) return false;",
+        expectedReason: 'unexpected_confirm_text',
+      },
+      {
+        label: 'missing onclick when dialog expected refuses toggle',
+        contract: SYNTHETIC_PORTAL_CONTRACT,
+        onclick: null,
+        expectedReason: 'unexpected_confirm_text',
+      },
+      {
+        label: 'unexpected confirm() when contract expects none refuses toggle',
+        contract: {
+          ...SYNTHETIC_PORTAL_CONTRACT,
+          holidayToggleConfirm: { kind: 'none' },
+        },
+        onclick: "if (!confirm('Convert TZ4 to holidays?')) return false;",
+        expectedReason: 'unexpected_confirm_text',
+      },
+    ];
+
+    for (const c of cases) {
+      let dispatched = 0;
+      const env = createFakeConfigEnv({
+        contract: c.contract,
+        controls: {
+          chkHolidaysForSecurityLevels: new FakeInput('chkHolidaysForSecurityLevels', {
+            type: 'checkbox',
+            checked: false,
+            onclick: c.onclick,
+          }),
+        },
+      });
+      await assert.rejects(
+        () =>
+          updateHolidaySchedule(
+            env.session,
+            '10001',
+            { holidaysForSecurityLevels: true, holidays: [] },
+            {
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof DkCloudIncompleteReadError, c.label);
+          assert.equal(err.details?.reason, c.expectedReason, c.label);
+          return true;
+        },
+      );
+      assert.equal(dispatched, 0, c.label);
+      assert.equal(
+        env.clicks.some((click) => click.selector.includes('chkHolidaysForSecurityLevels')),
+        false,
+        c.label,
+      );
+    }
+
+    // Valid kind: 'none' succeeds without confirmText.
+    const noneEnv = createFakeConfigEnv({
+      contract: {
+        ...SYNTHETIC_PORTAL_CONTRACT,
+        holidayToggleConfirm: { kind: 'none' },
+      },
+      controls: {
+        chkHolidaysForSecurityLevels: new FakeInput('chkHolidaysForSecurityLevels', {
+          type: 'checkbox',
+          checked: false,
+          onclick: 'window.__fireEndRequest(null);',
+        }),
+      },
+    });
+    let noneDispatched = 0;
+    await updateHolidaySchedule(
+      noneEnv.session,
+      '10001',
+      { holidaysForSecurityLevels: true, holidays: [] },
+      {
+        onDispatch: () => {
+          noneDispatched += 1;
+        },
+      },
+    );
+    assert.equal(noneDispatched, 2);
+
+    // Unchanged toggle skips contract check even on PRODUCTION_PORTAL_CONTRACT.
+    const unchangedEnv = createFakeConfigEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
+    await updateHolidaySchedule(unchangedEnv.session, '10001', {
+      holidaysForSecurityLevels: false,
+      holidays: [],
+    });
+  });
+
+  test('Y-6: popup navigation and inner action share one absolute deadline', async () => {
+    const realNow = Date.now;
+    try {
+      const env = createFakeConfigEnv({
+        timeoutMs: 120,
+        gotoDelayMs: 140,
+      });
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          updatePreferences(env.session, 200, {
+            onDispatch: () => {
+              dispatched += 1;
+            },
+          }),
+        DkCloudTimeoutError,
+      );
+      assert.equal(dispatched, 0);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  test('Y-9: ScheduledTransfers requires non-null decision columns while optional text may be null', async () => {
+    const slotControls: Record<string, FakeInput> = {};
+    for (const s of ['A', 'B', 'C', 'D'] as const) {
+      for (const d of ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const) {
+        slotControls[`chkDataTransferSched_${s}_${d}`] = new FakeInput(
+          `chkDataTransferSched_${s}_${d}`,
+          { type: 'checkbox', checked: d === 'Mon' },
+        );
+      }
+      slotControls[`chkDataTransferSched_${s}_SndDta`] = new FakeInput(
+        `chkDataTransferSched_${s}_SndDta`,
+        { type: 'checkbox', checked: s === 'A' },
+      );
+      slotControls[`chkDataTransferSched_${s}_RcvTran`] = new FakeInput(
+        `chkDataTransferSched_${s}_RcvTran`,
+        { type: 'checkbox', checked: false },
+      );
+      slotControls[`chkDataTransferSched_${s}_Repeat`] = new FakeInput(
+        `chkDataTransferSched_${s}_Repeat`,
+        { type: 'checkbox', checked: false },
+      );
+      slotControls[`txtDataTransferSched_${s}_Time`] = new FakeInput(
+        `txtDataTransferSched_${s}_Time`,
+        { value: '06:00' },
+      );
+    }
+
+    const nullOptional = createFakeConfigEnv({
+      controls: slotControls,
+      grids: {
+        grdDataTransferSched: {
+          cols: [
+            'EntrySystemID',
+            'Enabled',
+            'Name',
+            'Sched_A',
+            'Sched_B',
+            'Sched_C',
+            'Sched_D',
+            'LastActivity',
+            'ModifiedSince',
+            'LastReceived',
+          ],
+          rows: [
+            {
+              EntrySystemID: '10001',
+              Enabled: true,
+              Name: null,
+              Sched_A: true,
+              Sched_B: false,
+              Sched_C: false,
+              Sched_D: false,
+              LastActivity: null,
+              ModifiedSince: null,
+              LastReceived: null,
+            },
+          ],
+        },
+      },
+    });
+    const parsed = await readScheduledTransfersFromPage(nullOptional.page);
+    assert.equal(parsed.systems[0]?.name, '');
+    assert.equal(parsed.systems[0]?.modifiedSince, '');
+    assert.equal(parsed.systems[0]?.lastActivity, null);
+    assert.equal(parsed.systems[0]?.lastReceived, null);
+
+    for (const col of ['EntrySystemID', 'Enabled', 'Sched_A'] as const) {
+      const row: Record<string, unknown> = {
+        EntrySystemID: '10001',
+        Enabled: true,
+        Sched_A: true,
+        Sched_B: false,
+        Sched_C: false,
+        Sched_D: false,
+      };
+      row[col] = null;
+      const bad = createFakeConfigEnv({
+        controls: slotControls,
+        grids: {
+          grdDataTransferSched: {
+            cols: ['EntrySystemID', 'Enabled', 'Sched_A', 'Sched_B', 'Sched_C', 'Sched_D'],
+            rows: [row],
+          },
+        },
+      });
+      await assert.rejects(
+        () => readScheduledTransfersFromPage(bad.page),
+        (err: unknown) => err instanceof DkCloudIncompleteReadError && err.message.includes(col),
+      );
+    }
+  });
+});
+
+describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
+  let portal: MockPortalServer;
+  let browser: Browser;
+
+  before(async () => {
+    portal = await startMockPortal();
+    browser = await launchTestBrowser();
+  });
+
+  after(async () => {
+    await browser.close();
+    await portal.close();
+  });
+
+  test('getActiveSendSlots returns only enabled sendData slots for unique entrySystemId', () => {
+    const sched = makeScheduleFixture();
+    assert.deepEqual(getActiveSendSlots(sched, '10001'), ['A', 'C']);
+    assert.deepEqual(getActiveSendSlots(sched, '10002'), []);
+    assert.throws(() => getActiveSendSlots(sched, '99999'), DkCloudIncompleteReadError);
+  });
+
+  test('D-14: setRelayControl dispatches input/change events and parses descriptions safely', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    portal.state.relayEvents = [];
+    try {
+      const state = await setRelayControl(session, '10001', [{ relayCode: '00', active: true }]);
+      assert.equal(state.relays[0]?.relayCode, '00');
+      assert.equal(state.relays[0]?.description, 'Main Gate (North)');
+      assert.deepEqual(portal.state.relayEvents.sort(), [
+        'relay:active:change',
+        'relay:active:input',
+        'relay:inactive:change',
+        'relay:inactive:input',
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('D-15: exportTransactions rejects login redirects and non-CSV Content-Type', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      portal.state.exportMode = 'csv';
+      const buf = await exportTransactions(session, '10001');
+      assert.match(buf.toString('utf8'), /Alice,101/);
+
+      portal.state.exportMode = 'redirect-login';
+      await assert.rejects(() => exportTransactions(session, '10001'), DkCloudSessionExpiredError);
+
+      portal.state.exportMode = 'html-error';
+      await assert.rejects(() => exportTransactions(session, '10001'), DkCloudTransportError);
+    } finally {
+      portal.state.exportMode = 'csv';
+      await session.close();
+    }
+  });
+
+  test('D-16: gap loops continue instead of breaking early', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const assocs = await getDeviceAssociations(session, '10001');
+      assert.deepEqual(
+        assocs.map((a) => a.index),
+        [0, 3],
+      );
+      const holidays = await getHolidaySchedule(session, '10001');
+      assert.deepEqual(
+        holidays.holidays.map((h) => h.seq),
+        [1, 5],
+      );
+      const refs = await getElevatorReferences(session, '10001');
+      assert.deepEqual(
+        refs.map((r) => r.index),
+        [1, 4],
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('D-17: missing DOM controls and invalid ranges fail closed', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      await assert.rejects(() => updatePreferences(session, 0), DkCloudValidationError);
+      await assert.rejects(
+        () =>
+          updateElevatorReferences(session, '10001', [
+            { index: 1, text: 'A'.repeat(20), elevators: {} },
+          ]),
+        DkCloudValidationError,
+      );
+      await assert.rejects(
+        () =>
+          updateSecurityLevel(session, '10001', {
+            level: '02',
+            timeZone: 1,
+            description: 'Test',
+            beginTime: '00:00',
+            endTime: '23:59',
+            days: {
+              sun: true,
+              mon: true,
+              tue: true,
+              wed: true,
+              thu: true,
+              fri: true,
+              sat: true,
+            },
+            relays: { 18: true },
+            floors: {},
+          }),
+        DkCloudIncompleteReadError,
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('D-18: updateAntiPassBack rejects mutually exclusive resync flags', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      await assert.rejects(
+        () =>
+          updateAntiPassBack(session, '10001', {
+            resyncAllDevices: true,
+            enableResyncList: true,
+          }),
+        DkCloudValidationError,
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('D-19: SysMsg reads both text sets without switching when both panels are present and refuses implicit mode switches', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    portal.state.sysMsgModeSwitched = false;
+    portal.state.sysMsgModeSwitches = [];
+    portal.state.sysMsgSaveClicked = false;
+    const savedSingle = portal.state.singleLineMessage;
+    const savedInstr = portal.state.singleLineInstructions;
+    const savedEight: [string, string, string, string] = [...portal.state.eightLineMessages];
+    const savedEightInstr: [string, string, string, string] = [
+      ...portal.state.eightLineInstructions,
+    ];
+    try {
+      portal.state.sysMsgMode = '8 Line';
+      const eightLine = await getSystemMessage(session, '10001');
+      assert.equal(eightLine.mode, '8 Line');
+      assert.equal(eightLine.singleLineMessage, savedSingle);
+      assert.equal(eightLine.singleLineInstructions, savedInstr);
+      assert.deepEqual(eightLine.eightLineMessages, savedEight);
+      assert.deepEqual(eightLine.eightLineInstructions, savedEightInstr);
+      assert.equal(portal.state.sysMsgModeSwitched, false);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      await assert.rejects(
+        () =>
+          updateSystemMessage(session, '10001', { mode: 'Single Line', singleLineMessage: 'HI' }),
+        DkCloudValidationError,
+      );
+      await assert.rejects(
+        () =>
+          updateSystemMessage(session, '10001', {
+            mode: '8 Line',
+            singleLineMessage: 'HI',
+          } as unknown as SystemMessageUpdate),
+        DkCloudValidationError,
+      );
+      assert.equal(portal.state.sysMsgModeSwitched, false);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      await updateSystemMessage(session, '10001', {
+        mode: '8 Line',
+        eightLineMessages: ['A', 'B', 'C', 'D'],
+      });
+      assert.equal(portal.state.sysMsgModeSwitched, false);
+      assert.equal(portal.state.sysMsgSaveClicked, true);
+    } finally {
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.singleLineMessage = savedSingle;
+      portal.state.singleLineInstructions = savedInstr;
+      portal.state.eightLineMessages = savedEight;
+      portal.state.eightLineInstructions = savedEightInstr;
+      await session.close();
+    }
+  });
+
+  test('U-3: SysMsg switches radio to read inactive panel, restores mode, never saves on read, and honors deadline', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    const savedSingle = portal.state.singleLineMessage;
+    const savedInstr = portal.state.singleLineInstructions;
+    const savedEight: [string, string, string, string] = [...portal.state.eightLineMessages];
+    const savedEightInstr: [string, string, string, string] = [
+      ...portal.state.eightLineInstructions,
+    ];
+    try {
+      portal.state.sysMsgSeparatePanels = true;
+
+      // Starting in Single Line mode: switch -> 8 Line, read, switch back -> Single Line, never save.
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.sysMsgModeSwitches = [];
+      portal.state.sysMsgSaveClicked = false;
+      const single = await getSystemMessage(session, '10001');
+      assert.equal(single.mode, 'Single Line');
+      assert.equal(single.singleLineMessage, savedSingle);
+      assert.equal(single.singleLineInstructions, savedInstr);
+      assert.deepEqual(single.eightLineMessages, savedEight);
+      assert.deepEqual(single.eightLineInstructions, savedEightInstr);
+      assert.deepEqual(portal.state.sysMsgModeSwitches, ['8 Line', 'Single Line']);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      // Starting in 8 Line mode: switch -> Single Line, read, switch back -> 8 Line, never save.
+      portal.state.sysMsgMode = '8 Line';
+      portal.state.sysMsgModeSwitches = [];
+      portal.state.sysMsgSaveClicked = false;
+      const eight = await getSystemMessage(session, '10001');
+      assert.equal(eight.mode, '8 Line');
+      assert.equal(eight.singleLineMessage, savedSingle);
+      assert.equal(eight.singleLineInstructions, savedInstr);
+      assert.deepEqual(eight.eightLineMessages, savedEight);
+      assert.deepEqual(eight.eightLineInstructions, savedEightInstr);
+      assert.deepEqual(portal.state.sysMsgModeSwitches, ['Single Line', '8 Line']);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      // Already-expired deadline refuses to open or switch radio.
+      portal.state.sysMsgModeSwitches = [];
+      portal.state.sysMsgSaveClicked = false;
+      await assert.rejects(
+        () => getSystemMessage(session, '10001', { deadlineAt: Date.now() - 10 }),
+        DkCloudTimeoutError,
+      );
+      assert.deepEqual(portal.state.sysMsgModeSwitches, []);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      // updateSystemMessage on separate panels checks both sets, refuses mode change, and preserves inactive fields.
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.sysMsgModeSwitches = [];
+      portal.state.sysMsgSaveClicked = false;
+      await assert.rejects(
+        () =>
+          updateSystemMessage(session, '10001', {
+            mode: '8 Line',
+            eightLineMessages: ['X', 'X', 'X', 'X'],
+          }),
+        DkCloudValidationError,
+      );
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+
+      portal.state.sysMsgModeSwitches = [];
+      let seenBefore: unknown;
+      await updateSystemMessage(
+        session,
+        '10001',
+        {
+          mode: 'Single Line',
+          singleLineMessage: 'NEW SINGLE',
+        },
+        {
+          verifyBefore: (actual) => {
+            seenBefore = actual;
+          },
+        },
+      );
+      assert.deepEqual(seenBefore, single);
+      assert.deepEqual(portal.state.sysMsgModeSwitches, ['8 Line', 'Single Line']);
+      assert.equal(portal.state.singleLineMessage, 'NEW SINGLE');
+      assert.deepEqual(portal.state.eightLineMessages, savedEight);
+      assert.deepEqual(portal.state.eightLineInstructions, savedEightInstr);
+
+      // Portal failing to restore active radio fails closed with DkCloudIncompleteReadError.
+      await session.getContext().route('**/SysMsg.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          'window.__switchSysMsgMode = async (mode, el) => {',
+          `window.__switchSysMsgMode = async (mode, el) => {
+            if (mode === 'Single Line') {
+              document.getElementById('rblLines_1').checked = true;
+            }`,
+        );
+        await route.fulfill({ response: res, body });
+      });
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.sysMsgSaveClicked = false;
+      await assert.rejects(() => getSystemMessage(session, '10001'), DkCloudIncompleteReadError);
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+    } finally {
+      await session.getContext().unroute('**/SysMsg.aspx*');
+      portal.state.sysMsgSeparatePanels = false;
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.singleLineMessage = savedSingle;
+      portal.state.singleLineInstructions = savedInstr;
+      portal.state.eightLineMessages = savedEight;
+      portal.state.eightLineInstructions = savedEightInstr;
+      await session.close();
+    }
+  });
+
+  test('D-03: changePhoneOrMasterCode and resetLastTransactionAddress wait on post response', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const msg1 = await changePhoneOrMasterCode(session, {
+        existingPhone: '5550100',
+        existingMasterCode: '1234',
+        newPhone: '5550101',
+        newMasterCode: '4321',
+        loginId: 'testuser',
+        password: 'testpass',
+      });
+      assert.match(msg1, /Updated phone and master code/);
+      const msg2 = await resetLastTransactionAddress(session, '5550100', '1234');
+      assert.match(msg2, /Transaction address reset/);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('W-12 & Y-6: missing screens time out with TIMEOUT and ScheduledTransfers renders all controls', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 500);
+    try {
+      const sched = await getScheduledTransfers(session);
+      assert.equal(sched.slots.length, 4);
+      assert.deepEqual(getActiveSendSlots(sched, '10001'), ['A']);
+
+      portal.state.missingScreens = [
+        '/FacilityCodes.aspx',
+        '/Relays.aspx',
+        '/SysMsg.aspx',
+        '/HolidaySchedule.aspx',
+        '/Preferences.aspx',
+      ];
+      await assert.rejects(() => getFacilityCodes(session, '10001'), DkCloudTimeoutError);
+      await assert.rejects(() => getRelaysConfig(session, '10001'), DkCloudTimeoutError);
+      await assert.rejects(() => getSystemMessage(session, '10001'), DkCloudTimeoutError);
+      await assert.rejects(() => getHolidaySchedule(session, '10001'), DkCloudTimeoutError);
+      await assert.rejects(() => getPreferences(session), DkCloudTimeoutError);
+    } finally {
+      portal.state.missingScreens = [];
+      await session.close();
+    }
+  });
+
+  test('Y-8: HolidaySchedule toggle accepts confirm dialog when contracted and toggles without dialog for none', async () => {
+    try {
+      portal.state.holidayToggleDialog = true;
+      const dialogSession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        5000,
+        SYNTHETIC_PORTAL_CONTRACT,
+      );
+      try {
+        let dispatched = 0;
+        await updateHolidaySchedule(
+          dialogSession,
+          '10001',
+          { holidaysForSecurityLevels: true, holidays: [] },
+          {
+            onDispatch: () => {
+              dispatched += 1;
+            },
+          },
+        );
+        assert.equal(dispatched, 2);
+      } finally {
+        await dialogSession.close();
+      }
+
+      portal.state.holidayToggleDialog = false;
+      const noDialogSession = await openMockSession(browser, portal.baseUrl, 5000, {
+        ...SYNTHETIC_PORTAL_CONTRACT,
+        holidayToggleConfirm: { kind: 'none' },
+      });
+      try {
+        let dispatched = 0;
+        await updateHolidaySchedule(
+          noDialogSession,
+          '10001',
+          { holidaysForSecurityLevels: true, holidays: [] },
+          {
+            onDispatch: () => {
+              dispatched += 1;
+            },
+          },
+        );
+        assert.equal(dispatched, 2);
+      } finally {
+        await noDialogSession.close();
+      }
+    } finally {
+      portal.state.holidayToggleDialog = true;
+    }
+  });
+
+  test('Z-1: popup save clicked before deadlineAt succeeds when portal answers after deadlineAt', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    const context = session.getContext();
+    try {
+      await context.route('**/SysMsg.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          /window\.__fireEndRequest\(null\);/g,
+          'window.__fireEndRequest(null, 450);',
+        );
+        await route.fulfill({ response: res, body });
+      });
+
+      let dispatched = 0;
+      await updateSystemMessage(
+        session,
+        '10001',
+        {
+          mode: 'Single Line',
+          singleLineMessage: 'HELLO',
+          singleLineInstructions: 'DIAL',
+        },
+        {
+          deadlineAt: Date.now() + 250,
+          onDispatch: () => {
+            dispatched += 1;
+          },
+        },
+      );
+      assert.equal(dispatched, 1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('R6-3: getSecurityLevel does not start time-zone postback after deadlineAt expires during level change', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    const context = session.getContext();
+    try {
+      await context.route('**/EntrySystemManager.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          '<option value="02" selected>02</option>',
+          '<option value="02" selected>02</option><option value="03">03</option>',
+        );
+        await route.fulfill({ response: res, body });
+      });
+      await session.getPage().goto(`${portal.baseUrl}/EntrySystemManager.aspx`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await session.getPage().evaluate(() => {
+        const sel = document.getElementById('ddlSecurityLevel') as HTMLSelectElement;
+        sel.onchange = () => {
+          // Real delay pushes past the phase deadline during the level change postback.
+          window.__fireEndRequest?.(null, 250, sel);
+        };
+        const tzBtn = document.getElementById('btn_SecurityLevel_TZ_2') as HTMLButtonElement;
+        tzBtn.onclick = () => {
+          document.body.dataset.tz2Clicked = 'true';
+          window.__fireEndRequest?.(null, 5, tzBtn);
+        };
+      });
+
+      await assert.rejects(
+        () => getSecurityLevel(session, '10001', '03', 2, { deadlineAt: Date.now() + 200 }),
+        DkCloudTimeoutError,
+      );
+      assert.equal(
+        await session.getPage().evaluate(() => document.body.dataset.tz2Clicked ?? ''),
+        '',
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('R6-3: getSecurityLevel times out when final time-zone postback answers after deadlineAt', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const tzBtn = document.getElementById('btn_SecurityLevel_TZ_2') as HTMLButtonElement;
+        tzBtn.onclick = () => {
+          window.__fireEndRequest?.(null, 450, tzBtn);
+        };
+      });
+
+      await assert.rejects(
+        () => getSecurityLevel(session, '10001', '02', 2, { deadlineAt: Date.now() + 200 }),
+        DkCloudTimeoutError,
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('F-2 / R8-2: updateScheduledTransfers with absent EditingCore refuses before onDispatch with zero commits', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const origFind = window.$find;
+        window.$find = (id: string) => {
+          const grid = origFind?.(id) ?? null;
+          if (id === 'grdDataTransferSched' && grid) {
+            return {
+              ...grid,
+              get_behaviors: () => ({
+                get_paging: () => null,
+                get_editingCore: () => null,
+              }),
+            };
+          }
+          return grid;
+        };
+      });
+
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          updateScheduledTransfers(
+            session,
+            { systems: [{ entrySystemId: '10001', enabled: true }] },
+            {
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'missing_editing_core',
+      );
+      assert.equal(dispatched, 0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('R9-2: updateElevatorReferences refuses late change-handler resets before onDispatch', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      await session.getContext().route('**/ElevatorReference.aspx*', async (route) => {
+        const res = await route.fetch();
+        const original = await res.text();
+        const patched = original.replace(
+          '</body>',
+          `<script>
+            (function () {
+              var txt = document.getElementById('txt_1');
+              var chk = document.getElementById('chk_1_1');
+              if (txt) {
+                txt.addEventListener('change', function () {
+                  txt.value = 'Floor 1';
+                });
+              }
+              if (chk) {
+                chk.addEventListener('change', function () {
+                  chk.checked = true;
+                });
+              }
+            })();
+          </script></body>`,
+        );
+        await route.fulfill({ response: res, body: patched });
+      });
+
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          updateElevatorReferences(
+            session,
+            '10001',
+            [{ index: 1, text: 'Lobby', elevators: { 1: false } }],
+            {
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            },
+          ),
+        DkCloudValidationError,
+      );
+      assert.equal(dispatched, 0);
+    } finally {
+      await session.close();
+    }
+  });
+});

@@ -31,13 +31,13 @@ npm run build
 ## Quick Start
 
 ```ts
-import { DoorKingClient } from "doorking-cloud-sdk";
+import { DoorKingClient } from 'doorking-cloud-sdk';
 
 const client = await DoorKingClient.login({
   username: process.env.DK_USERNAME!,
   password: process.env.DK_PASSWORD!,
   headless: true,
-  channel: "chrome",
+  channel: 'chrome',
 });
 
 try {
@@ -48,14 +48,14 @@ try {
   // 2. Extract everything for a gate (strictly read-only)
   const snapshot = await client.extractAll(gateId);
   console.log(
-    `${snapshot.entrySystem.entrySystemName}: ${snapshot.residents.length} residents, ${snapshot.transactions.length} transactions`
+    `${snapshot.entrySystem.entrySystemName}: ${snapshot.residents.length} residents, ${snapshot.transactions.length} transactions`,
   );
 
   // 3. Add a resident with an initial card/device
   await client.addResident(
     gateId,
-    { name: "Doe, Jane", directoryCode: "927", entryCode: "4321", securityLevel: "01" },
-    { device: "65001", notes: "Primary fob" }
+    { name: 'Doe, Jane', directoryCode: '927', entryCode: '4321', securityLevel: '01' },
+    { device: '65001', notes: 'Primary fob' },
   );
 
   // 4. Push cloud changes to physical gate hardware ("Snd Data")
@@ -66,7 +66,7 @@ try {
   await client.receiveTransactions(gateId);
   await client.waitForIdle(gateId);
   const transactions = await client.getTransactions(gateId);
-  console.log("Latest event:", transactions[0]);
+  console.log('Latest event:', transactions[0]);
 } finally {
   await client.logout();
   await client.close();

@@ -1,0 +1,3584 @@
+/**
+ * @module sdk/dom-helpers
+ * Hardened Playwright DOM, ASP.NET AJAX UpdatePanel, and Infragistics WebDataGrid helpers.
+ */
+
+import crypto from 'node:crypto';
+import {
+  type BrowserContext,
+  type Dialog,
+  type ElementHandle,
+  type Locator,
+  type Page,
+} from 'playwright-core';
+import {
+  DkCloudIncompleteReadError,
+  DkCloudSessionExpiredError,
+  DkCloudTimeoutError,
+  DkCloudTransportError,
+  DkCloudValidationError,
+} from './errors.ts';
+import {
+  assertPageUsable,
+  assertWithinDeadline,
+  elementHandleDispose,
+  isPageUnusable,
+  locatorClick,
+  locatorElementHandle,
+  locatorGetAttribute,
+  locatorScrollIntoViewIfNeeded,
+  markPageUnusable,
+  pageEvaluate,
+  pageGoto,
+  pageWaitForSelector,
+  raceWithDeadline,
+  remainingTimeoutMs,
+  resolvePageDeadline,
+  safeUrlPath,
+  type PageBudget,
+} from './page-io.ts';
+
+export { assertWithinDeadline, isPageUnusable, raceWithDeadline, remainingTimeoutMs };
+
+/** Supported navigation sections in the left `#tvw` TreeView. */
+export type TreeSection =
+  | 'EntrySystems'
+  | 'ScheduledTransfers'
+  | 'Resident'
+  | 'SysInfo'
+  | 'HoldOpen'
+  | 'Security'
+  | 'AntiPass'
+  | 'Transactions';
+
+/** Result payload stored per correlation ID for an ASP.NET async postback. */
+export interface DkPostBackResult {
+  error: string | null;
+  missingSlot?: boolean;
+  uncorrelatedEnd?: boolean;
+  abortedReason?: 'postback_aborted' | 'missing_aborted_state';
+  validationErrors?: string[];
+}
+
+/** Settlement outcome returned by {@link waitForAsyncPostBack} and {@link dispatchWrite}. */
+export type PostBackOutcome = 'postback' | 'navigated';
+
+/** Options controlling {@link waitForAsyncPostBack}. */
+export interface WaitForAsyncPostBackOptions {
+  /** Timeout in milliseconds (default: `30000`). */
+  timeoutMs?: number;
+  /**
+   * When `true`, allows a full same-origin non-login navigation during the postback
+   * (returning `'navigated'`). Both missing-slot and destroyed-context paths behave identically.
+   */
+  allowRedirect?: boolean;
+  /** Optional epoch-ms deadline checked after acquiring the FIFO queue lock and before trigger dispatch. */
+  deadlineAt?: number;
+  /** Optional abort signal used to cancel the postback wait immediately (e.g. dismissed dialog). */
+  signal?: AbortSignal;
+}
+
+/** Write-lifecycle callbacks notifying callers when a portal write crosses the dispatch boundary. */
+export interface WriteDispatchOptions {
+  /** Absolute epoch-ms deadline; no click or commit may start once reached. */
+  deadlineAt?: number;
+  /**
+   * Called immediately before the irreversible click or commit fires (after pre-write checks).
+   * Once called, dispatch evidence is permanent and never withdrawn.
+   */
+  onDispatch?: () => void;
+}
+
+/** Options accepted by directory and configuration mutators with an optional pre-write check. */
+export interface MutatorOptions<TBefore> extends WriteDispatchOptions {
+  /**
+   * Called with the value read from the same loaded form immediately before the first mutation.
+   * Throwing aborts the mutator with zero portal writes.
+   */
+  verifyBefore?: (current: TBefore) => void | Promise<void>;
+}
+
+/** Separate start and post-dispatch answer timeout budgets required by {@link dispatchWrite}. */
+export interface WriteBudgets {
+  /** Maximum time in milliseconds allowed for the click/commit to start (checked alongside `deadlineAt`). */
+  startTimeoutMs: number;
+  /** Maximum time in milliseconds to wait for the portal's postback/navigation answer after dispatch. */
+  answerTimeoutMs: number;
+  /**
+   * Optional absolute epoch-ms ceiling for waiting on the portal's answer after dispatch
+   * (e.g. `settleDeadlineAt` on Send). Never truncates the answer wait to the click `deadlineAt`.
+   */
+  answerDeadlineAt?: number;
+}
+
+/** One live DOM/grid precondition verified inside {@link dispatchWrite} immediately before trigger. */
+export type FormFieldExpectation =
+  | { kind: 'select'; id: string; label: string }
+  | { kind: 'value'; id: string; value: string }
+  | { kind: 'checked'; id: string; checked: boolean }
+  | { kind: 'editingCore'; gridId: string };
+
+/** Final read-only check executed inside {@link dispatchWrite} before `onDispatch` and re-checked atomically with trigger. */
+export type PreDispatchCheck =
+  | { kind: 'form'; screen?: string; fields: readonly FormFieldExpectation[] }
+  | {
+      kind: 'gridCell';
+      gridId: string;
+      key: GridRowKey;
+      rowKey: string;
+      columnKey: string;
+      doCommit: boolean;
+    }
+  | { kind: 'none' };
+
+/** Explicit marker passed as `finalCheck` for writes with no form or grid fields to verify. */
+export const NO_FIELD_FINAL_CHECK: PreDispatchCheck = { kind: 'none' };
+
+/** Options controlling {@link dispatchWrite}. */
+export interface DispatchWriteOptions extends WriteDispatchOptions, WriteBudgets {
+  /** Human-readable action name used in timeout error messages. */
+  action: string;
+  /** Allow a same-origin non-login full navigation after the trigger (e.g. `SendData.aspx` `#btnOK`). */
+  allowRedirect?: boolean;
+  /**
+   * Exact text for a single expected `confirm` dialog. When set, accepts the first matching
+   * `confirm` and dismisses everything else (failing if no matching confirm appears).
+   * When omitted, every dialog is dismissed.
+   */
+  confirmText?: string;
+  /**
+   * Required read-only check executed inside the per-page FIFO queue after `trial: true`
+   * actionability and immediately before `onDispatch()`, then re-verified synchronously in the
+   * same JS turn as `el.click()` / `commit()`. Pass {@link NO_FIELD_FINAL_CHECK} explicitly
+   * for writes with no form or grid fields to verify. Refusals before `onDispatch()` leave no evidence.
+   */
+  finalCheck: PreDispatchCheck;
+}
+
+/** Identifies a grid row by a named column value or by its single-component `get_dataKey()` value. */
+export type GridRowKey = { kind: 'column'; name: string } | { kind: 'dataKey'; name: string };
+
+/** Grid row paired with its raw Infragistics `get_dataKey()` array. */
+export interface GridDataRow<T extends Record<string, unknown> = Record<string, unknown>> {
+  cells: T;
+  dataKey: unknown[];
+}
+
+/** Options controlling {@link readWebDataGrid}. */
+export interface ReadWebDataGridOptions {
+  /** Column keys that must exist on the grid; missing columns throw `CLOUD_INCOMPLETE_READ`. */
+  columns: readonly string[];
+  /**
+   * Column keys whose cell objects and values must be non-null/non-undefined.
+   * Defaults to `columns`.
+   */
+  nonNullColumns?: readonly string[];
+  /** Return each row as `{ cells, dataKey }` including its `get_dataKey()` array. */
+  includeDataKey?: boolean;
+  /** Walk all pages when the grid uses paging (default: `true`). */
+  allPages?: boolean;
+  /** Timeout in milliseconds for paging postbacks (default: `30000`). */
+  timeoutMs?: number;
+  /** Optional absolute epoch-ms deadline bounding grid traversal postbacks. */
+  deadlineAt?: number;
+}
+
+/** Options controlling {@link withPopupPage}. */
+export interface WithPopupPageOptions {
+  /** Per-popup fallback timeout in milliseconds when `deadlineAt` is absent (default: `30000`). */
+  timeoutMs?: number;
+  /** Absolute epoch-ms deadline shared by navigation, readiness wait, and callback work. */
+  deadlineAt?: number;
+}
+
+/** Builds {@link DispatchWriteOptions} from mutator lifecycle options with explicit start/answer budgets and required `finalCheck`. */
+export function toDispatchOptions(
+  action: string,
+  budgets: WriteBudgets,
+  options: WriteDispatchOptions | undefined,
+  extra: Pick<DispatchWriteOptions, 'finalCheck'> &
+    Partial<Pick<DispatchWriteOptions, 'allowRedirect' | 'confirmText'>>,
+): DispatchWriteOptions {
+  return {
+    action,
+    startTimeoutMs: budgets.startTimeoutMs,
+    answerTimeoutMs: budgets.answerTimeoutMs,
+    answerDeadlineAt: budgets.answerDeadlineAt,
+    deadlineAt: options?.deadlineAt,
+    onDispatch: options?.onDispatch,
+    ...extra,
+  };
+}
+
+/** Target of {@link dispatchWrite}: a clickable `Locator`, a grid EditingCore commit, or an atomic grid cell commit. */
+export type WriteTarget =
+  | { kind: 'click'; locator: Locator; expectedPostBackElementId?: string }
+  | {
+      kind: 'commit';
+      gridId: string;
+      run: (timeoutMs: number) => Promise<void>;
+      expectedPostBackElementId?: string;
+    }
+  | {
+      kind: 'gridCellCommit';
+      gridId: string;
+      key: GridRowKey;
+      rowKey: string;
+      columnKey: string;
+      value: boolean;
+      expectedPostBackElementId?: string;
+    };
+
+/** Options controlling {@link setGridCheckboxCell}. */
+export interface SetGridCheckboxCellOptions extends WriteDispatchOptions {
+  /** Commit the edit via Infragistics EditingCore (default: `true`). */
+  commit?: boolean;
+  /** Timeout in milliseconds for grid traversal and starting the commit (default: `30000`). */
+  timeoutMs?: number;
+  /** Timeout in milliseconds to wait for the commit postback answer (default: `timeoutMs`). */
+  answerTimeoutMs?: number;
+  /** Optional absolute epoch-ms ceiling for waiting on the commit postback answer. */
+  answerDeadlineAt?: number;
+  /** Action name used in deadline timeout errors. */
+  action?: string;
+}
+
+/** Options controlling {@link navigateTree}. */
+export interface NavigateTreeOptions {
+  /** Timeout in milliseconds (default: `30000`). */
+  timeoutMs?: number;
+  /** When `true`, click the tree node even if the section marker is already loaded. */
+  refresh?: boolean;
+  /** Optional absolute epoch-ms deadline bounding tree navigation postbacks. */
+  deadlineAt?: number;
+}
+
+/** Control value kind read by {@link readControls}. */
+export type ControlReadKind = 'value' | 'checked' | 'text' | 'options';
+
+/** Select option returned by {@link readControls} for `kind: 'options'`. */
+export interface SelectOption {
+  value: string;
+  text: string;
+}
+
+/** Descriptor for one required DOM control in {@link readControls}. */
+export interface ControlDescriptor<K extends ControlReadKind = ControlReadKind> {
+  id: string;
+  kind: K;
+}
+
+/** Value type produced by {@link readControls} for a given {@link ControlReadKind}. */
+export interface ControlValueMap {
+  value: string;
+  checked: boolean;
+  text: string;
+  options: SelectOption[];
+}
+
+/** Mapped result type for {@link readControls}. */
+export type ReadControlsResult<S extends Record<string, ControlDescriptor>> = {
+  [P in keyof S]: ControlValueMap[S[P]['kind']];
+};
+
+interface PageRequestManagerBeginArgs {
+  get_postBackElement?: () => Element | null | undefined;
+  get_request?: () => unknown;
+}
+
+interface PageRequestManagerResponse {
+  get_webRequest?: () => unknown;
+  get_aborted?: () => boolean;
+}
+
+interface PageRequestManagerEndArgs {
+  get_error(): Error | null;
+  set_errorHandled(handled: boolean): void;
+  get_response?: () => PageRequestManagerResponse | null | undefined;
+}
+
+interface PageRequestManagerInstance {
+  add_beginRequest?: (fn: (sender: unknown, args: PageRequestManagerBeginArgs) => void) => void;
+  remove_beginRequest?: (fn: unknown) => void;
+  add_endRequest(fn: (sender: unknown, args: PageRequestManagerEndArgs) => void): void;
+  remove_endRequest(fn: unknown): void;
+  get_isInAsyncPostBack(): boolean;
+}
+
+interface AspNetValidator {
+  isvalid?: boolean;
+  errormessage?: string;
+  textContent?: string | null;
+}
+
+interface InfragisticsColumn {
+  get_key(): string;
+  get_headerText(): string;
+  get_hidden(): boolean;
+}
+
+interface InfragisticsCell {
+  get_value(): unknown;
+  set_value(value: unknown): void;
+}
+
+interface InfragisticsRow {
+  get_dataKey(): unknown[];
+  get_element(): HTMLElement;
+  get_cellByColumnKey(key: string): InfragisticsCell | null;
+}
+
+interface InfragisticsPaging {
+  get_pageIndex(): number;
+  get_pageCount(): number;
+  get_pageSize(): number;
+  set_pageIndex(index: number): void;
+}
+
+interface InfragisticsEditingCore {
+  commit(): void;
+}
+
+interface InfragisticsGrid {
+  get_columns(): {
+    get_length(): number;
+    get_column(index: number): InfragisticsColumn;
+  };
+  get_rows(): {
+    get_length(): number;
+    get_row(index: number): InfragisticsRow;
+  };
+  get_behaviors(): {
+    get_paging?: () => InfragisticsPaging | null;
+    get_editingCore?: () => InfragisticsEditingCore | null;
+  };
+}
+
+interface GridRowMatch {
+  pageIndex: number;
+  rowIndex: number;
+  rowkeyAttr: string | null;
+  tdIndex: number;
+}
+
+declare global {
+  interface Window {
+    __dkPostBackQueue?: Record<string, Promise<DkPostBackResult>>;
+    __dkPostBackCancels?: Record<string, () => void>;
+    __dkPostBackSettled?: Record<string, boolean>;
+    Page_IsValid?: boolean;
+    Page_Validators?: AspNetValidator[];
+    processMonth?: (el: HTMLSelectElement) => void;
+    setSecurityLevelHdr?: () => void;
+    Sys?: {
+      WebForms?: {
+        PageRequestManager?: {
+          getInstance(): PageRequestManagerInstance;
+        };
+      };
+      Application?: {
+        getComponents(): Array<{ get_id(): string }>;
+      };
+    };
+    $find?: (id: string) => InfragisticsGrid | null;
+    PageMethods?: {
+      getServerMsgStatus(
+        guid: string,
+        userId: string,
+        onSuccess: (res: string) => void,
+        onFailed: (err: { get_message?: () => string }) => void,
+      ): void;
+    };
+  }
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const ERROR_MESSAGE_PATTERN =
+  /\b(error|invalid|required|failed|failure|cannot|unable|already exists|duplicate|exceeds|denied|must be|not found|not allowed|not valid|too long|out of range|incorrect)\b/i;
+
+const SINGLE_QUOTE_CONFIRM_PATTERN = /\bconfirm\(\s*'((?:\\'|[^'])*)'\s*\)/;
+const DOUBLE_QUOTE_CONFIRM_PATTERN = /\bconfirm\(\s*"((?:\\"|[^"])*)"\s*\)/;
+
+const TREE_SECTION_MARKERS: Record<TreeSection, string> = {
+  EntrySystems: '#grdEntrySystemList',
+  ScheduledTransfers: '#grdDataTransferSched',
+  Resident: '#tc_tpResidents_grdResidents',
+  SysInfo: '#ddlSysInfoMemory',
+  HoldOpen: '#txtHoldOpenBeginTime_1',
+  Security: '#ddlSecurityLevel',
+  AntiPass: '#ddlTrueAntiPassBack',
+  Transactions: '#grdTransactions, #btn_Transactions_Regular',
+};
+
+const pagePostBackChains = new WeakMap<Page, Promise<void>>();
+
+interface WriteCorrelation {
+  expectedSourceEl: ElementHandle<Element> | null;
+  expectedSourceId: string | null;
+  answerDeadlineAt?: number;
+  beforeArm?: () => Promise<void>;
+  preDispatchCheck?: () => Promise<void>;
+  releaseSourceHandle?: () => Promise<void>;
+}
+
+function safeOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+/** Converts an unknown Infragistics grid cell value into a clean string without `[object Object]`. */
+export function cellString(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  return '';
+}
+
+/**
+ * Reads a strictly boolean Infragistics grid cell value.
+ * Throws {@link DkCloudIncompleteReadError} when `value` is not a real boolean.
+ */
+export function cellBoolean(value: unknown, gridId: string, column: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" column "${column}" expected a boolean cell value.`,
+      { gridId, column, actualType: value === null ? 'null' : typeof value },
+    );
+  }
+  return value;
+}
+
+/** Escapes a string for safe interpolation inside a double-quoted CSS attribute selector. */
+export function escapeCssAttrValue(value: string): string {
+  return value
+    .replaceAll('\\', '\\\\')
+    .replaceAll('"', '\\"')
+    .replaceAll('\0', '\\fffd ')
+    .replaceAll('\n', '\\a ')
+    .replaceAll('\r', '\\d ')
+    .replaceAll('\f', '\\c ');
+}
+
+/** Returns `true` if `url` points to a DK Cloud login or root sign-in page. */
+export function isLoginUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const path = parsed.pathname.toLowerCase();
+    return (
+      path === '/' || path === '' || path.endsWith('/login.aspx') || path.endsWith('/default.aspx')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Runs `action` and always awaits `cleanup`. When `action` throws, cleanup failures are
+ * suppressed so the primary typed failure is preserved; otherwise cleanup failures propagate.
+ */
+export async function withCleanup<T>(
+  action: () => Promise<T>,
+  cleanup: () => Promise<void>,
+): Promise<T> {
+  let primaryFailed = false;
+  try {
+    return await action();
+  } catch (err) {
+    primaryFailed = true;
+    throw err;
+  } finally {
+    if (primaryFailed) {
+      try {
+        await cleanup();
+      } catch {
+        // Preserve the primary failure while still attempting resource cleanup.
+      }
+    } else {
+      await cleanup();
+    }
+  }
+}
+
+/**
+ * Reads the literal prompt text from an inline `onclick` `confirm(...)` handler without clicking.
+ * Returns `null` when the attribute is absent or contains no literal `confirm(...)` call.
+ */
+export async function readOnclickConfirmText(
+  locator: Locator,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: 'reading onclick confirm' },
+): Promise<string | null> {
+  const onclick = await locatorGetAttribute(locator, 'onclick', budget);
+  if (onclick === null) {
+    return null;
+  }
+  const single = SINGLE_QUOTE_CONFIRM_PATTERN.exec(onclick);
+  if (single?.[1] !== undefined) {
+    return single[1].replace(/\\(['\\])/g, '$1');
+  }
+  const dbl = DOUBLE_QUOTE_CONFIRM_PATTERN.exec(onclick);
+  if (dbl?.[1] !== undefined) {
+    return dbl[1].replace(/\\(["\\])/g, '$1');
+  }
+  return null;
+}
+
+function isContextDestroyedMessage(message: string): boolean {
+  return (
+    message.includes('Execution context was destroyed') ||
+    message.includes('Cannot find context') ||
+    message.includes('Frame was detached') ||
+    message.includes('Target closed')
+  );
+}
+
+function normalizePostBackOptions(
+  timeoutOrOptions: number | WaitForAsyncPostBackOptions | undefined,
+): {
+  timeoutMs: number;
+  allowRedirect: boolean;
+  deadlineAt: number | undefined;
+  signal: AbortSignal | undefined;
+} {
+  if (typeof timeoutOrOptions === 'number') {
+    return {
+      timeoutMs: timeoutOrOptions,
+      allowRedirect: false,
+      deadlineAt: undefined,
+      signal: undefined,
+    };
+  }
+  return {
+    timeoutMs: timeoutOrOptions?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    allowRedirect: timeoutOrOptions?.allowRedirect ?? false,
+    deadlineAt: timeoutOrOptions?.deadlineAt,
+    signal: timeoutOrOptions?.signal,
+  };
+}
+
+/**
+ * Resets DK Cloud's unsaved-changes flag so navigation does not trigger a blocking confirm dialog.
+ */
+export async function clearUpdateWarning(
+  page: Page,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: 'clearing update warning' },
+): Promise<void> {
+  await pageEvaluate(
+    page,
+    () => {
+      const el = document.getElementById('hdnUpdateWarning') as HTMLInputElement | null;
+      if (el) {
+        el.value = 'n';
+      }
+    },
+    budget,
+  );
+}
+
+async function detectLoginRedirect(page: Page, budget: PageBudget): Promise<boolean> {
+  if (page.isClosed()) {
+    return false;
+  }
+  if (isLoginUrl(page.url())) {
+    return true;
+  }
+  return pageEvaluate(page, () => Boolean(document.getElementById('body_txtUserID')), budget);
+}
+
+async function handlePostBackNavigation(
+  page: Page,
+  originBefore: string,
+  allowRedirect: boolean,
+  answerDeadline: number,
+  domLoadedPromise: Promise<void>,
+  cause?: unknown,
+): Promise<PostBackOutcome> {
+  try {
+    if (!page.isClosed()) {
+      const timeoutMs = Math.max(1, answerDeadline - Date.now());
+      await raceWithDeadline(
+        domLoadedPromise,
+        answerDeadline,
+        `Timed out waiting for navigation after async postback (${timeoutMs}ms).`,
+        { url: safeUrlPath(page.url()), timeoutMs },
+      );
+    }
+    if (
+      await detectLoginRedirect(page, {
+        deadlineAt: answerDeadline,
+        action: 'probing page after async postback navigation',
+        markOnPreExpiry: true,
+      })
+    ) {
+      throw new DkCloudSessionExpiredError(
+        'DK Cloud redirected to login during async postback.',
+        { url: page.isClosed() ? '' : safeUrlPath(page.url()) },
+        cause,
+      );
+    }
+  } catch (navErr) {
+    if (navErr instanceof DkCloudTimeoutError) {
+      markPageUnusable(page);
+    }
+    throw navErr;
+  }
+  const currentOrigin = page.isClosed() ? '' : safeOrigin(page.url());
+  if (allowRedirect && originBefore !== '' && currentOrigin === originBefore) {
+    return 'navigated';
+  }
+  throw new DkCloudTransportError(
+    cause !== undefined
+      ? 'JavaScript execution context was destroyed during ASP.NET async postback.'
+      : 'Pending postback slot disappeared before settling.',
+    { url: page.isClosed() ? '' : safeUrlPath(page.url()) },
+    cause,
+  );
+}
+
+/**
+ * Executes an action that triggers an ASP.NET AJAX UpdatePanel async postback
+ * and waits for `PageRequestManager`'s `endRequest` event using a per-call
+ * correlation ID and per-page FIFO queue.
+ *
+ * Returns `'postback'` for an in-place async postback or `'navigated'` when
+ * `allowRedirect: true` lands on a non-login same-origin page (treating
+ * missing-slot and destroyed-context paths identically).
+ *
+ * Fails closed when `PageRequestManager` is missing, when client-side validation
+ * blocks submission (`Page_IsValid === false` with no postback in flight), or when
+ * the execution context is destroyed without an allowed same-origin redirect.
+ */
+export async function waitForAsyncPostBack(
+  page: Page,
+  trigger: () => Promise<void>,
+  timeoutOrOptions?: number | WaitForAsyncPostBackOptions,
+): Promise<PostBackOutcome> {
+  const { outcome } = await runAsyncPostBack(page, () => trigger(), timeoutOrOptions);
+  return outcome;
+}
+
+async function runAsyncPostBack(
+  page: Page,
+  trigger: (
+    answerDeadline: number,
+    expectedSourceEl: ElementHandle<Element> | null,
+  ) => Promise<void>,
+  timeoutOrOptions?: number | WaitForAsyncPostBackOptions,
+  correlation?: WriteCorrelation,
+): Promise<{ outcome: PostBackOutcome; answerDeadline: number }> {
+  assertPageUsable(page);
+  const { timeoutMs, allowRedirect, deadlineAt, signal } =
+    normalizePostBackOptions(timeoutOrOptions);
+  const previous = pagePostBackChains.get(page) ?? Promise.resolve();
+  const { promise: gate, resolve: releaseChain } = Promise.withResolvers<void>();
+  pagePostBackChains.set(
+    page,
+    previous.then(() => gate),
+  );
+
+  await previous;
+  // Release FIFO before arming anything if the page became unusable or the deadline expired while queued.
+  try {
+    assertPageUsable(page);
+    assertWithinDeadline(deadlineAt, 'arming ASP.NET async postback');
+    assertWithinDeadline(correlation?.answerDeadlineAt, 'arming ASP.NET async postback');
+  } catch (err) {
+    releaseChain();
+    throw err;
+  }
+  if (signal?.aborted) {
+    releaseChain();
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DkCloudTransportError('Postback wait aborted.');
+  }
+
+  // Writes keep their own answer deadline so click deadlines never truncate post-click answers.
+  const answerTimeoutMs = remainingTimeoutMs(
+    correlation !== undefined ? correlation.answerDeadlineAt : deadlineAt,
+    timeoutMs,
+  );
+  const answerDeadline = Date.now() + answerTimeoutMs;
+  const correlationId = crypto.randomUUID();
+  const originBefore = safeOrigin(page.url());
+  let slotArmed = false;
+  let slotCleared = false;
+  let triggerStarted = false;
+  let answerTimedOut = false;
+  const { promise: domLoadedPromise, resolve: resolveDomLoaded } = Promise.withResolvers<void>();
+  const onDomLoaded = (): void => {
+    resolveDomLoaded();
+  };
+  page.on('domcontentloaded', onDomLoaded);
+
+  try {
+    if (correlation?.beforeArm !== undefined) {
+      await correlation.beforeArm();
+      assertWithinDeadline(deadlineAt, 'arming ASP.NET async postback');
+      assertWithinDeadline(correlation.answerDeadlineAt, 'arming ASP.NET async postback');
+    }
+
+    const strictCorrelation = correlation !== undefined;
+    const armBudget: PageBudget = {
+      deadlineAt: Math.min(deadlineAt ?? Infinity, answerDeadline),
+      action: 'arming ASP.NET async postback',
+    };
+    const armed = await pageEvaluate(
+      page,
+      ({ id, ms, strict, expectedSourceEl, expectedSourceId }) => {
+        const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance();
+        if (!prm) {
+          return {
+            ok: false as const,
+            isLogin: Boolean(document.getElementById('body_txtUserID')),
+          };
+        }
+        if (prm.get_isInAsyncPostBack()) {
+          return {
+            ok: false as const,
+            inProgress: true as const,
+            isLogin: false,
+          };
+        }
+        const prmInstance = prm;
+        const canTrackBegin =
+          typeof prmInstance.add_beginRequest === 'function' &&
+          typeof prmInstance.remove_beginRequest === 'function';
+        if (strict && !canTrackBegin) {
+          return {
+            ok: false as const,
+            beginTrackingUnavailable: true as const,
+            isLogin: false,
+          };
+        }
+        const expectedEl = strict
+          ? (expectedSourceEl ??
+            (expectedSourceId !== null ? document.getElementById(expectedSourceId) : null))
+          : null;
+        if (strict && !expectedEl) {
+          return {
+            ok: false as const,
+            missingExpectedSource: true as const,
+            isLogin: false,
+          };
+        }
+
+        const queue = (window.__dkPostBackQueue ??= {});
+        const cancels = (window.__dkPostBackCancels ??= {});
+        const settledMap = (window.__dkPostBackSettled ??= {});
+        settledMap[id] = false;
+        let sawBegin = false;
+        let matchedRequest: unknown = null;
+        const foreignRequests = new Set<unknown>();
+
+        const promise = new Promise<DkPostBackResult>((resolve) => {
+          const detachListeners = (): void => {
+            prmInstance.remove_endRequest(onEnd);
+            if (canTrackBegin) {
+              prmInstance.remove_beginRequest?.(onBegin);
+            }
+          };
+
+          const settle = (result: DkPostBackResult): void => {
+            if (settledMap[id]) {
+              return;
+            }
+            settledMap[id] = true;
+            clearTimeout(timer);
+            detachListeners();
+            resolve(result);
+          };
+
+          const timer = setTimeout(() => {
+            settle({ error: `ASP.NET async postback timed out after ${ms}ms` });
+          }, ms);
+
+          function onBegin(_sender: unknown, args: PageRequestManagerBeginArgs): void {
+            if (settledMap[id]) {
+              return;
+            }
+            sawBegin = true;
+            if (!strict) {
+              return;
+            }
+            if (
+              typeof args?.get_postBackElement !== 'function' ||
+              typeof args?.get_request !== 'function'
+            ) {
+              settle({
+                error: 'ASP.NET beginRequest args omitted get_postBackElement() or get_request().',
+                uncorrelatedEnd: true,
+              });
+              return;
+            }
+            const req: unknown = args.get_request();
+            if (req === null || req === undefined) {
+              settle({
+                error: 'ASP.NET beginRequest returned no request object.',
+                uncorrelatedEnd: true,
+              });
+              return;
+            }
+            if (expectedEl !== null && args.get_postBackElement() === expectedEl) {
+              if (matchedRequest === null) {
+                matchedRequest = req;
+              } else if (matchedRequest !== req) {
+                foreignRequests.add(req);
+              }
+              return;
+            }
+            foreignRequests.add(req);
+          }
+
+          function onEnd(_sender: unknown, args: PageRequestManagerEndArgs): void {
+            if (settledMap[id]) {
+              return;
+            }
+            if (strict) {
+              const response =
+                typeof args?.get_response === 'function' ? args.get_response() : undefined;
+              const webRequest: unknown =
+                response && typeof response.get_webRequest === 'function'
+                  ? response.get_webRequest()
+                  : undefined;
+              if (
+                webRequest !== null &&
+                webRequest !== undefined &&
+                foreignRequests.has(webRequest)
+              ) {
+                foreignRequests.delete(webRequest);
+                return;
+              }
+              if (matchedRequest === null) {
+                settle({
+                  error:
+                    'Observed ASP.NET endRequest without a matching beginRequest for this write.',
+                  uncorrelatedEnd: true,
+                });
+                return;
+              }
+              if (webRequest === null || webRequest === undefined) {
+                settle({
+                  error:
+                    'Observed ASP.NET endRequest without response.get_webRequest() to verify correlation.',
+                  uncorrelatedEnd: true,
+                });
+                return;
+              }
+              if (webRequest !== matchedRequest) {
+                return;
+              }
+              if (!response || typeof response.get_aborted !== 'function') {
+                settle({
+                  error:
+                    'ASP.NET endRequest response omitted get_aborted(); cannot confirm completion.',
+                  abortedReason: 'missing_aborted_state',
+                });
+                return;
+              }
+              if (response.get_aborted() !== false) {
+                settle({
+                  error: 'ASP.NET async postback was aborted before completing.',
+                  abortedReason: 'postback_aborted',
+                });
+                return;
+              }
+            } else if (canTrackBegin && !sawBegin) {
+              settle({
+                error: 'Observed ASP.NET endRequest without a matching beginRequest after arming.',
+                uncorrelatedEnd: true,
+              });
+              return;
+            }
+
+            const err = args.get_error();
+            if (err) {
+              args.set_errorHandled(true);
+              settle({ error: err.message || String(err) });
+              return;
+            }
+            settle({ error: null });
+          }
+
+          cancels[id] = () => {
+            settle({ error: 'ASP.NET async postback cancelled' });
+          };
+
+          if (canTrackBegin) {
+            prmInstance.add_beginRequest?.(onBegin);
+          }
+          prmInstance.add_endRequest(onEnd);
+        });
+
+        queue[id] = promise;
+        return { ok: true as const, isLogin: false };
+      },
+      {
+        id: correlationId,
+        ms: answerTimeoutMs,
+        strict: strictCorrelation,
+        expectedSourceEl: correlation?.expectedSourceEl ?? null,
+        expectedSourceId: correlation?.expectedSourceId ?? null,
+      },
+      armBudget,
+    );
+
+    if (!armed.ok) {
+      if (armed.isLogin || isLoginUrl(page.url())) {
+        throw new DkCloudSessionExpiredError(
+          'DK Cloud session expired before async postback (login page detected).',
+        );
+      }
+      if ('inProgress' in armed && armed.inProgress) {
+        throw new DkCloudTransportError(
+          'Cannot arm ASP.NET async postback while another request is already in progress.',
+          { url: safeUrlPath(page.url()), reason: 'postback_in_progress' },
+        );
+      }
+      if ('beginTrackingUnavailable' in armed && armed.beginTrackingUnavailable) {
+        throw new DkCloudTransportError(
+          'ASP.NET PageRequestManager beginRequest tracking is unavailable; refusing to arm write.',
+          { url: safeUrlPath(page.url()), reason: 'begin_tracking_unavailable' },
+        );
+      }
+      if ('missingExpectedSource' in armed && armed.missingExpectedSource) {
+        throw new DkCloudTransportError(
+          'Expected ASP.NET postback source element was not found; refusing to arm write.',
+          { url: safeUrlPath(page.url()), reason: 'expected_source_missing' },
+        );
+      }
+      throw new DkCloudTransportError('ASP.NET PageRequestManager is absent on the current page.', {
+        url: safeUrlPath(page.url()),
+      });
+    }
+    slotArmed = true;
+
+    if (correlation?.preDispatchCheck !== undefined) {
+      await correlation.preDispatchCheck();
+    }
+
+    assertWithinDeadline(deadlineAt, 'dispatching ASP.NET async postback');
+    assertWithinDeadline(correlation?.answerDeadlineAt, 'dispatching ASP.NET async postback');
+    triggerStarted = true;
+    await trigger(answerDeadline, correlation?.expectedSourceEl ?? null);
+
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DkCloudTransportError('Postback wait aborted.');
+    }
+
+    const answerController = new AbortController();
+    const forwardCallerAbort = (): void => {
+      answerController.abort(signal?.reason);
+    };
+    if (signal?.aborted) {
+      answerController.abort(signal.reason);
+    } else {
+      signal?.addEventListener('abort', forwardCallerAbort, { once: true });
+    }
+    const answerTimer = setTimeout(
+      () => {
+        answerController.abort(
+          new DkCloudTimeoutError(`ASP.NET async postback timed out after ${answerTimeoutMs}ms`, {
+            url: safeUrlPath(page.url()),
+            answerDeadlineAt: answerDeadline,
+          }),
+        );
+      },
+      Math.max(1, answerDeadline - Date.now()),
+    );
+
+    let result: DkPostBackResult;
+    try {
+      result = await pageEvaluate(
+        page,
+        async (id: string): Promise<DkPostBackResult> => {
+          const queue = window.__dkPostBackQueue;
+          const cancels = window.__dkPostBackCancels;
+          const settledMap = window.__dkPostBackSettled;
+          const clearMaps = (): void => {
+            if (queue) {
+              delete queue[id];
+            }
+            if (cancels) {
+              delete cancels[id];
+            }
+            if (settledMap) {
+              delete settledMap[id];
+            }
+          };
+          const pending = queue?.[id];
+          const alreadySettled = Boolean(settledMap?.[id]);
+          if (!pending) {
+            clearMaps();
+            return {
+              error: `Pending postback slot "${id}" disappeared before settling.`,
+              missingSlot: true,
+            };
+          }
+
+          const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance();
+          const inAsync = Boolean(prm?.get_isInAsyncPostBack());
+          if (!alreadySettled && window.Page_IsValid === false && prm && !inAsync) {
+            cancels?.[id]?.();
+            const validationErrors: string[] = [];
+            for (const v of window.Page_Validators ?? []) {
+              if (v.isvalid === false) {
+                const text = (v.errormessage ?? v.textContent ?? '').trim();
+                if (text !== '') {
+                  validationErrors.push(text);
+                }
+              }
+            }
+            for (const node of Array.from(
+              document.querySelectorAll<HTMLElement>('[id*="ValidationSummary"]'),
+            )) {
+              const style = window.getComputedStyle(node);
+              if (style.display !== 'none' && style.visibility !== 'hidden') {
+                const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+                if (text !== '') {
+                  validationErrors.push(text);
+                }
+              }
+            }
+            if (validationErrors.length === 0) {
+              validationErrors.push(
+                'Client-side ASP.NET validation failed (Page_IsValid === false).',
+              );
+            }
+            clearMaps();
+            return { error: null, validationErrors };
+          }
+
+          const outcome = await pending;
+          clearMaps();
+          return outcome;
+        },
+        correlationId,
+        {
+          deadlineAt: answerDeadline,
+          action: 'ASP.NET async postback',
+          markOnPreExpiry: true,
+        },
+        answerController.signal,
+      );
+      slotCleared = true;
+    } catch (evalErr) {
+      if (evalErr instanceof DkCloudTimeoutError) {
+        answerTimedOut = true;
+        markPageUnusable(page);
+        throw evalErr;
+      }
+      const msg = evalErr instanceof Error ? evalErr.message : String(evalErr);
+      if (isContextDestroyedMessage(msg)) {
+        return {
+          outcome: await handlePostBackNavigation(
+            page,
+            originBefore,
+            allowRedirect,
+            answerDeadline,
+            domLoadedPromise,
+            evalErr,
+          ),
+          answerDeadline,
+        };
+      }
+      throw evalErr;
+    } finally {
+      clearTimeout(answerTimer);
+      signal?.removeEventListener('abort', forwardCallerAbort);
+    }
+
+    if (result.missingSlot) {
+      return {
+        outcome: await handlePostBackNavigation(
+          page,
+          originBefore,
+          allowRedirect,
+          answerDeadline,
+          domLoadedPromise,
+        ),
+        answerDeadline,
+      };
+    }
+
+    if (result.abortedReason !== undefined) {
+      throw new DkCloudTransportError(
+        result.error ?? 'ASP.NET async postback was aborted before completing.',
+        { url: safeUrlPath(page.url()), reason: result.abortedReason },
+      );
+    }
+
+    if (result.uncorrelatedEnd) {
+      throw new DkCloudTransportError(
+        result.error ?? 'Observed ASP.NET endRequest without a matching beginRequest after arming.',
+        { url: safeUrlPath(page.url()), reason: 'uncorrelated_postback' },
+      );
+    }
+
+    if (result.validationErrors && result.validationErrors.length > 0) {
+      throw new DkCloudValidationError(result.validationErrors.join(' | '), {
+        validationErrors: result.validationErrors,
+      });
+    }
+
+    if (result.error !== null) {
+      if (result.error.includes('timed out')) {
+        throw new DkCloudTimeoutError(result.error, { url: safeUrlPath(page.url()) });
+      }
+      throw new DkCloudTransportError(result.error, { url: safeUrlPath(page.url()) });
+    }
+    return { outcome: 'postback', answerDeadline };
+  } catch (err) {
+    if (
+      answerTimedOut ||
+      isPageUnusable(page) ||
+      (triggerStarted && Date.now() >= answerDeadline)
+    ) {
+      markPageUnusable(page);
+      throw err;
+    }
+    if (
+      slotArmed &&
+      !slotCleared &&
+      !page.isClosed() &&
+      !isContextDestroyedMessage(err instanceof Error ? err.message : '')
+    ) {
+      try {
+        await pageEvaluate(
+          page,
+          (id: string): void => {
+            window.__dkPostBackCancels?.[id]?.();
+            if (window.__dkPostBackQueue) {
+              delete window.__dkPostBackQueue[id];
+            }
+            if (window.__dkPostBackCancels) {
+              delete window.__dkPostBackCancels[id];
+            }
+            if (window.__dkPostBackSettled) {
+              delete window.__dkPostBackSettled[id];
+            }
+          },
+          correlationId,
+          { deadlineAt: answerDeadline, action: 'cleaning up async postback slot' },
+        );
+      } catch (cleanupErr) {
+        if (cleanupErr instanceof DkCloudTimeoutError) {
+          markPageUnusable(page);
+        }
+        if (!(err instanceof Error)) {
+          throw cleanupErr;
+        }
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      await correlation?.releaseSourceHandle?.();
+    } catch {
+      // Preserve the primary outcome while releasing any element handle.
+    } finally {
+      page.off('domcontentloaded', onDomLoaded);
+      releaseChain();
+    }
+  }
+}
+
+/**
+ * Checks ASP.NET client validators, ValidationSummary elements, and server message labels
+ * after a save/submit postback, failing fast with {@link DkCloudValidationError} on rejection.
+ */
+export async function assertPostBackAccepted(
+  page: Page,
+  budget: PageBudget = {
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    action: 'checking postback result',
+    markOnPreExpiry: true,
+  },
+): Promise<void> {
+  const deadlineAt = resolvePageDeadline(budget);
+  const checkBudget: PageBudget = {
+    deadlineAt,
+    action: budget.action ?? 'checking postback result',
+    markOnPreExpiry: budget.markOnPreExpiry ?? true,
+  };
+  if (await detectLoginRedirect(page, checkBudget)) {
+    throw new DkCloudSessionExpiredError(
+      'DK Cloud session expired during save (login page detected).',
+      { url: safeUrlPath(page.url()) },
+    );
+  }
+
+  const check = await pageEvaluate(
+    page,
+    () => {
+      const validationErrors: string[] = [];
+      if (window.Page_IsValid === false) {
+        for (const v of window.Page_Validators ?? []) {
+          if (v.isvalid === false) {
+            const text = (v.errormessage ?? v.textContent ?? '').trim();
+            if (text !== '') {
+              validationErrors.push(text);
+            }
+          }
+        }
+        if (validationErrors.length === 0) {
+          validationErrors.push('Client-side ASP.NET validation failed (Page_IsValid === false).');
+        }
+      }
+
+      const summaryNodes = Array.from(
+        document.querySelectorAll<HTMLElement>('[id*="ValidationSummary"]'),
+      );
+      for (const node of summaryNodes) {
+        const style = window.getComputedStyle(node);
+        if (style.display !== 'none' && style.visibility !== 'hidden') {
+          const text = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+          if (text !== '') {
+            validationErrors.push(text);
+          }
+        }
+      }
+
+      const msgSelectors = [
+        '#lblMsg',
+        '#body_lblMsg',
+        '#tc_tpResidents_lblResidentsMsg',
+        '#tc_tpVendors_lblVendorsMsg',
+      ];
+      const messages: Array<{ selector: string; text: string; isErrorStyle: boolean }> = [];
+      for (const selector of msgSelectors) {
+        const el = document.querySelector<HTMLElement>(selector);
+        if (!el) {
+          continue;
+        }
+        const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (text === '') {
+          continue;
+        }
+        const className = (el.className || '').toLowerCase();
+        const color = window.getComputedStyle(el).color;
+        const isRed = color === 'rgb(255, 0, 0)' || color === 'rgb(204, 0, 0)';
+        const isErrorStyle = className.includes('error') || className.includes('invalid') || isRed;
+        messages.push({ selector, text, isErrorStyle });
+      }
+
+      return { validationErrors, messages };
+    },
+    checkBudget,
+  );
+
+  if (check.validationErrors.length > 0) {
+    throw new DkCloudValidationError(check.validationErrors.join(' | '), {
+      validationErrors: check.validationErrors,
+    });
+  }
+
+  for (const msg of check.messages) {
+    if (msg.isErrorStyle || ERROR_MESSAGE_PATTERN.test(msg.text)) {
+      throw new DkCloudValidationError(msg.text, {
+        selector: msg.selector,
+      });
+    }
+  }
+}
+
+interface DialogState {
+  acceptedCount: number;
+}
+
+async function runWithConfirmDialog<T>(
+  page: Page,
+  action: () => Promise<T>,
+  confirmText: string | undefined,
+  state: DialogState,
+  onRejected: (err: DkCloudValidationError) => void,
+): Promise<T> {
+  const dialogFailures: Error[] = [];
+  const dialogPromises: Promise<void>[] = [];
+
+  const onDialog = (dialog: Dialog): void => {
+    const type = dialog.type();
+    const msg = dialog.message();
+    const isExactConfirm =
+      type === 'confirm' &&
+      confirmText !== undefined &&
+      state.acceptedCount === 0 &&
+      msg === confirmText;
+
+    if (isExactConfirm) {
+      state.acceptedCount += 1;
+      dialogPromises.push(dialog.accept());
+      return;
+    }
+
+    const err = new DkCloudValidationError(`Unexpected portal dialog: ${msg}`, {
+      dialogType: type,
+    });
+    dialogFailures.push(err);
+    dialogPromises.push(dialog.dismiss());
+    onRejected(err);
+  };
+
+  page.on('dialog', onDialog);
+  try {
+    const result = await action();
+    if (dialogPromises.length > 0) {
+      await Promise.all(dialogPromises);
+    }
+    const firstFailure = dialogFailures[0];
+    if (firstFailure !== undefined) {
+      throw firstFailure;
+    }
+    if (confirmText !== undefined && state.acceptedCount === 0) {
+      throw new DkCloudTransportError('Expected portal confirmation dialog did not appear.');
+    }
+    return result;
+  } catch (err) {
+    if (dialogPromises.length > 0) {
+      await Promise.all(dialogPromises);
+    }
+    const firstFailure = dialogFailures[0];
+    if (firstFailure !== undefined) {
+      throw firstFailure;
+    }
+    throw err;
+  } finally {
+    page.off('dialog', onDialog);
+  }
+}
+
+function resolveEffectivePreDispatchCheck(
+  target: WriteTarget,
+  finalCheck: PreDispatchCheck,
+): PreDispatchCheck | null {
+  if (finalCheck.kind !== 'none') {
+    return finalCheck;
+  }
+  if (target.kind === 'gridCellCommit') {
+    return {
+      kind: 'gridCell',
+      gridId: target.gridId,
+      key: target.key,
+      rowKey: target.rowKey,
+      columnKey: target.columnKey,
+      doCommit: true,
+    };
+  }
+  return null;
+}
+
+/**
+ * Single write-dispatch boundary for all DK Cloud saves, dialog-confirmed deletes,
+ * grid commits, and the final send trigger.
+ *
+ * Order (all strictly inside {@link runAsyncPostBack}'s per-page FIFO lock):
+ * 1. Acquire the per-page FIFO lock and check page usability, `deadlineAt`, and `answerDeadlineAt`.
+ * 2. For click targets, run `click({ trial: true })` and resolve the target `ElementHandle`.
+ * 3. Arm `PageRequestManager` correlation listeners.
+ * 4. Run the read-only `finalCheck` (refusals leave zero dispatch evidence).
+ * 5. Recheck deadlines and fire `onDispatch()`.
+ * 6. Repeat `finalCheck`, enforce `startDeadlineAt` immediately before mutation, and trigger
+ *    (`el.click()`, `cell.set_value()` + `ec.commit()`, or `ec.commit()`) in one browser JS turn.
+ * 7. Settle the postback (or allowed same-origin navigation) and run {@link assertPostBackAccepted}
+ *    under the same `answerDeadline`.
+ *
+ * Dialog policy: accepts at most one `confirm` whose message exactly equals `options.confirmText`;
+ * dismisses every other dialog (`alert`, extra/mismatched `confirm`, etc.).
+ *
+ * Dispatch evidence is never withdrawn: once `onDispatch()` fires immediately before the
+ * click or commit, the step stays `indeterminate` on any failure (including dismissed
+ * dialogs and `Page_IsValid === false`).
+ */
+export async function dispatchWrite(
+  page: Page,
+  target: WriteTarget,
+  options: DispatchWriteOptions,
+): Promise<PostBackOutcome> {
+  assertPageUsable(page);
+  assertWithinDeadline(options.deadlineAt, options.action);
+  assertWithinDeadline(options.answerDeadlineAt, options.action);
+
+  const effectiveCheck = resolveEffectivePreDispatchCheck(target, options.finalCheck);
+  const expectedSourceId =
+    target.expectedPostBackElementId ?? (target.kind === 'click' ? null : target.gridId);
+  const startBudget = (): PageBudget => ({
+    deadlineAt: options.deadlineAt,
+    timeoutMs: options.startTimeoutMs,
+    action: options.action,
+  });
+
+  const correlation: WriteCorrelation = {
+    expectedSourceEl: null,
+    expectedSourceId,
+    answerDeadlineAt: options.answerDeadlineAt,
+  };
+  let handleDisposed = false;
+  const releaseSourceHandle = async (): Promise<void> => {
+    const handle = correlation.expectedSourceEl;
+    if (!handleDisposed && handle !== null) {
+      handleDisposed = true;
+      await elementHandleDispose(page, handle, {
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+        action: `releasing target handle for ${options.action}`,
+      });
+    }
+  };
+  correlation.releaseSourceHandle = releaseSourceHandle;
+
+  // Steps 1-3 execute strictly inside runAsyncPostBack's FIFO lock:
+  // acquire queue -> check deadline -> trial click + resolve elementHandle.
+  correlation.beforeArm = async (): Promise<void> => {
+    if (target.kind !== 'click') {
+      return;
+    }
+    await locatorClick(target.locator, startBudget(), { trial: true });
+    assertWithinDeadline(options.deadlineAt, options.action);
+    assertWithinDeadline(options.answerDeadlineAt, options.action);
+    const resolved = await locatorElementHandle(target.locator, startBudget());
+    if (resolved === null) {
+      throw new DkCloudTransportError(
+        `Target element for ${options.action} could not be resolved before clicking.`,
+        { url: safeUrlPath(page.url()), reason: 'expected_source_missing' },
+      );
+    }
+    correlation.expectedSourceEl = resolved;
+  };
+
+  // Step 5: read-only final check inside FIFO lock immediately before onDispatch().
+  // Any refusal here leaves zero dispatch evidence.
+  if (effectiveCheck !== null) {
+    correlation.preDispatchCheck = async (): Promise<void> => {
+      await runPreDispatchCheck(page, effectiveCheck, startBudget());
+    };
+  }
+
+  const abortController = new AbortController();
+  const dialogState: DialogState = { acceptedCount: 0 };
+
+  const runPostBack = () =>
+    runAsyncPostBack(
+      page,
+      async (_answerDeadline, sourceEl) => {
+        assertWithinDeadline(options.deadlineAt, options.action);
+        assertWithinDeadline(options.answerDeadlineAt, options.action);
+        options.onDispatch?.();
+        const triggerBudget = startBudget();
+        if (target.kind === 'click') {
+          await runPreDispatchAndTrigger(
+            page,
+            effectiveCheck,
+            { kind: 'click', el: sourceEl, expectedId: target.expectedPostBackElementId ?? null },
+            triggerBudget,
+          );
+          return;
+        }
+        if (target.kind === 'gridCellCommit') {
+          await runPreDispatchAndTrigger(
+            page,
+            effectiveCheck,
+            {
+              kind: 'gridCellCommit',
+              gridId: target.gridId,
+              key: target.key,
+              rowKey: target.rowKey,
+              columnKey: target.columnKey,
+              value: target.value,
+            },
+            triggerBudget,
+          );
+          return;
+        }
+        if (
+          effectiveCheck?.kind === 'form' &&
+          effectiveCheck.fields.some(
+            (field) => field.kind === 'editingCore' && field.gridId === target.gridId,
+          )
+        ) {
+          await runPreDispatchAndTrigger(
+            page,
+            effectiveCheck,
+            { kind: 'editingCoreCommit', gridId: target.gridId },
+            triggerBudget,
+          );
+          return;
+        }
+        await target.run(remainingTimeoutMs(options.deadlineAt, options.startTimeoutMs));
+      },
+      {
+        timeoutMs: options.answerTimeoutMs,
+        allowRedirect: options.allowRedirect,
+        deadlineAt: options.deadlineAt,
+        signal: abortController.signal,
+      },
+      correlation,
+    );
+
+  let settled: { outcome: PostBackOutcome; answerDeadline: number };
+  let primaryFailed = false;
+  try {
+    settled = await runWithConfirmDialog(
+      page,
+      runPostBack,
+      options.confirmText,
+      dialogState,
+      (err) => {
+        abortController.abort(err);
+      },
+    );
+  } catch (err) {
+    primaryFailed = true;
+    throw err;
+  } finally {
+    if (primaryFailed) {
+      try {
+        await releaseSourceHandle();
+      } catch {
+        // Preserve the primary failure while releasing the element handle.
+      }
+    } else {
+      await releaseSourceHandle();
+    }
+  }
+
+  await assertPostBackAccepted(page, {
+    deadlineAt: settled.answerDeadline,
+    action: `checking postback result after ${options.action}`,
+    markOnPreExpiry: true,
+  });
+  return settled.outcome;
+}
+
+/**
+ * Reads a required set of DOM controls in a single bounded `pageEvaluate`, throwing
+ * {@link DkCloudIncompleteReadError} naming every missing or type-mismatched ID.
+ */
+export async function readControls<const S extends Record<string, ControlDescriptor>>(
+  page: Page,
+  spec: S,
+  options: {
+    screen?: string;
+    timeoutMs?: number;
+    deadlineAt?: number;
+    markOnPreExpiry?: boolean;
+  } = {},
+): Promise<ReadControlsResult<S>> {
+  const descriptors = Object.entries(spec).map(([key, desc]) => ({
+    key,
+    id: desc.id,
+    kind: desc.kind,
+  }));
+  const budget: PageBudget = {
+    deadlineAt: options.deadlineAt,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    action:
+      options.screen !== undefined ? `reading controls on ${options.screen}` : 'reading controls',
+    markOnPreExpiry: options.markOnPreExpiry,
+  };
+
+  const evalResult = await pageEvaluate(
+    page,
+    (items: Array<{ key: string; id: string; kind: ControlReadKind }>) => {
+      const missingIds: string[] = [];
+      const values: Record<string, string | boolean | Array<{ value: string; text: string }>> = {};
+
+      for (const item of items) {
+        const el = document.getElementById(item.id);
+        if (!el) {
+          missingIds.push(item.id);
+          continue;
+        }
+        if (item.kind === 'value') {
+          if (
+            !(el instanceof HTMLInputElement) &&
+            !(el instanceof HTMLSelectElement) &&
+            !(el instanceof HTMLTextAreaElement)
+          ) {
+            missingIds.push(item.id);
+            continue;
+          }
+          values[item.key] = el.value;
+        } else if (item.kind === 'checked') {
+          if (
+            !(el instanceof HTMLInputElement) ||
+            (el.type !== 'checkbox' && el.type !== 'radio')
+          ) {
+            missingIds.push(item.id);
+            continue;
+          }
+          values[item.key] = el.checked;
+        } else if (item.kind === 'options') {
+          if (!(el instanceof HTMLSelectElement)) {
+            missingIds.push(item.id);
+            continue;
+          }
+          values[item.key] = Array.from(el.options).map((opt) => ({
+            value: opt.value,
+            text: opt.text.trim(),
+          }));
+        } else {
+          values[item.key] = (el.textContent ?? '').trim();
+        }
+      }
+
+      return { missingIds, values };
+    },
+    descriptors,
+    budget,
+  );
+
+  if (evalResult.missingIds.length > 0) {
+    const scope = options.screen !== undefined ? ` on ${options.screen}` : '';
+    throw new DkCloudIncompleteReadError(
+      `Missing required portal control(s)${scope}: ${evalResult.missingIds.join(', ')}.`,
+      {
+        missingIds: evalResult.missingIds,
+        ...(options.screen !== undefined ? { screen: options.screen } : {}),
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+
+  return evalResult.values as ReadControlsResult<S>;
+}
+
+interface GridPageSnapshot<T> {
+  pageIndex: number;
+  pageCount: number;
+  rowCount: number;
+  value: T;
+}
+
+function validatePagingState(
+  gridId: string,
+  page: Page,
+  pageIndex: unknown,
+  pageCount: unknown,
+  rowCount: number,
+): { pageIndex: number; pageCount: number } {
+  const validIndex = typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0;
+  const validCount = typeof pageCount === 'number' && Number.isInteger(pageCount) && pageCount >= 0;
+  if (!validIndex || !validCount) {
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" reported invalid paging state (page ${String(pageIndex)} of ${String(pageCount)}).`,
+      {
+        gridId,
+        reason: 'invalid_paging_state',
+        pageIndex,
+        pageCount,
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+  if (pageCount === 0) {
+    if (rowCount === 0 && pageIndex === 0) {
+      return { pageIndex: 0, pageCount: 1 };
+    }
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" reported invalid paging state (page ${pageIndex} of 0 with ${rowCount} row(s)).`,
+      {
+        gridId,
+        reason: 'invalid_paging_state',
+        pageIndex,
+        pageCount,
+        rowCount,
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+  if (pageIndex >= pageCount) {
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" reported invalid paging state (page ${pageIndex} of ${pageCount}).`,
+      {
+        gridId,
+        reason: 'invalid_paging_state',
+        pageIndex,
+        pageCount,
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+  return { pageIndex, pageCount };
+}
+
+async function moveToVerifiedGridPage<T>(
+  page: Page,
+  gridId: string,
+  targetPageIndex: number,
+  expectedPageCount: number,
+  timeoutMs: number,
+  deadlineAt: number | undefined,
+  readPage: () => Promise<GridPageSnapshot<T>>,
+): Promise<GridPageSnapshot<T>> {
+  await navigateGridPage(page, gridId, targetPageIndex, timeoutMs, deadlineAt);
+  const snapshot = await readPage();
+  const paging = validatePagingState(
+    gridId,
+    page,
+    snapshot.pageIndex,
+    snapshot.pageCount,
+    snapshot.rowCount,
+  );
+  if (paging.pageCount !== expectedPageCount) {
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" page count changed during traversal (expected ${expectedPageCount}, got ${snapshot.pageCount}).`,
+      {
+        gridId,
+        reason: 'page_count_changed',
+        expectedPageCount,
+        actualPageCount: snapshot.pageCount,
+        requestedPageIndex: targetPageIndex,
+        actualPageIndex: snapshot.pageIndex,
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+  if (paging.pageIndex !== targetPageIndex) {
+    throw new DkCloudIncompleteReadError(
+      `Grid "${gridId}" did not move to requested page ${targetPageIndex} (got page ${snapshot.pageIndex}).`,
+      {
+        gridId,
+        reason: 'page_index_mismatch',
+        requestedPageIndex: targetPageIndex,
+        actualPageIndex: snapshot.pageIndex,
+        pageCount: snapshot.pageCount,
+        url: safeUrlPath(page.url()),
+      },
+    );
+  }
+  return { ...snapshot, pageIndex: paging.pageIndex, pageCount: paging.pageCount };
+}
+
+async function traverseGridPages<T>(
+  page: Page,
+  gridId: string,
+  options: {
+    allPages: boolean;
+    timeoutMs: number;
+    deadlineAt?: number;
+    startAtPageZero?: boolean;
+  },
+  readPage: () => Promise<GridPageSnapshot<T>>,
+  returnToPage?: (visited: GridPageSnapshot<T>[]) => number | undefined,
+): Promise<{ visited: GridPageSnapshot<T>[]; finalPage: GridPageSnapshot<T> }> {
+  let first = await readPage();
+  const firstPaging = validatePagingState(
+    gridId,
+    page,
+    first.pageIndex,
+    first.pageCount,
+    first.rowCount,
+  );
+  first = { ...first, pageIndex: firstPaging.pageIndex, pageCount: firstPaging.pageCount };
+  if (!options.allPages) {
+    return { visited: [first], finalPage: first };
+  }
+
+  const expectedPageCount = first.pageCount;
+  if (options.startAtPageZero && expectedPageCount > 1 && first.pageIndex !== 0) {
+    first = await moveToVerifiedGridPage(
+      page,
+      gridId,
+      0,
+      expectedPageCount,
+      options.timeoutMs,
+      options.deadlineAt,
+      readPage,
+    );
+  }
+
+  const visited: GridPageSnapshot<T>[] = [first];
+  let finalPage = first;
+  for (let p = 0; p < expectedPageCount; p++) {
+    if (p === first.pageIndex) {
+      continue;
+    }
+    const next = await moveToVerifiedGridPage(
+      page,
+      gridId,
+      p,
+      expectedPageCount,
+      options.timeoutMs,
+      options.deadlineAt,
+      readPage,
+    );
+    finalPage = next;
+    visited.push(next);
+  }
+
+  const targetPage = returnToPage?.(visited);
+  if (targetPage !== undefined && targetPage !== finalPage.pageIndex) {
+    finalPage = await moveToVerifiedGridPage(
+      page,
+      gridId,
+      targetPage,
+      expectedPageCount,
+      options.timeoutMs,
+      options.deadlineAt,
+      readPage,
+    );
+  }
+
+  return { visited, finalPage };
+}
+
+/**
+ * Reads all rows from an Infragistics WebDataGrid via `$find(gridId)`.
+ * Fails closed with {@link DkCloudIncompleteReadError} when the grid is missing,
+ * when any column in `options.columns` (or `options.nonNullColumns`) is absent,
+ * when a cell in `options.nonNullColumns` (default: `options.columns`) is missing/`null`/`undefined`,
+ * when `includeDataKey` is `true` and a row's `get_dataKey()` is not an array,
+ * or when paging fails to land on the requested page index with a consistent page count.
+ */
+export async function readWebDataGrid<T extends Record<string, unknown> = Record<string, unknown>>(
+  page: Page,
+  gridId: string,
+  options: ReadWebDataGridOptions & { includeDataKey: true },
+): Promise<GridDataRow<T>[]>;
+export async function readWebDataGrid<T extends Record<string, unknown> = Record<string, unknown>>(
+  page: Page,
+  gridId: string,
+  options: ReadWebDataGridOptions & { includeDataKey?: false },
+): Promise<T[]>;
+export async function readWebDataGrid<T extends Record<string, unknown> = Record<string, unknown>>(
+  page: Page,
+  gridId: string,
+  options: ReadWebDataGridOptions,
+): Promise<T[] | GridDataRow<T>[]> {
+  const {
+    columns,
+    nonNullColumns = columns,
+    includeDataKey = false,
+    allPages = true,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    deadlineAt,
+  } = options;
+  const requiredCols = Array.from(new Set([...columns, ...nonNullColumns]));
+  const nonNullCols = [...nonNullColumns];
+
+  const readCurrentPage = async (): Promise<GridPageSnapshot<GridDataRow<T>[]>> => {
+    const snapshot = await pageEvaluate(
+      page,
+      ({
+        id,
+        reqCols,
+        strictCols,
+        withDataKey,
+      }: {
+        id: string;
+        reqCols: string[];
+        strictCols: string[];
+        withDataKey: boolean;
+      }) => {
+        const grid = window.$find?.(id);
+        if (!grid) {
+          return { status: 'missing_grid' as const };
+        }
+
+        const cols: string[] = [];
+        const colCollection = grid.get_columns();
+        for (let i = 0; i < colCollection.get_length(); i++) {
+          cols.push(colCollection.get_column(i).get_key());
+        }
+
+        const colSet = new Set(cols);
+        const missingColumns = reqCols.filter((col) => !colSet.has(col));
+        if (missingColumns.length > 0) {
+          return { status: 'missing_columns' as const, missingColumns };
+        }
+
+        const nonNullSet = new Set(strictCols);
+        const rows: Array<{ cells: Record<string, unknown>; dataKey: unknown[] }> = [];
+        const rowCollection = grid.get_rows();
+        for (let r = 0; r < rowCollection.get_length(); r++) {
+          const row = rowCollection.get_row(r);
+          let dataKey: unknown[] = [];
+          if (withDataKey) {
+            const rawKey: unknown = row.get_dataKey();
+            if (!Array.isArray(rawKey)) {
+              return { status: 'invalid_data_key' as const, rowIndex: r };
+            }
+            dataKey = Array.from(rawKey);
+          }
+          const cells: Record<string, unknown> = {};
+          for (const key of cols) {
+            const cell = row.get_cellByColumnKey(key);
+            const value = cell ? cell.get_value() : null;
+            if (
+              nonNullSet.has(key) &&
+              (cell === null || cell === undefined || value === null || value === undefined)
+            ) {
+              return { status: 'null_cell' as const, column: key, rowIndex: r };
+            }
+            cells[key] = value === undefined ? null : value;
+          }
+          rows.push({ cells, dataKey });
+        }
+
+        const paging = grid.get_behaviors().get_paging?.();
+        const pageIndex = paging ? paging.get_pageIndex() : 0;
+        const pageCount = paging ? paging.get_pageCount() : 1;
+
+        return { status: 'ok' as const, rows, pageIndex, pageCount };
+      },
+      { id: gridId, reqCols: requiredCols, strictCols: nonNullCols, withDataKey: includeDataKey },
+      { deadlineAt, timeoutMs, action: `reading grid "${gridId}"` },
+    );
+
+    if (snapshot.status === 'missing_grid') {
+      throw new DkCloudIncompleteReadError(`Infragistics grid "${gridId}" was not found.`, {
+        gridId,
+        url: safeUrlPath(page.url()),
+      });
+    }
+    if (snapshot.status === 'missing_columns') {
+      throw new DkCloudIncompleteReadError(
+        `Grid "${gridId}" is missing required column(s): ${snapshot.missingColumns.join(', ')}.`,
+        { gridId, missingColumns: snapshot.missingColumns, url: safeUrlPath(page.url()) },
+      );
+    }
+    if (snapshot.status === 'invalid_data_key') {
+      throw new DkCloudIncompleteReadError(
+        `Grid "${gridId}" row ${snapshot.rowIndex} returned a non-array dataKey.`,
+        {
+          gridId,
+          reason: 'invalid_data_key',
+          rowIndex: snapshot.rowIndex,
+          url: safeUrlPath(page.url()),
+        },
+      );
+    }
+    if (snapshot.status === 'null_cell') {
+      throw new DkCloudIncompleteReadError(
+        `Grid "${gridId}" column "${snapshot.column}" returned a null or missing cell at row ${snapshot.rowIndex}.`,
+        {
+          gridId,
+          column: snapshot.column,
+          rowIndex: snapshot.rowIndex,
+          url: safeUrlPath(page.url()),
+        },
+      );
+    }
+    return {
+      pageIndex: snapshot.pageIndex,
+      pageCount: snapshot.pageCount,
+      rowCount: snapshot.rows.length,
+      value: snapshot.rows as GridDataRow<T>[],
+    };
+  };
+
+  const { visited } = await traverseGridPages(
+    page,
+    gridId,
+    { allPages, timeoutMs, deadlineAt, startAtPageZero: true },
+    readCurrentPage,
+  );
+  const allRows = visited.flatMap((entry) => entry.value);
+  return includeDataKey ? allRows : allRows.map((entry) => entry.cells);
+}
+
+async function navigateGridPage(
+  page: Page,
+  gridId: string,
+  pageIndex: number,
+  timeoutMs: number,
+  deadlineAt?: number,
+): Promise<void> {
+  assertWithinDeadline(deadlineAt, `paging grid "${gridId}" to page ${pageIndex}`);
+  await waitForAsyncPostBack(
+    page,
+    async () => {
+      await pageEvaluate(
+        page,
+        ({ id, pageIdx }: { id: string; pageIdx: number }) => {
+          const paging = window.$find?.(id)?.get_behaviors().get_paging?.();
+          if (!paging) {
+            throw new Error(`Paging behavior not found on ${id}`);
+          }
+          paging.set_pageIndex(pageIdx);
+        },
+        { id: gridId, pageIdx: pageIndex },
+        { deadlineAt, timeoutMs, action: `paging grid "${gridId}" to page ${pageIndex}` },
+      );
+    },
+    { timeoutMs: remainingTimeoutMs(deadlineAt, timeoutMs), deadlineAt },
+  );
+}
+
+async function findUniqueGridRow(
+  page: Page,
+  gridId: string,
+  rowKeyDesc: GridRowKey,
+  rowKey: string,
+  timeoutMs: number,
+  requirements?: { targetColumn?: string; requireEditingCore?: boolean; deadlineAt?: number },
+): Promise<GridRowMatch> {
+  const keyLabel =
+    rowKeyDesc.kind === 'column' ? `column "${rowKeyDesc.name}"` : `dataKey "${rowKeyDesc.name}"`;
+  const inspectCurrentPage = async (): Promise<GridPageSnapshot<GridRowMatch[]>> => {
+    const result = await pageEvaluate(
+      page,
+      ({
+        id,
+        keyDesc,
+        targetVal,
+        targetCol,
+        needEditingCore,
+      }: {
+        id: string;
+        keyDesc: GridRowKey;
+        targetVal: string;
+        targetCol?: string;
+        needEditingCore: boolean;
+      }) => {
+        const grid = window.$find?.(id);
+        if (!grid) {
+          return { status: 'missing_grid' as const, matches: [], pageIndex: 0, pageCount: 1 };
+        }
+        const cols = grid.get_columns();
+        let hasKeyCol = keyDesc.kind !== 'column';
+        let hasTargetCol = targetCol === undefined;
+        for (let c = 0; c < cols.get_length(); c++) {
+          const colName = cols.get_column(c).get_key();
+          if (keyDesc.kind === 'column' && colName === keyDesc.name) {
+            hasKeyCol = true;
+          }
+          if (targetCol !== undefined && colName === targetCol) {
+            hasTargetCol = true;
+          }
+        }
+        if (!hasKeyCol) {
+          return { status: 'missing_key_column' as const, matches: [], pageIndex: 0, pageCount: 1 };
+        }
+        if (!hasTargetCol) {
+          return { status: 'missing_column' as const, matches: [], pageIndex: 0, pageCount: 1 };
+        }
+        if (needEditingCore && !grid.get_behaviors().get_editingCore?.()) {
+          return {
+            status: 'missing_editing_core' as const,
+            matches: [],
+            pageIndex: 0,
+            pageCount: 1,
+          };
+        }
+
+        const paging = grid.get_behaviors().get_paging?.();
+        const pageIndex = paging ? paging.get_pageIndex() : 0;
+        const pageCount = paging ? paging.get_pageCount() : 1;
+        const rows = grid.get_rows();
+        const matches: GridRowMatch[] = [];
+
+        for (let i = 0; i < rows.get_length(); i++) {
+          const row = rows.get_row(i);
+          let rawVal: unknown;
+          if (keyDesc.kind === 'dataKey') {
+            const dk: unknown = row.get_dataKey();
+            if (!Array.isArray(dk) || dk.length !== 1) {
+              return {
+                status: 'invalid_data_key' as const,
+                matches: [],
+                pageIndex,
+                pageCount,
+              };
+            }
+            rawVal = dk[0];
+            if (
+              typeof rawVal !== 'string' &&
+              typeof rawVal !== 'number' &&
+              typeof rawVal !== 'boolean' &&
+              typeof rawVal !== 'bigint'
+            ) {
+              return {
+                status: 'invalid_data_key' as const,
+                matches: [],
+                pageIndex,
+                pageCount,
+              };
+            }
+          } else {
+            rawVal = row.get_cellByColumnKey(keyDesc.name)?.get_value();
+            if (
+              typeof rawVal !== 'string' &&
+              typeof rawVal !== 'number' &&
+              typeof rawVal !== 'boolean' &&
+              typeof rawVal !== 'bigint'
+            ) {
+              continue;
+            }
+          }
+          if (String(rawVal) !== targetVal) {
+            continue;
+          }
+          const el = row.get_element();
+          const tds = Array.from(el.querySelectorAll<HTMLElement>('td'));
+          const visibleIdx = tds.findIndex(
+            (td) => window.getComputedStyle(td).display !== 'none' && td.offsetWidth > 0,
+          );
+          matches.push({
+            pageIndex,
+            rowIndex: i,
+            rowkeyAttr: el.getAttribute('data-rowkey'),
+            tdIndex: visibleIdx >= 0 ? visibleIdx : 0,
+          });
+        }
+        return {
+          status: 'ok' as const,
+          matches,
+          pageIndex,
+          pageCount,
+          rowCount: rows.get_length(),
+        };
+      },
+      {
+        id: gridId,
+        keyDesc: { kind: rowKeyDesc.kind, name: rowKeyDesc.name },
+        targetVal: rowKey,
+        targetCol: requirements?.targetColumn,
+        needEditingCore: Boolean(requirements?.requireEditingCore),
+      },
+      {
+        deadlineAt: requirements?.deadlineAt,
+        timeoutMs,
+        action: `locating row in grid "${gridId}"`,
+      },
+    );
+
+    if (result.status !== 'ok') {
+      throw new DkCloudIncompleteReadError(
+        `Grid "${gridId}" failed key lookup on ${keyLabel} (${result.status}).`,
+        {
+          gridId,
+          keyKind: rowKeyDesc.kind,
+          keyName: rowKeyDesc.name,
+          ...(requirements?.targetColumn !== undefined
+            ? { columnKey: requirements.targetColumn }
+            : {}),
+          reason: result.status,
+        },
+      );
+    }
+    return {
+      pageIndex: result.pageIndex,
+      pageCount: result.pageCount,
+      rowCount: result.rowCount,
+      value: result.matches,
+    };
+  };
+
+  const { finalPage } = await traverseGridPages(
+    page,
+    gridId,
+    { allPages: true, timeoutMs, deadlineAt: requirements?.deadlineAt },
+    inspectCurrentPage,
+    (pages) => {
+      const allMatches = pages.flatMap((entry) => entry.value);
+      if (allMatches.length === 0) {
+        throw new DkCloudIncompleteReadError(
+          `Row key "${rowKey}" not found in grid "${gridId}" ${keyLabel}.`,
+          {
+            gridId,
+            keyKind: rowKeyDesc.kind,
+            keyName: rowKeyDesc.name,
+            rowKey,
+            reason: 'missing_row',
+          },
+        );
+      }
+      const uniqueMatch = allMatches[0];
+      if (allMatches.length > 1 || uniqueMatch === undefined) {
+        throw new DkCloudIncompleteReadError(
+          `Row key "${rowKey}" matched ${allMatches.length} rows in grid "${gridId}" ${keyLabel}.`,
+          {
+            gridId,
+            keyKind: rowKeyDesc.kind,
+            keyName: rowKeyDesc.name,
+            rowKey,
+            reason: 'duplicate_row',
+            matchCount: allMatches.length,
+          },
+        );
+      }
+      return uniqueMatch.pageIndex;
+    },
+  );
+
+  const finalMatch = finalPage.value[0];
+  if (finalPage.value.length !== 1 || finalMatch === undefined) {
+    throw new DkCloudIncompleteReadError(
+      `Row key "${rowKey}" could not be re-located uniquely on page ${finalPage.pageIndex} of grid "${gridId}".`,
+      {
+        gridId,
+        keyKind: rowKeyDesc.kind,
+        keyName: rowKeyDesc.name,
+        rowKey,
+        reason: finalPage.value.length === 0 ? 'missing_row' : 'duplicate_row',
+        matchCount: finalPage.value.length,
+      },
+    );
+  }
+  return finalMatch;
+}
+
+/**
+ * Sets a boolean checkbox cell inside an Infragistics WebDataGrid matched by an explicit
+ * {@link GridRowKey} (`column` or single-component `dataKey`), throwing on zero, multiple,
+ * or invalid matches across all pages. When `commit` is `true` (default), commits via
+ * {@link dispatchWrite}.
+ */
+export async function setGridCheckboxCell(
+  page: Page,
+  gridId: string,
+  key: GridRowKey,
+  rowKey: string,
+  columnKey: string,
+  value: boolean,
+  options: SetGridCheckboxCellOptions = {},
+): Promise<void> {
+  const { commit = true, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  await findUniqueGridRow(page, gridId, key, rowKey, timeoutMs, {
+    targetColumn: columnKey,
+    requireEditingCore: commit,
+    deadlineAt: options.deadlineAt,
+  });
+
+  if (commit) {
+    await dispatchWrite(
+      page,
+      { kind: 'gridCellCommit', gridId, key, rowKey, columnKey, value },
+      {
+        action: options.action ?? `committing grid "${gridId}" column "${columnKey}"`,
+        startTimeoutMs: timeoutMs,
+        answerTimeoutMs: options.answerTimeoutMs ?? timeoutMs,
+        answerDeadlineAt: options.answerDeadlineAt,
+        deadlineAt: options.deadlineAt,
+        onDispatch: options.onDispatch,
+        finalCheck: { kind: 'gridCell', gridId, key, rowKey, columnKey, doCommit: true },
+      },
+    );
+    return;
+  }
+  await runPreDispatchAndTrigger(
+    page,
+    { kind: 'gridCell', gridId, key, rowKey, columnKey, doCommit: false },
+    { kind: 'gridCellSet', gridId, key, rowKey, columnKey, value },
+    {
+      deadlineAt: options.deadlineAt,
+      timeoutMs,
+      action: options.action ?? `setting grid "${gridId}" column "${columnKey}"`,
+    },
+  );
+}
+
+/**
+ * Clicks the unique row in an Infragistics WebDataGrid matching {@link GridRowKey} (`column`
+ * or single-component `dataKey`), checking all pages (throwing on zero, multiple, or invalid
+ * matches) and safely escaping the selector.
+ */
+export async function selectGridRowByKey(
+  page: Page,
+  gridId: string,
+  key: GridRowKey,
+  rowKey: string,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  deadlineAt?: number,
+): Promise<void> {
+  const match = await findUniqueGridRow(page, gridId, key, rowKey, timeoutMs, { deadlineAt });
+  const escapedGridSelector = `[id="${escapeCssAttrValue(gridId)}"]`;
+  const rowLocator =
+    match.rowkeyAttr !== null
+      ? page.locator(
+          `${escapedGridSelector} tr[data-rowkey="${escapeCssAttrValue(match.rowkeyAttr)}"]`,
+        )
+      : page.locator(`${escapedGridSelector} tbody[data-ig*="mkr:rows"] > tr`).nth(match.rowIndex);
+  const cellLocator = rowLocator.locator('td').nth(match.tdIndex);
+
+  await waitForAsyncPostBack(
+    page,
+    async () => {
+      const budget: PageBudget = {
+        deadlineAt,
+        timeoutMs,
+        action: `selecting grid "${gridId}" row "${rowKey}"`,
+      };
+      await locatorScrollIntoViewIfNeeded(cellLocator, budget);
+      await locatorClick(cellLocator, budget);
+    },
+    { timeoutMs: remainingTimeoutMs(deadlineAt, timeoutMs), deadlineAt },
+  );
+}
+
+/**
+ * Navigates the left `#tvw` TreeView to a section, optionally scoped to an `entrySystemId`.
+ * Pass `{ refresh: true }` to force a server postback even when the section marker is loaded.
+ * Asserts the section marker, `hdnEntrySystemID`, and selected node after navigating.
+ */
+export async function navigateTree(
+  page: Page,
+  section: TreeSection,
+  entrySystemId?: string,
+  options: NavigateTreeOptions = {},
+): Promise<void> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const refresh = options.refresh ?? false;
+  const markerSelector = TREE_SECTION_MARKERS[section];
+  const isTopLevel = section === 'EntrySystems' || section === 'ScheduledTransfers';
+
+  const navBudget: PageBudget = {
+    deadlineAt: options.deadlineAt,
+    timeoutMs,
+    action: `navigating tree to "${section}"`,
+  };
+  await clearUpdateWarning(page, navBudget);
+
+  const check = await pageEvaluate(
+    page,
+    ({
+      sec,
+      sysId,
+      marker,
+      topLevel,
+    }: {
+      sec: TreeSection;
+      sysId?: string;
+      marker: string;
+      topLevel: boolean;
+    }) => {
+      const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('#tvw a[href]'));
+      const findByHref = (predicate: (href: string, text: string) => boolean) =>
+        links.find((a) => predicate(a.getAttribute('href') ?? '', a.textContent?.trim() ?? ''));
+
+      let target: HTMLAnchorElement | undefined;
+      if (sec === 'EntrySystems') {
+        target = findByHref((h) => h.includes("'sEntrySys'"));
+      } else if (sec === 'ScheduledTransfers') {
+        target = findByHref((h) => h.includes("'sSchedTrans'"));
+      } else {
+        const prefixMap: Record<
+          Exclude<TreeSection, 'EntrySystems' | 'ScheduledTransfers'>,
+          string
+        > = {
+          Resident: 'Resident_',
+          SysInfo: 'SysInfo_',
+          HoldOpen: 'HoldOpen_',
+          Security: 'Security_',
+          AntiPass: 'AntiPass_',
+          Transactions: 'Transactions_',
+        };
+        const prefix = prefixMap[sec];
+        target = findByHref((h) => {
+          if (!h.includes(prefix)) {
+            return false;
+          }
+          if (sysId !== undefined && !h.includes(`${prefix}${sysId}_`)) {
+            return false;
+          }
+          if (sec === 'SysInfo') {
+            return !h.includes('HoldOpen_') && !h.includes('Security_') && !h.includes('AntiPass_');
+          }
+          return true;
+        });
+      }
+
+      if (!target) {
+        return { found: false, alreadyLoaded: false, targetId: '' };
+      }
+      const selectedNode =
+        (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value ?? '';
+      const currentSysId =
+        (document.getElementById('hdnEntrySystemID') as HTMLInputElement | null)?.value ?? '';
+      const normalizedTargetId = target.id.replace(/i$/, '');
+      const normalizedSelected = selectedNode.replace(/i$/, '');
+      const hasMarker = Boolean(document.querySelector(marker));
+      const systemMatches = sysId === undefined || currentSysId === String(sysId);
+      return {
+        found: true,
+        alreadyLoaded: Boolean(
+          hasMarker &&
+          (topLevel ||
+            (systemMatches &&
+              normalizedSelected !== '' &&
+              normalizedSelected === normalizedTargetId)),
+        ),
+        targetId: target.id,
+      };
+    },
+    { sec: section, sysId: entrySystemId, marker: markerSelector, topLevel: isTopLevel },
+    navBudget,
+  );
+
+  if (!check.found) {
+    throw new DkCloudIncompleteReadError(
+      `Tree node "${section}"${entrySystemId !== undefined ? ` for entry system ${entrySystemId}` : ''} not found.`,
+      { section, entrySystemId },
+    );
+  }
+  if (!refresh && check.alreadyLoaded) {
+    return;
+  }
+
+  await waitForAsyncPostBack(
+    page,
+    async () => {
+      await pageEvaluate(
+        page,
+        (id: string) => {
+          const el = document.getElementById(id);
+          if (!el) {
+            throw new Error(`Tree link "#${id}" disappeared`);
+          }
+          el.click();
+        },
+        check.targetId,
+        navBudget,
+      );
+    },
+    {
+      timeoutMs: remainingTimeoutMs(options.deadlineAt, timeoutMs),
+      deadlineAt: options.deadlineAt,
+    },
+  );
+
+  const verified = await pageEvaluate(
+    page,
+    ({
+      marker,
+      targetId,
+      sysId,
+      topLevel,
+    }: {
+      marker: string;
+      targetId: string;
+      sysId?: string;
+      topLevel: boolean;
+    }) => {
+      const selectedNode =
+        (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value ?? '';
+      const currentSysId =
+        (document.getElementById('hdnEntrySystemID') as HTMLInputElement | null)?.value ?? '';
+      const normalizedTargetId = targetId.replace(/i$/, '');
+      const normalizedSelected = selectedNode.replace(/i$/, '');
+      return {
+        hasMarker: Boolean(document.querySelector(marker)),
+        systemMatches: topLevel || sysId === undefined || currentSysId === String(sysId),
+        selectedMatches: normalizedSelected !== '' && normalizedSelected === normalizedTargetId,
+      };
+    },
+    {
+      marker: markerSelector,
+      targetId: check.targetId,
+      sysId: entrySystemId,
+      topLevel: isTopLevel,
+    },
+    navBudget,
+  );
+
+  if (!verified.hasMarker || !verified.systemMatches || !verified.selectedMatches) {
+    const reason = !verified.hasMarker
+      ? 'missing_section_marker'
+      : !verified.systemMatches
+        ? 'entry_system_mismatch'
+        : 'selected_node_mismatch';
+    throw new DkCloudIncompleteReadError(
+      `Tree navigation to "${section}"${entrySystemId !== undefined ? ` for entry system ${entrySystemId}` : ''} did not land on the expected view (${reason}).`,
+      { section, entrySystemId, reason },
+    );
+  }
+}
+
+/**
+ * Opens a standalone DK Cloud popup `.aspx` page in a new Page on the same BrowserContext
+ * under one shared absolute deadline covering navigation, `readySelector` wait, and `fn`.
+ * Passes a `remainingMs` getter to `fn` so inner operations (such as grid reads) share the
+ * same budget. Does NOT blindly auto-accept dialogs.
+ *
+ * Throws {@link DkCloudTimeoutError} when the shared deadline is exhausted or Playwright times out,
+ * {@link DkCloudSessionExpiredError} on login redirects, and {@link DkCloudIncompleteReadError}
+ * when `readySelector` fails for a non-timeout reason.
+ */
+export async function withPopupPage<T>(
+  context: BrowserContext,
+  url: string,
+  readySelector: string,
+  fn: (popup: Page, remainingMs: () => number, deadlineAt: number) => Promise<T>,
+  options: WithPopupPageOptions = {},
+): Promise<T> {
+  const fallbackMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadlineAt =
+    options.deadlineAt !== undefined
+      ? options.timeoutMs !== undefined
+        ? Math.min(options.deadlineAt, Date.now() + options.timeoutMs)
+        : options.deadlineAt
+      : Date.now() + fallbackMs;
+  const remaining = (action: string): number => {
+    assertWithinDeadline(deadlineAt, action);
+    return Math.max(1, deadlineAt - Date.now());
+  };
+
+  assertWithinDeadline(deadlineAt, 'opening popup page');
+  const popup = await context.newPage();
+  return withCleanup(
+    async () => {
+      popup.setDefaultTimeout(remaining('opening popup page'));
+      await pageGoto(
+        popup,
+        url,
+        { waitUntil: 'domcontentloaded' },
+        { deadlineAt, action: `loading popup page "${safeUrlPath(url)}"` },
+      );
+      if (
+        await detectLoginRedirect(popup, {
+          deadlineAt,
+          action: 'checking login redirect on popup page',
+        })
+      ) {
+        throw new DkCloudSessionExpiredError('DK Cloud session expired when opening popup page.', {
+          url: safeUrlPath(popup.url()),
+        });
+      }
+      try {
+        await pageWaitForSelector(
+          popup,
+          readySelector,
+          { state: 'attached' },
+          { deadlineAt, action: `waiting for popup selector "${readySelector}"` },
+        );
+      } catch (err) {
+        if (err instanceof DkCloudTimeoutError) {
+          throw err;
+        }
+        if (
+          !isPageUnusable(popup) &&
+          (await detectLoginRedirect(popup, {
+            deadlineAt,
+            action: 'checking login redirect on popup page',
+          }))
+        ) {
+          throw new DkCloudSessionExpiredError(
+            'DK Cloud session expired when opening popup page.',
+            {
+              url: safeUrlPath(popup.url()),
+            },
+          );
+        }
+        throw new DkCloudIncompleteReadError(
+          `Popup page did not render required selector "${readySelector}".`,
+          { readySelector, url: safeUrlPath(popup.url()) },
+          err,
+        );
+      }
+      const callbackRemaining = (): number => remaining('running popup action');
+      popup.setDefaultTimeout(callbackRemaining());
+      return fn(popup, callbackRemaining, deadlineAt);
+    },
+    async () => {
+      if (!popup.isClosed()) {
+        await raceWithDeadline(popup.close(), Date.now() + 5_000, 'Timed out closing popup page.', {
+          url: safeUrlPath(popup.url()),
+        });
+      }
+    },
+  );
+}
+
+/**
+ * Reads a `<select>` control's trimmed visible `label` (falling back to `text` when absent).
+ * When `strictList` is `true` (default), enforces no blank or duplicate labels across all
+ * options and returns the full list. When `false`, requires only one selected option with
+ * a non-blank label.
+ */
+export async function readSelectLabels(
+  page: Page,
+  id: string,
+  screen?: string,
+  strictList = true,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: `reading select "#${id}"` },
+): Promise<{ selected: string; options: string[] }> {
+  const result = await pageEvaluate(
+    page,
+    ({ elId, checkAll }: { elId: string; checkAll: boolean }) => {
+      const optionLabel = (opt: HTMLOptionElement | undefined): string => {
+        if (!opt) {
+          return '';
+        }
+        const raw = typeof opt.label === 'string' && opt.label !== '' ? opt.label : opt.text;
+        return (raw ?? '').trim();
+      };
+      const el = document.getElementById(elId);
+      if (!(el instanceof HTMLSelectElement)) {
+        return { status: 'missing' as const };
+      }
+      if (checkAll) {
+        const labels: string[] = [];
+        const seen = new Set<string>();
+        for (let i = 0; i < el.options.length; i++) {
+          const text = optionLabel(el.options[i]);
+          if (text === '') {
+            return { status: 'blank_label' as const, index: i };
+          }
+          if (seen.has(text)) {
+            return { status: 'duplicate_label' as const, label: text };
+          }
+          seen.add(text);
+          labels.push(text);
+        }
+        if (el.selectedIndex < 0 || el.selectedIndex >= labels.length) {
+          return { status: 'no_selection' as const };
+        }
+        const selected = labels[el.selectedIndex];
+        if (selected === undefined || selected === '') {
+          return { status: 'no_selection' as const };
+        }
+        return { status: 'ok' as const, selected, options: labels };
+      }
+      if (el.selectedIndex < 0 || el.selectedIndex >= el.options.length) {
+        return { status: 'no_selection' as const };
+      }
+      const selected = optionLabel(el.options[el.selectedIndex]);
+      if (selected === '') {
+        return { status: 'no_selection' as const };
+      }
+      return { status: 'ok' as const, selected, options: [] as string[] };
+    },
+    { elId: id, checkAll: strictList },
+    budget,
+  );
+
+  if (result.status === 'ok') {
+    return { selected: result.selected, options: result.options };
+  }
+  const scope = screen !== undefined ? ` on ${screen}` : '';
+  if (result.status === 'missing') {
+    throw new DkCloudIncompleteReadError(`Missing required <select> control "#${id}"${scope}.`, {
+      id,
+      reason: 'missing_select',
+      ...(screen !== undefined ? { screen } : {}),
+    });
+  }
+  if (result.status === 'blank_label') {
+    throw new DkCloudIncompleteReadError(
+      `Select "#${id}"${scope} contains a blank option label at index ${result.index}.`,
+      { id, reason: 'blank_option_label', ...(screen !== undefined ? { screen } : {}) },
+    );
+  }
+  if (result.status === 'duplicate_label') {
+    throw new DkCloudIncompleteReadError(
+      `Select "#${id}"${scope} contains duplicate option label "${result.label}".`,
+      { id, reason: 'duplicate_option_label', ...(screen !== undefined ? { screen } : {}) },
+    );
+  }
+  throw new DkCloudIncompleteReadError(`Select "#${id}"${scope} has no selected option.`, {
+    id,
+    reason: 'no_selected_option',
+    ...(screen !== undefined ? { screen } : {}),
+  });
+}
+
+type SelectCheckResult =
+  | { status: 'ok' }
+  | {
+      status:
+        | 'missing'
+        | 'disabled_control'
+        | 'missing_label'
+        | 'disabled_option'
+        | 'selection_failed'
+        | 'control_replaced'
+        | 'disabled_after_change'
+        | 'selection_changed';
+    }
+  | { status: 'duplicate_label' | 'duplicate_value'; count: number };
+
+type PreDispatchFailure =
+  | {
+      kind: 'select';
+      id: string;
+      label: string;
+      result: Exclude<SelectCheckResult, { status: 'ok' }>;
+    }
+  | {
+      kind: 'value';
+      id: string;
+      reason: 'missing' | 'disabled_control' | 'value_changed';
+    }
+  | {
+      kind: 'checked';
+      id: string;
+      reason: 'missing' | 'disabled_control' | 'checked_changed';
+    }
+  | {
+      kind: 'editingCore';
+      gridId: string;
+      reason: 'missing_grid' | 'missing_editing_core';
+    }
+  | {
+      kind: 'gridCell';
+      gridId: string;
+      key: GridRowKey;
+      rowKey: string;
+      columnKey: string;
+      reason:
+        | 'missing_grid'
+        | 'invalid_data_key'
+        | 'missing_row'
+        | 'duplicate_row'
+        | 'missing_column'
+        | 'missing_editing_core';
+    }
+  | {
+      kind: 'target';
+      reason: 'missing_target' | 'disabled_target' | 'target_mismatch';
+    }
+  | {
+      kind: 'deadline_exceeded';
+      deadlineAt: number;
+    };
+
+type PreDispatchTrigger =
+  | { kind: 'none' }
+  | { kind: 'click'; el: ElementHandle<Element> | null; expectedId: string | null }
+  | {
+      kind: 'gridCellCommit';
+      gridId: string;
+      key: GridRowKey;
+      rowKey: string;
+      columnKey: string;
+      value: boolean;
+    }
+  | {
+      kind: 'gridCellSet';
+      gridId: string;
+      key: GridRowKey;
+      rowKey: string;
+      columnKey: string;
+      value: boolean;
+    }
+  | { kind: 'editingCoreCommit'; gridId: string };
+
+function throwSelectCheckError(
+  result: Exclude<SelectCheckResult, { status: 'ok' }>,
+  id: string,
+  label: string,
+  screen?: string,
+): never {
+  const scope = screen !== undefined ? ` on ${screen}` : '';
+  const extra = screen !== undefined ? { screen } : {};
+  if (result.status === 'missing') {
+    throw new DkCloudIncompleteReadError(`Missing required <select> control "#${id}"${scope}.`, {
+      id,
+      reason: 'missing_select',
+      ...extra,
+    });
+  }
+  if (result.status === 'duplicate_label') {
+    throw new DkCloudValidationError(
+      `Select "#${id}"${scope} has ${result.count} options matching label "${label}".`,
+      { id, label, reason: 'duplicate_option_label', ...extra },
+    );
+  }
+  if (result.status === 'duplicate_value') {
+    throw new DkCloudValidationError(
+      `Option label "${label}" in select "#${id}"${scope} shares its submitted value with ${result.count - 1} other option(s).`,
+      { id, label, reason: 'duplicate_option_value', ...extra },
+    );
+  }
+  if (result.status === 'disabled_control' || result.status === 'disabled_after_change') {
+    throw new DkCloudValidationError(`Select "#${id}"${scope} is disabled.`, {
+      id,
+      label,
+      reason: result.status,
+      ...extra,
+    });
+  }
+  if (result.status === 'disabled_option') {
+    throw new DkCloudValidationError(
+      `Option label "${label}" in select "#${id}"${scope} is disabled.`,
+      { id, label, reason: 'disabled_option', ...extra },
+    );
+  }
+  if (result.status === 'control_replaced') {
+    throw new DkCloudValidationError(
+      `Select "#${id}"${scope} was removed or replaced before save.`,
+      { id, label, reason: 'control_replaced', ...extra },
+    );
+  }
+  if (result.status === 'selection_changed') {
+    throw new DkCloudValidationError(
+      `Select "#${id}"${scope} no longer shows expected label "${label}".`,
+      { id, label, reason: 'selection_changed', ...extra },
+    );
+  }
+  if (result.status === 'selection_failed') {
+    throw new DkCloudValidationError(
+      `Failed to select option label "${label}" in select "#${id}"${scope}.`,
+      { id, label, reason: 'selection_failed', ...extra },
+    );
+  }
+  throw new DkCloudValidationError(
+    `Option label "${label}" not found in select "#${id}"${scope}.`,
+    { id, label, reason: 'unknown_option_label', ...extra },
+  );
+}
+
+function throwPreDispatchFailure(failure: PreDispatchFailure, screen?: string): never {
+  const scope = screen !== undefined ? ` on ${screen}` : '';
+  const extra = screen !== undefined ? { screen } : {};
+  if (failure.kind === 'select') {
+    throwSelectCheckError(failure.result, failure.id, failure.label, screen);
+  }
+  if (failure.kind === 'value') {
+    if (failure.reason === 'missing') {
+      throw new DkCloudIncompleteReadError(`Missing required input "#${failure.id}"${scope}.`, {
+        id: failure.id,
+        reason: 'missing_input',
+        ...extra,
+      });
+    }
+    throw new DkCloudValidationError(
+      failure.reason === 'disabled_control'
+        ? `Input "#${failure.id}"${scope} is disabled.`
+        : `Input "#${failure.id}"${scope} no longer holds the intended value.`,
+      { id: failure.id, reason: failure.reason, ...extra },
+    );
+  }
+  if (failure.kind === 'checked') {
+    if (failure.reason === 'missing') {
+      throw new DkCloudIncompleteReadError(`Missing required checkbox "#${failure.id}"${scope}.`, {
+        id: failure.id,
+        reason: 'missing_checkbox',
+        ...extra,
+      });
+    }
+    throw new DkCloudValidationError(
+      failure.reason === 'disabled_control'
+        ? `Checkbox "#${failure.id}"${scope} is disabled.`
+        : `Checkbox "#${failure.id}"${scope} no longer holds the intended checked state.`,
+      { id: failure.id, reason: failure.reason, ...extra },
+    );
+  }
+  if (failure.kind === 'editingCore') {
+    throw new DkCloudIncompleteReadError(
+      `EditingCore not available on grid "${failure.gridId}"${scope}.`,
+      { gridId: failure.gridId, reason: failure.reason, ...extra },
+    );
+  }
+  if (failure.kind === 'gridCell') {
+    throw new DkCloudIncompleteReadError(
+      `Failed to update grid "${failure.gridId}" ${failure.key.kind} "${failure.key.name}"="${failure.rowKey}" field "${failure.columnKey}" (${failure.reason}).`,
+      {
+        gridId: failure.gridId,
+        keyKind: failure.key.kind,
+        keyName: failure.key.name,
+        rowKey: failure.rowKey,
+        columnKey: failure.columnKey,
+        reason: failure.reason,
+      },
+    );
+  }
+  if (failure.kind === 'deadline_exceeded') {
+    throw new DkCloudTimeoutError(
+      'Deadline exceeded immediately before write mutation in browser.',
+      { deadlineAt: failure.deadlineAt, ...extra },
+    );
+  }
+  throw new DkCloudValidationError(
+    `Write target element failed final pre-dispatch check (${failure.reason}).`,
+    { reason: failure.reason, ...extra },
+  );
+}
+
+/**
+ * Runs a pre-dispatch check (and optional atomic trigger in the exact same browser JS turn)
+ * through the bounded {@link pageEvaluate} boundary, enforcing `startDeadlineAt` in the browser
+ * immediately before every mutating call.
+ */
+async function executePreDispatchInPage(
+  page: Page,
+  check: PreDispatchCheck | null,
+  trigger: PreDispatchTrigger,
+  budget: PageBudget,
+): Promise<void> {
+  const startDeadlineAt = resolvePageDeadline(budget);
+  const failure = await pageEvaluate<
+    PreDispatchFailure | null,
+    {
+      spec: PreDispatchCheck | null;
+      action: PreDispatchTrigger;
+      startDeadlineAt: number;
+    },
+    {
+      spec: PreDispatchCheck | null;
+      action:
+        | { kind: 'none' }
+        | { kind: 'click'; el: Element | null; expectedId: string | null }
+        | {
+            kind: 'gridCellCommit' | 'gridCellSet';
+            gridId: string;
+            key: GridRowKey;
+            rowKey: string;
+            columnKey: string;
+            value: boolean;
+          }
+        | { kind: 'editingCoreCommit'; gridId: string };
+      startDeadlineAt: number;
+    }
+  >(
+    page,
+    ({ spec, action, startDeadlineAt: deadline }): PreDispatchFailure | null => {
+      const optionLabel = (opt: HTMLOptionElement | undefined): string => {
+        if (!opt) {
+          return '';
+        }
+        const raw = typeof opt.label === 'string' && opt.label !== '' ? opt.label : opt.text;
+        return (raw ?? '').trim();
+      };
+      const isOptionDisabled = (opt: HTMLOptionElement): boolean => {
+        if (opt.disabled) {
+          return true;
+        }
+        const parent = opt.parentElement;
+        return (
+          typeof HTMLOptGroupElement === 'function' &&
+          parent instanceof HTMLOptGroupElement &&
+          parent.disabled
+        );
+      };
+      const isElementDisabled = (el: Element): boolean => {
+        if ('disabled' in el && Boolean((el as HTMLInputElement).disabled)) {
+          return true;
+        }
+        if (typeof el.matches === 'function') {
+          try {
+            return el.matches(':disabled');
+          } catch {
+            // Fall through to ancestor fieldset walk for minimal DOM doubles.
+          }
+        }
+        let parent = el.parentElement;
+        while (parent) {
+          if (parent.tagName === 'FIELDSET' && (parent as HTMLFieldSetElement).disabled) {
+            return true;
+          }
+          parent = parent.parentElement;
+        }
+        return false;
+      };
+      const findGridCell = (
+        gridId: string,
+        keyDesc: GridRowKey,
+        targetKey: string,
+        colKey: string,
+        needEditingCore: boolean,
+      ):
+        | { ok: true; cell: InfragisticsCell; ec: InfragisticsEditingCore | null }
+        | { ok: false; failure: PreDispatchFailure } => {
+        const grid = window.$find?.(gridId);
+        if (!grid) {
+          return {
+            ok: false,
+            failure: {
+              kind: 'gridCell',
+              gridId,
+              key: keyDesc,
+              rowKey: targetKey,
+              columnKey: colKey,
+              reason: 'missing_grid',
+            },
+          };
+        }
+        const rows = grid.get_rows();
+        const matches: InfragisticsRow[] = [];
+        for (let i = 0; i < rows.get_length(); i++) {
+          const row = rows.get_row(i);
+          let rawVal: unknown;
+          if (keyDesc.kind === 'dataKey') {
+            const dk: unknown = row.get_dataKey();
+            if (!Array.isArray(dk) || dk.length !== 1) {
+              return {
+                ok: false,
+                failure: {
+                  kind: 'gridCell',
+                  gridId,
+                  key: keyDesc,
+                  rowKey: targetKey,
+                  columnKey: colKey,
+                  reason: 'invalid_data_key',
+                },
+              };
+            }
+            rawVal = dk[0];
+            if (
+              typeof rawVal !== 'string' &&
+              typeof rawVal !== 'number' &&
+              typeof rawVal !== 'boolean' &&
+              typeof rawVal !== 'bigint'
+            ) {
+              return {
+                ok: false,
+                failure: {
+                  kind: 'gridCell',
+                  gridId,
+                  key: keyDesc,
+                  rowKey: targetKey,
+                  columnKey: colKey,
+                  reason: 'invalid_data_key',
+                },
+              };
+            }
+          } else {
+            rawVal = row.get_cellByColumnKey(keyDesc.name)?.get_value();
+            if (
+              typeof rawVal !== 'string' &&
+              typeof rawVal !== 'number' &&
+              typeof rawVal !== 'boolean' &&
+              typeof rawVal !== 'bigint'
+            ) {
+              continue;
+            }
+          }
+          if (String(rawVal) === targetKey) {
+            matches.push(row);
+          }
+        }
+        if (matches.length !== 1) {
+          return {
+            ok: false,
+            failure: {
+              kind: 'gridCell',
+              gridId,
+              key: keyDesc,
+              rowKey: targetKey,
+              columnKey: colKey,
+              reason: matches.length === 0 ? 'missing_row' : 'duplicate_row',
+            },
+          };
+        }
+        const row = matches[0];
+        if (!row) {
+          return {
+            ok: false,
+            failure: {
+              kind: 'gridCell',
+              gridId,
+              key: keyDesc,
+              rowKey: targetKey,
+              columnKey: colKey,
+              reason: 'missing_row',
+            },
+          };
+        }
+        const cell = row.get_cellByColumnKey(colKey);
+        if (!cell) {
+          return {
+            ok: false,
+            failure: {
+              kind: 'gridCell',
+              gridId,
+              key: keyDesc,
+              rowKey: targetKey,
+              columnKey: colKey,
+              reason: 'missing_column',
+            },
+          };
+        }
+        const ec = needEditingCore ? (grid.get_behaviors().get_editingCore?.() ?? null) : null;
+        if (needEditingCore && !ec) {
+          return {
+            ok: false,
+            failure: {
+              kind: 'gridCell',
+              gridId,
+              key: keyDesc,
+              rowKey: targetKey,
+              columnKey: colKey,
+              reason: 'missing_editing_core',
+            },
+          };
+        }
+        return { ok: true, cell, ec };
+      };
+
+      const checkSelectField = (id: string, label: string): PreDispatchFailure | null => {
+        const el = document.getElementById(id);
+        if (!(el instanceof HTMLSelectElement)) {
+          return { kind: 'select', id, label, result: { status: 'missing' } };
+        }
+        if (isElementDisabled(el)) {
+          return { kind: 'select', id, label, result: { status: 'disabled_control' } };
+        }
+        const selected = el.options[el.selectedIndex];
+        if (!selected || optionLabel(selected) !== label) {
+          return { kind: 'select', id, label, result: { status: 'selection_changed' } };
+        }
+        if (isOptionDisabled(selected)) {
+          return { kind: 'select', id, label, result: { status: 'disabled_option' } };
+        }
+        const matches: number[] = [];
+        for (let i = 0; i < el.options.length; i++) {
+          if (optionLabel(el.options[i]) === label) {
+            matches.push(i);
+          }
+        }
+        if (matches.length === 0) {
+          return { kind: 'select', id, label, result: { status: 'missing_label' } };
+        }
+        if (matches.length > 1) {
+          return {
+            kind: 'select',
+            id,
+            label,
+            result: { status: 'duplicate_label', count: matches.length },
+          };
+        }
+        const matchIndex = matches[0];
+        const matchedOpt = matchIndex !== undefined ? el.options[matchIndex] : undefined;
+        if (!matchedOpt) {
+          return { kind: 'select', id, label, result: { status: 'missing_label' } };
+        }
+        if (isOptionDisabled(matchedOpt)) {
+          return { kind: 'select', id, label, result: { status: 'disabled_option' } };
+        }
+        let valueCount = 0;
+        for (let i = 0; i < el.options.length; i++) {
+          if (el.options[i]?.value === matchedOpt.value) {
+            valueCount += 1;
+          }
+        }
+        if (valueCount > 1) {
+          return {
+            kind: 'select',
+            id,
+            label,
+            result: { status: 'duplicate_value', count: valueCount },
+          };
+        }
+        return null;
+      };
+
+      const checkFormField = (field: FormFieldExpectation): PreDispatchFailure | null => {
+        if (field.kind === 'select') {
+          return checkSelectField(field.id, field.label);
+        }
+        if (field.kind === 'value') {
+          const el = document.getElementById(field.id);
+          if (
+            !(el instanceof HTMLInputElement) &&
+            !(el instanceof HTMLSelectElement) &&
+            !(el instanceof HTMLTextAreaElement)
+          ) {
+            return { kind: 'value', id: field.id, reason: 'missing' };
+          }
+          if (isElementDisabled(el)) {
+            return { kind: 'value', id: field.id, reason: 'disabled_control' };
+          }
+          return el.value === field.value
+            ? null
+            : { kind: 'value', id: field.id, reason: 'value_changed' };
+        }
+        if (field.kind === 'checked') {
+          const el = document.getElementById(field.id);
+          if (
+            !(el instanceof HTMLInputElement) ||
+            (el.type !== 'checkbox' && el.type !== 'radio')
+          ) {
+            return { kind: 'checked', id: field.id, reason: 'missing' };
+          }
+          if (isElementDisabled(el)) {
+            return { kind: 'checked', id: field.id, reason: 'disabled_control' };
+          }
+          return el.checked === field.checked
+            ? null
+            : { kind: 'checked', id: field.id, reason: 'checked_changed' };
+        }
+        const grid = window.$find?.(field.gridId);
+        if (!grid) {
+          return { kind: 'editingCore', gridId: field.gridId, reason: 'missing_grid' };
+        }
+        return grid.get_behaviors().get_editingCore?.()
+          ? null
+          : { kind: 'editingCore', gridId: field.gridId, reason: 'missing_editing_core' };
+      };
+
+      if (spec !== null && spec.kind === 'gridCell') {
+        const checkCell = findGridCell(
+          spec.gridId,
+          spec.key,
+          spec.rowKey,
+          spec.columnKey,
+          spec.doCommit,
+        );
+        if (!checkCell.ok) {
+          return checkCell.failure;
+        }
+      } else if (spec !== null && spec.kind === 'form') {
+        for (const field of spec.fields) {
+          const fieldFailure = checkFormField(field);
+          if (fieldFailure !== null) {
+            return fieldFailure;
+          }
+        }
+      }
+
+      if (action.kind === 'none') {
+        return null;
+      }
+      if (Date.now() >= deadline) {
+        return { kind: 'deadline_exceeded', deadlineAt: deadline };
+      }
+      if (action.kind === 'click') {
+        const targetEl =
+          action.el ??
+          (action.expectedId !== null ? document.getElementById(action.expectedId) : null);
+        if (!(targetEl instanceof HTMLElement) || !targetEl.isConnected) {
+          return { kind: 'target', reason: 'missing_target' };
+        }
+        if (action.expectedId !== null && targetEl.id !== action.expectedId) {
+          return { kind: 'target', reason: 'target_mismatch' };
+        }
+        if (isElementDisabled(targetEl)) {
+          return { kind: 'target', reason: 'disabled_target' };
+        }
+        if (Date.now() >= deadline) {
+          return { kind: 'deadline_exceeded', deadlineAt: deadline };
+        }
+        targetEl.click();
+        return null;
+      }
+      if (action.kind === 'editingCoreCommit') {
+        const grid = window.$find?.(action.gridId);
+        if (!grid) {
+          return { kind: 'editingCore', gridId: action.gridId, reason: 'missing_grid' };
+        }
+        const ec = grid.get_behaviors().get_editingCore?.();
+        if (!ec) {
+          return {
+            kind: 'editingCore',
+            gridId: action.gridId,
+            reason: 'missing_editing_core',
+          };
+        }
+        if (Date.now() >= deadline) {
+          return { kind: 'deadline_exceeded', deadlineAt: deadline };
+        }
+        ec.commit();
+        return null;
+      }
+      const doCommit = action.kind === 'gridCellCommit';
+      const targetCell = findGridCell(
+        action.gridId,
+        action.key,
+        action.rowKey,
+        action.columnKey,
+        doCommit,
+      );
+      if (!targetCell.ok) {
+        return targetCell.failure;
+      }
+      if (Date.now() >= deadline) {
+        return { kind: 'deadline_exceeded', deadlineAt: deadline };
+      }
+      targetCell.cell.set_value(action.value);
+      if (targetCell.ec) {
+        if (Date.now() >= deadline) {
+          return { kind: 'deadline_exceeded', deadlineAt: deadline };
+        }
+        targetCell.ec.commit();
+      }
+      return null;
+    },
+    { spec: check, action: trigger, startDeadlineAt },
+    budget,
+  );
+  if (failure !== null) {
+    throwPreDispatchFailure(failure, check?.kind === 'form' ? check.screen : undefined);
+  }
+}
+
+async function runPreDispatchCheck(
+  page: Page,
+  check: PreDispatchCheck,
+  budget: PageBudget,
+): Promise<void> {
+  await executePreDispatchInPage(page, check, { kind: 'none' }, budget);
+}
+
+async function runPreDispatchAndTrigger(
+  page: Page,
+  check: PreDispatchCheck | null,
+  trigger: Exclude<PreDispatchTrigger, { kind: 'none' }>,
+  budget: PageBudget,
+): Promise<void> {
+  await executePreDispatchInPage(page, check, trigger, budget);
+}
+
+/**
+ * Selects an `<option>` by exact trimmed visible `label` (index only, without reassigning `.value`),
+ * refuses effectively disabled controls/options/fieldsets and duplicate labels or values,
+ * dispatches `input` and `change`, then re-verifies the live control is still present, enabled,
+ * and showing the intended label.
+ */
+export async function setSelectByLabel(
+  page: Page,
+  id: string,
+  label: string,
+  screen?: string,
+  budget: PageBudget = {
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    action: `selecting "${label}" in "#${id}"`,
+  },
+): Promise<void> {
+  const failure = await pageEvaluate(
+    page,
+    ({
+      elId,
+      target,
+    }: {
+      elId: string;
+      target: string;
+    }): {
+      id: string;
+      label: string;
+      result: Exclude<SelectCheckResult, { status: 'ok' }>;
+    } | null => {
+      const optionLabel = (opt: HTMLOptionElement | undefined): string => {
+        if (!opt) {
+          return '';
+        }
+        const raw = typeof opt.label === 'string' && opt.label !== '' ? opt.label : opt.text;
+        return (raw ?? '').trim();
+      };
+      const isOptionDisabled = (opt: HTMLOptionElement): boolean => {
+        if (opt.disabled) {
+          return true;
+        }
+        const parent = opt.parentElement;
+        return (
+          typeof HTMLOptGroupElement === 'function' &&
+          parent instanceof HTMLOptGroupElement &&
+          parent.disabled
+        );
+      };
+      const isControlDisabled = (el: HTMLSelectElement): boolean => {
+        if (el.disabled) {
+          return true;
+        }
+        if (typeof el.matches === 'function') {
+          try {
+            return el.matches(':disabled');
+          } catch {
+            // Fall through to ancestor fieldset walk for minimal DOM doubles.
+          }
+        }
+        let parent = el.parentElement;
+        while (parent) {
+          if (parent.tagName === 'FIELDSET' && (parent as HTMLFieldSetElement).disabled) {
+            return true;
+          }
+          parent = parent.parentElement;
+        }
+        return false;
+      };
+      const el = document.getElementById(elId);
+      if (!(el instanceof HTMLSelectElement)) {
+        return { id: elId, label: target, result: { status: 'missing' } };
+      }
+      if (isControlDisabled(el)) {
+        return { id: elId, label: target, result: { status: 'disabled_control' } };
+      }
+      const matches: number[] = [];
+      for (let i = 0; i < el.options.length; i++) {
+        if (optionLabel(el.options[i]) === target) {
+          matches.push(i);
+        }
+      }
+      if (matches.length === 0) {
+        return { id: elId, label: target, result: { status: 'missing_label' } };
+      }
+      if (matches.length > 1) {
+        return {
+          id: elId,
+          label: target,
+          result: { status: 'duplicate_label', count: matches.length },
+        };
+      }
+      const matchIndex = matches[0];
+      const matchedOpt = matchIndex !== undefined ? el.options[matchIndex] : undefined;
+      if (matchIndex === undefined || !matchedOpt) {
+        return { id: elId, label: target, result: { status: 'missing_label' } };
+      }
+      if (isOptionDisabled(matchedOpt)) {
+        return { id: elId, label: target, result: { status: 'disabled_option' } };
+      }
+      let valueCount = 0;
+      for (let i = 0; i < el.options.length; i++) {
+        if (el.options[i]?.value === matchedOpt.value) {
+          valueCount += 1;
+        }
+      }
+      if (valueCount > 1) {
+        return {
+          id: elId,
+          label: target,
+          result: { status: 'duplicate_value', count: valueCount },
+        };
+      }
+      el.selectedIndex = matchIndex;
+      if (el.selectedIndex !== matchIndex || optionLabel(el.options[el.selectedIndex]) !== target) {
+        return { id: elId, label: target, result: { status: 'selection_failed' } };
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      const live = document.getElementById(elId);
+      if (!(live instanceof HTMLSelectElement) || live !== el) {
+        return { id: elId, label: target, result: { status: 'control_replaced' } };
+      }
+      if (isControlDisabled(live)) {
+        return { id: elId, label: target, result: { status: 'disabled_after_change' } };
+      }
+      const after = live.options[live.selectedIndex];
+      if (!after || optionLabel(after) !== target || isOptionDisabled(after)) {
+        return { id: elId, label: target, result: { status: 'selection_changed' } };
+      }
+      return null;
+    },
+    { elId: id, target: label },
+    budget,
+  );
+  if (failure !== null) {
+    throwSelectCheckError(failure.result, failure.id, failure.label, screen);
+  }
+}
+
+/**
+ * Re-verifies immediately before Save that each requested `<select>` control is still present,
+ * effectively enabled (not disabled itself or via an enclosing `<fieldset disabled>`), and
+ * showing the exact intended label with unique label/value and enabled option.
+ */
+export async function assertSelectSelections(
+  page: Page,
+  selections: ReadonlyArray<readonly [id: string, label: string | undefined]>,
+  screen?: string,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: 'verifying select controls' },
+): Promise<void> {
+  const fields: FormFieldExpectation[] = [];
+  for (const [id, label] of selections) {
+    if (label !== undefined) {
+      fields.push({ kind: 'select', id, label });
+    }
+  }
+  if (fields.length === 0) {
+    return;
+  }
+  await runPreDispatchCheck(page, { kind: 'form', screen, fields }, budget);
+}
+
+/**
+ * Sets an HTML input/select value and fires `input` and `change` events.
+ * Throws {@link DkCloudIncompleteReadError} if the target element does not exist.
+ */
+export async function setInputValue(
+  page: Page,
+  id: string,
+  value: string,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: `setting input "#${id}"` },
+): Promise<void> {
+  const ok = await pageEvaluate(
+    page,
+    ({ elId, val }: { elId: string; val: string }) => {
+      const el = document.getElementById(elId) as HTMLInputElement | HTMLSelectElement | null;
+      if (!el) {
+        return false;
+      }
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    },
+    { elId: id, val: value },
+    budget,
+  );
+  if (!ok) {
+    throw new DkCloudIncompleteReadError(`Input "#${id}" not found.`, { id });
+  }
+}
+
+/**
+ * Sets a checkbox's `checked` state and dispatches `input` and `change` events when changed.
+ * Throws {@link DkCloudIncompleteReadError} if the target element does not exist.
+ */
+export async function setCheckboxValue(
+  page: Page,
+  id: string,
+  checked: boolean,
+  budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: `setting checkbox "#${id}"` },
+): Promise<void> {
+  const ok = await pageEvaluate(
+    page,
+    ({ elId, val }: { elId: string; val: boolean }) => {
+      const el = document.getElementById(elId) as HTMLInputElement | null;
+      if (!el) {
+        return false;
+      }
+      if (el.checked !== val) {
+        el.checked = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return true;
+    },
+    { elId: id, val: checked },
+    budget,
+  );
+  if (!ok) {
+    throw new DkCloudIncompleteReadError(`Checkbox "#${id}" not found.`, { id });
+  }
+}
+
+/**
+ * Validates that a direct download/export HTTP response stayed on the expected origin,
+ * did not redirect to a login page, and returned one of the allowed content types.
+ */
+export function assertSafeExportResponse(
+  response: {
+    ok(): boolean;
+    status(): number;
+    url(): string;
+    headers(): Record<string, string>;
+  },
+  baseUrl: string,
+  allowedContentTypes: string[],
+): void {
+  const status = response.status();
+  if (status >= 300 && status < 400) {
+    throw new DkCloudSessionExpiredError(
+      `Export request unexpectedly redirected (HTTP ${status}).`,
+      { status },
+    );
+  }
+  if (!response.ok()) {
+    throw new DkCloudTransportError(`Export request returned HTTP ${status}.`, { status });
+  }
+  const expectedOrigin = new URL(baseUrl).origin;
+  const responseOrigin = new URL(response.url()).origin;
+  if (responseOrigin !== expectedOrigin) {
+    throw new DkCloudTransportError(
+      `Export response origin mismatch (expected ${expectedOrigin}, got ${responseOrigin}).`,
+    );
+  }
+  if (isLoginUrl(response.url())) {
+    throw new DkCloudSessionExpiredError('Export request returned the login page.');
+  }
+  const headers = response.headers();
+  const contentType = (headers['content-type'] ?? headers['Content-Type'] ?? '').toLowerCase();
+  if (!allowedContentTypes.some((allowed) => contentType.includes(allowed.toLowerCase()))) {
+    throw new DkCloudTransportError(
+      `Export request returned unexpected Content-Type: "${contentType || 'missing'}".`,
+      { contentType },
+    );
+  }
+}

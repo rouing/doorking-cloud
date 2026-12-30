@@ -7,19 +7,19 @@
 `DoorKingClient.login()` launches Chrome/Edge via `playwright-core`, navigates to `https://access.doorking.com/`, fills `#body_txtUserID` and `#body_txtPassword`, submits `#body_btnLogin`, checks `#body_lblMsg` on failure, and waits until `EntrySystemManager.aspx`, `Sys.WebForms.PageRequestManager`, and `grdEntrySystemList` finish initializing.
 
 ```ts
-import { DoorKingClient } from "doorking-cloud-sdk";
+import { DoorKingClient } from 'doorking-cloud-sdk';
 
 const client = await DoorKingClient.login({
   username: process.env.DK_USERNAME!,
   password: process.env.DK_PASSWORD!,
   headless: true, // set false to watch the browser
-  channel: "chrome", // or "msedge"; omit if passing executablePath
+  channel: 'chrome', // or "msedge"; omit if passing executablePath
   timeoutMs: 30000,
 });
 
 try {
   const session = await client.getSessionContext();
-  console.log("Logged in as:", session.userId, "TZ:", session.timezone);
+  console.log('Logged in as:', session.userId, 'TZ:', session.timezone);
 } finally {
   await client.logout();
   await client.close();
@@ -50,10 +50,10 @@ chrome.exe --remote-debugging-port=9222 --user-data-dir="C:\temp\dk-chrome"
 3. Attach from Node.js:
 
 ```ts
-import { DoorKingClient } from "doorking-cloud-sdk";
+import { DoorKingClient } from 'doorking-cloud-sdk';
 
 const client = await DoorKingClient.connectOverCDP({
-  cdpUrl: "http://localhost:9222",
+  cdpUrl: 'http://localhost:9222',
 });
 
 try {

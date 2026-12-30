@@ -9,7 +9,7 @@ import {
   type EntrySystem,
   type Resident,
   type FullSystemSnapshot,
-} from "doorking-cloud-sdk";
+} from 'doorking-cloud-sdk';
 ```
 
 ## Connection & Session
@@ -240,6 +240,13 @@ interface RelaysPageConfig {
   tracker2Enabled: boolean;
 }
 
+// `update_relays.expectedBefore` uses `RelaysExpectedBefore`, where `tracker1Available`
+// and `tracker2Available` are optional. When either flag is omitted, comparison checks
+// only the listed relay rows (by `index`) and enabled flags, allowing rows revealed by
+// Tracker while still conflicting on a changed or missing listed row.
+type RelaysExpectedBefore = Omit<RelaysPageConfig, 'tracker1Available' | 'tracker2Available'> &
+  Partial<Pick<RelaysPageConfig, 'tracker1Available' | 'tracker2Available'>>;
+
 interface UpdateRelaysOptions {
   tracker1Enabled?: boolean;
   tracker2Enabled?: boolean;
@@ -283,7 +290,7 @@ interface HolidayScheduleConfig {
 }
 
 interface SystemMessageConfig {
-  mode: "Single Line" | "8 Line";
+  mode: 'Single Line' | '8 Line';
   singleLineMessage: string;
   singleLineInstructions: string;
 }
@@ -329,7 +336,7 @@ interface ScheduledTransferSystem {
 }
 
 interface ScheduledTransferSlot {
-  slot: "A" | "B" | "C" | "D";
+  slot: 'A' | 'B' | 'C' | 'D';
   days: DaysOfWeek;
   sendData: boolean;
   receiveTransactions: boolean;
@@ -375,7 +382,7 @@ interface DataCommHistoryEntry {
 }
 
 interface ServerMessageResult {
-  status: "None" | "Normal" | "High" | string;
+  status: 'None' | 'Normal' | 'High' | string;
   messages: Array<Record<string, unknown>>;
 }
 
@@ -428,6 +435,9 @@ interface ChangePhoneMasterCodeInput {
   password: string;
 }
 
+// Current sidecar contract note: `readFullProjection()` returns `PortalProjection`, which
+// omits `entrySystem` (no master code) and `scheduledTransfers` (no sibling systems);
+// it still verifies the binding and returns `activeSendSlots` separately.
 interface FullSystemSnapshot {
   extractedAt: string;
   session: SessionContext;

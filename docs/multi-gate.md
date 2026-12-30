@@ -29,7 +29,7 @@ for (const snap of snapshots) {
 To extract a single specific gate, pass its `id` to `extractAll(entrySystemId)`:
 
 ```ts
-const snapshot = await client.extractAll("10001");
+const snapshot = await client.extractAll('10001');
 ```
 
 ## Targeting Multiple Gates in Hardware & Export Actions
@@ -38,17 +38,17 @@ Batch-capable methods accept either a single `string` ID or a `string[]` of gate
 
 ```ts
 // Push changes to two gates in one Send Data operation
-await client.sendData(["10001", "10002"], { sendAll: false });
+await client.sendData(['10001', '10002'], { sendAll: false });
 
 // Wait until each gate's comm session finishes
-await client.waitForIdle("10001");
-await client.waitForIdle("10002");
+await client.waitForIdle('10001');
+await client.waitForIdle('10002');
 
 // Receive transactions from multiple gates
-await client.receiveTransactions(["10001", "10002"]);
+await client.receiveTransactions(['10001', '10002']);
 
 // Export combined CSV across multiple gates
-const csvBuffer = await client.exportResidentsCsv(["10001", "10002"]);
+const csvBuffer = await client.exportResidentsCsv(['10001', '10002']);
 ```
 
 ## Built-In Multi-Gate Safeguards
