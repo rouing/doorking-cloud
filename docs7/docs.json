@@ -1,6 +1,6 @@
 {
   "$schema": "https://context7.com/schema/docs7.json",
-  "name": "DoorKing Cloud SDK",
+  "name": "DoorKing Cloud Sidecar",
   "colors": {
     "primary": "#2563EB"
   },
@@ -11,24 +11,22 @@
         "tab": "Guides",
         "groups": [
           {
-            "group": "Getting Started",
-            "pages": ["index", "authentication", "multi-gate", "constraints"]
+            "group": "Sidecar",
+            "pages": [
+              "index",
+              "docker-and-configuration",
+              "session-pool-and-auth",
+              "portal-behavior-and-limits"
+            ]
           }
         ]
       },
       {
-        "tab": "API Reference",
+        "tab": "HTTP API",
         "groups": [
           {
-            "group": "DoorKingClient",
-            "pages": [
-              "api/auth-and-session",
-              "api/residents-and-vendors",
-              "api/hardware-and-transactions",
-              "api/system-configuration",
-              "api/logs-and-admin",
-              "api/types-and-limits"
-            ]
+            "group": "Reference",
+            "pages": ["api/http-routes", "api/operations-and-steps"]
           }
         ]
       }

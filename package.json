@@ -1,7 +1,7 @@
 {
   "name": "doorking-cloud",
   "version": "0.1.0",
-  "description": "TypeScript SDK and internal HTTP sidecar for DoorKing DK Cloud Entry System Manager",
+  "description": "Internal HTTP sidecar that drives the DoorKing DK Cloud Web portal with Playwright",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

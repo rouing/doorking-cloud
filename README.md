@@ -1,6 +1,6 @@
-# doorking-cloud-sdk
+# doorking-cloud
 
-> **Status: not approved for live sends.** This repository is now the `doorking-cloud` sidecar service. Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts`.
+> **Status: not approved for live sends.** Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts` (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
 >
 > Fix these before the first live send:
 >
@@ -8,85 +8,86 @@
 > - A session slot is freed before its Chromium process has exited.
 > - `newContext`, `newPage`, `route` and dialog calls have no deadline and could hang.
 > - A field that is still being edited may not be saved before the next click.
->
-> The usage below and in `docs/` and `docs7/` still describes the old client API, which has been removed.
 
-TypeScript SDK for automating **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`) via `playwright-core`. Supports credential login, Chrome CDP attach, multi-gate extraction, full CRUD, **Send Data**, **Receive Transactions**, live **Relay Control**, and all system configuration popups.
+Internal Fastify 5 HTTP sidecar that runs headless Chromium via `playwright-core` to stage and send edits through the **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
 
-## Install
+Only `doorking-api` talks to this service, over an internal Docker network with a shared 64-character hex token (`X-Internal-Token`). Pulls and live relay control stay on SOAP inside `doorking-api`. There is no cloud-only push.
 
-Requires **Node.js 24+** and Chrome or Microsoft Edge (or a custom Chromium binary via `executablePath`).
+## Quick start
 
-```bash
-npm install doorking-cloud-sdk
-```
-
-From source:
+Run with Node.js 26+:
 
 ```bash
 npm install
-npm run build
+CLOUD_SIDECAR_TOKEN="$(openssl rand -hex 32)" npm start
 ```
 
-## Quick Start
-
-```ts
-import { DoorKingClient } from 'doorking-cloud-sdk';
-
-const client = await DoorKingClient.login({
-  username: process.env.DK_USERNAME!,
-  password: process.env.DK_PASSWORD!,
-  headless: true, // auto-detects Playwright Chromium, Chrome, Edge, or Linux Chromium
-});
-
-try {
-  const systems = await client.getEntrySystems();
-  const gateId = systems[0].id;
-
-  // Read-only full snapshot (or extractAllSystems() for multi-gate accounts)
-  const snapshot = await client.extractAll(gateId);
-  console.log(`${snapshot.entrySystem.entrySystemName}: ${snapshot.residents.length} residents`);
-
-  // Push cloud changes to gate hardware ("Snd Data")
-  await client.sendData(gateId, { sendAll: false });
-  await client.waitForIdle(gateId);
-
-  // Pull hardware events ("Rcv Tran")
-  await client.receiveTransactions(gateId);
-  await client.waitForIdle(gateId);
-} finally {
-  await client.logout();
-  await client.close();
-}
-```
-
-Or attach to an already-logged-in Chrome window started with `--remote-debugging-port=9222`:
-
-```ts
-const client = await DoorKingClient.connectOverCDP({ cdpUrl: 'http://localhost:9222' });
-```
-
-### Local Login Smoke Test
+Check health:
 
 ```bash
-cp .env.example .env
-# Fill in DK_USERNAME and DK_PASSWORD in .env (gitignored)
-npm run test:login
+curl http://127.0.0.1:8090/health
 ```
 
-## Headless Linux & Docker Notes
+Run checks and tests:
 
-- **Install browser + OS libs once on bare Linux:**
-  ```bash
-  npx playwright-core install chromium --with-deps
-  ```
-  _(Or in Docker, use `mcr.microsoft.com/playwright:v1.50.0-noble`, or install system `chromium` and pass `executablePath: "/usr/bin/chromium"`.)_
-- **Auto browser & container flags:** When `channel`/`executablePath` are omitted, `login()` auto-detects Playwright Chromium, system Chrome/Edge, and `/usr/bin/chromium*`. On Linux it automatically adds `--disable-dev-shm-usage` (prevents 64MB `/dev/shm` container crashes) and `--no-sandbox` / `--disable-setuid-sandbox` when running as `root` (override via `launchArgs`).
-- **Always clean up & run sequentially:** Wrap runs in `try { ... } finally { await client.logout().catch(() => {}); await client.close(); }` to avoid orphaned Chromium processes or stale DK Cloud sessions, avoid concurrent calls on one client (ASP.NET per-session lock), and call `waitForIdle(gateId)` between hardware operations.
+```bash
+npm run typecheck
+npm run lint
+npm run format:check
+npm test
+npm run test:docker
+```
+
+## Docker
+
+In `doorking-docker`, this service runs under the optional `cloud` Compose profile:
+
+```bash
+docker compose --profile cloud up -d
+```
+
+The container runs as non-root user `1000:1000` with:
+
+- `stop_grace_period: 330s` (outer graceful shutdown deadline in code is `300_000` ms)
+- `shm_size: '512m'` (Chromium is launched with `ignoreDefaultArgs: ['--disable-dev-shm-usage']` and sandbox enabled)
+- `init: true`
+- `security_opt: [seccomp=./seccomp.json]`
+- Networks: `cloud-internal` (shared only with `api`) and `cloud-egress` (outbound to the portal)
+
+## Environment variables
+
+| Variable                | Default                       | Description                                                                                                                                  |
+| ----------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CLOUD_SIDECAR_TOKEN`   | _(required)_                  | Shared 64-character hexadecimal token checked on every `/internal/v1/*` request via `X-Internal-Token`. Startup fails if missing or invalid. |
+| `HOST`                  | `0.0.0.0`                     | Listen address.                                                                                                                              |
+| `PORT`                  | `8090`                        | Listen port (`1..65535`).                                                                                                                    |
+| `CLOUD_MAX_SESSIONS`    | `8`                           | Maximum concurrent pooled portal sessions.                                                                                                   |
+| `CLOUD_SESSION_IDLE_MS` | `600000`                      | Idle timeout (ms) before an unleased pooled session is closed (10 minutes).                                                                  |
+| `CLOUD_BASE_URL`        | `https://access.doorking.com` | Bare `https:` origin (or loopback `http:` origin for tests) without credentials, path, query, or fragment.                                   |
+
+## HTTP routes
+
+`GET /health` is unauthenticated. Every route under `/internal/v1` requires the `X-Internal-Token` header.
+
+| Method & path                                                         | Purpose                                                                                           |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `GET /health`                                                         | Liveness and pool counts (`ok`, `uptimeMs`, `activeSessions`, `maxSessions`, `browserConnected`). |
+| `POST /internal/v1/discover`                                          | List entry systems visible to the given DKS credentials.                                          |
+| `POST /internal/v1/operations`                                        | Start async `202` preflight (verify binding, check active send slots, read full projection).      |
+| `POST /internal/v1/operations/:id/lease`                              | Extend `grantUntil` for an active operation.                                                      |
+| `POST /internal/v1/operations/:id/apply`                              | Start async `202` ordered write steps (64 MiB body limit).                                        |
+| `POST /internal/v1/operations/:id/transmit`                           | Start async `202` `delta` or `full` Send Data trigger and settle wait.                            |
+| `GET /internal/v1/operations/:id`                                     | Read live operation phase, progress, `appliedSteps`, `dataCommSessionId`, and error.              |
+| `GET /internal/v1/operations/:id/projection?phase=preflight\|applied` | Fetch stored preflight or post-apply portal projection.                                           |
+| `POST /internal/v1/operations/:id/card-notes`                         | Start async `202` read of per-card notes for specific owners.                                     |
+| `GET /internal/v1/operations/:id/card-notes`                          | Poll card-notes read status and results.                                                          |
+| `POST /internal/v1/operations/:id/cancel`                             | Cancel an operation before transmit starts.                                                       |
+
+Operation state lives in process memory only; PostgreSQL in `doorking-api` is the durable record. Terminal operations are retained for 1 hour (`3_600_000` ms).
 
 ## Documentation
 
-- **Standard Markdown docs:** [`./docs/README.md`](./docs/README.md)
-  - Guides: [Overview](./docs/overview.md) · [Authentication](./docs/authentication.md) · [Multi-Gate](./docs/multi-gate.md) · [Field Limits & Constraints](./docs/constraints.md)
-  - API Reference: [Auth & Extraction](./docs/api/auth-and-session.md) · [Residents & Vendors](./docs/api/residents-and-vendors.md) · [Hardware & Relays](./docs/api/hardware-and-transactions.md) · [System Config](./docs/api/system-configuration.md) · [Logs & Admin](./docs/api/logs-and-admin.md) · [Types & Limits](./docs/api/types-and-limits.md)
-- **Docs7 site:** [`./docs7/`](./docs7/docs.json) — point Docs7's `docs_path` to `docs7` when publishing from GitHub.
+- **Markdown docs:** [`./docs/README.md`](./docs/README.md)
+  - Guides: [Docker & Configuration](./docs/docker-and-configuration.md) · [Session Pool & Auth](./docs/session-pool-and-auth.md) · [Portal Behavior & Limits](./docs/portal-behavior-and-limits.md)
+  - HTTP API: [Routes & Error Table](./docs/api/http-routes.md) · [Operations & Steps](./docs/api/operations-and-steps.md)
+- **Docs7 site:** [`./docs7/docs.json`](./docs7/docs.json)

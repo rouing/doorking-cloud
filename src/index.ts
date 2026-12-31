@@ -1,6 +1,6 @@
 /**
  * @module index
- * Public exports for the DoorKing DK Cloud SDK package.
+ * Portal automation used by the HTTP sidecar and by the capture scripts.
  */
 
 export {

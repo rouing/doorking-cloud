@@ -1,19 +1,18 @@
-# DoorKing Cloud SDK Documentation
+# DoorKing Cloud Sidecar Documentation
 
-Standard Markdown documentation for `doorking-cloud-sdk`.
+`doorking-cloud` is an internal Fastify 5 HTTP service that runs headless Chromium via `playwright-core` to stage and send edits through the **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
+
+> **Status: not approved for live sends.** Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts` (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
+
+Only `doorking-api` connects to this service, over an internal Docker network with a shared 64-character hexadecimal token (`X-Internal-Token`). Pulls and live relay control stay on SOAP inside `doorking-api`. There is no cloud-only push.
 
 ## Guides
 
-- [Overview & Quick Start](./overview.md)
-- [Authentication & Sessions](./authentication.md) — `login()`, `connectOverCDP()`, `.env` setup, `logout()`
-- [Multi-Gate Accounts](./multi-gate.md) — multiple entry systems, `extractAllSystems()`, pagination
-- [Field Limits & Cross-Field Constraints](./constraints.md) — `FIELD_LIMITS` and dynamic DK Cloud behaviors
+- [Docker & Configuration](./docker-and-configuration.md) — Compose profile `cloud`, `seccomp.json`, `shm_size`, environment variables, health check, and shutdown timing.
+- [Session Pool & Auth](./session-pool-and-auth.md) — `X-Internal-Token` rules, `CLOUD_BASE_URL` validation, shared Chromium pool, idle TTL, LRU eviction, and redacted logging.
+- [Portal Behavior & Limits](./portal-behavior-and-limits.md) — What the sidecar reads and writes in the portal, what it never does, `FIELD_LIMITS`, and cross-field rules.
 
-## API Reference (All 69 Methods)
+## HTTP API Reference
 
-- [Auth, Session & Extraction](./api/auth-and-session.md) — `login`, `connectOverCDP`, `getPage`, `getSessionContext`, `logout`, `close`, `getEntrySystems`, `extractAll`, `extractAllSystems`
-- [Residents, Devices & Vendors](./api/residents-and-vendors.md) — `getResidents`, `getResidentDevices`, `addResident`, `updateResident`, `deleteResident`, `addResidentDevice`, `updateResidentDevice`, `deleteResidentDevice`, `searchResidents`, `getResidentSettings`, `updateResidentSettings`, `getVendors`, `addVendor`, `updateVendor`, `deleteVendor`, `exportResidentsCsv`
-- [Hardware Sync, Transactions & Relays](./api/hardware-and-transactions.md) — `sendData`, `receiveTransactions`, `waitForIdle`, `getTransactions`, `exportTransactions`, `getScheduledTransfers`, `updateScheduledTransfers`, `getRelaysConfig`, `getRelays`, `updateRelays`, `getRelayControl`, `checkRelays`, `setRelayControl`
-- [System Configuration](./api/system-configuration.md) — `getSystemInfo`, `updateSystemInfo`, `getHoldOpen`, `updateHoldOpen`, `getAvailableSecurityLevels`, `getSecurityLevel`, `updateSecurityLevel`, `getAntiPassBack`, `updateAntiPassBack`, `getDeviceAssociations`, `updateDeviceAssociations`, `getFacilityCodes`, `updateFacilityCodes`, `getHolidaySchedule`, `updateHolidaySchedule`, `getSystemMessage`, `updateSystemMessage`, `getRelayElevator`, `updateRelayElevator`, `getElevatorReferences`, `updateElevatorReferences`
-- [Logs, Stats, Preferences & Admin](./api/logs-and-admin.md) — `getStatistics`, `getSessionLog`, `getDataCommHistory`, `getServerMessages`, `getChangeLog`, `getPreferences`, `updatePreferences`, `allowUpload`, `changePhoneOrMasterCode`, `resetLastTransactionAddress`
-- [Types & Constants](./api/types-and-limits.md) — Exported TypeScript interfaces & `FIELD_LIMITS`
+- [Routes & Error Table](./api/http-routes.md) — Every endpoint, request body limit, and declared `{ status, code }` error response.
+- [Operations & Steps](./api/operations-and-steps.md) — Async `202` `preflight -> apply -> transmit` lifecycle, leases, cancellation, projections, card notes, and all 18 `CloudStep` kinds.

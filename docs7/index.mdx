@@ -1,79 +1,21 @@
 ---
-title: Introduction
-description: TypeScript SDK for automating DoorKing DK Cloud Entry System Manager — extraction, modifications, Send Data, Receive Transactions, Relay Control, and all system popups.
+title: DoorKing Cloud Sidecar
+description: Internal Fastify 5 HTTP service that stages and sends edits through the DoorKing DK Cloud portal.
 ---
 
-# DoorKing Cloud SDK (`doorking-cloud-sdk`)
+`doorking-cloud` is an internal Fastify 5 HTTP service that runs headless Chromium via `playwright-core` to stage and send edits through the **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
 
-`doorking-cloud-sdk` is a strongly typed TypeScript SDK for automating **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
+> **Status: not approved for live sends.** Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts` (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
 
-DK Cloud is a legacy ASP.NET WebForms application powered by `UpdatePanel` partial postbacks and Infragistics `WebDataGrid` controls. This SDK uses `playwright-core` to drive DK Cloud cleanly via its client-side `Sys.WebForms.PageRequestManager` and `$find(...)` APIs—avoiding brittle HTML scraping and manual `__VIEWSTATE` replay.
+Only `doorking-api` connects to this service, over an internal Docker network with a shared 64-character hexadecimal token (`X-Internal-Token`). Pulls and live relay control stay on SOAP inside `doorking-api`. There is no cloud-only push.
 
-## Capabilities
+## Guides
 
-- **Authentication:** Headless/headed login via `DoorKingClient.login()`, or attach to an already-logged-in Chrome/Edge window via `DoorKingClient.connectOverCDP()`.
-- **Complete Extraction:** Extract single gates (`extractAll()`) or every gate on a multi-gate account (`extractAllSystems()`), plus CSV resident exports and Excel (`.xlsx`) transaction exports.
-- **Full CRUD:** Add, update, search, and delete Residents, Resident Devices, and Vendors, with automatic pagination across 500+ row grids and fail-fast `FIELD_LIMITS` validation.
-- **Hardware Operations:** Trigger **Send Data** (`sendall=n|y`), **Receive Transactions**, `waitForIdle()` polling on `SessionLog.aspx`, and live **Relay Control** (`checkRelays` / `setRelayControl`).
-- **System Configuration:** Read and update System Info, Hold Open schedules, 64-floor Security Levels (including `HOL` mode), Anti-Passback, Scheduled Transfers, Relays & Tracker expansion boards, Device Associations, Facility Codes, Holiday Schedules, System Messages, Relay/Elevator matrices, Elevator References, and Preferences.
+- [Docker & Configuration](/docker-and-configuration) — Compose profile `cloud`, `seccomp.json`, `shm_size`, environment variables, health check, and shutdown timing.
+- [Session Pool & Auth](/session-pool-and-auth) — `X-Internal-Token` rules, `CLOUD_BASE_URL` validation, shared Chromium pool, idle TTL, LRU eviction, and redacted logging.
+- [Portal Behavior & Limits](/portal-behavior-and-limits) — What the sidecar reads and writes in the portal, what it never does, `FIELD_LIMITS`, and cross-field rules.
 
-## Installation
+## HTTP API Reference
 
-Requires **Node.js 24+** and Chrome or Microsoft Edge installed locally (or any Chromium binary passed via `executablePath`).
-
-```bash
-npm install doorking-cloud-sdk
-```
-
-Or install from this repository locally:
-
-```bash
-cd doorking-cloud-sdk
-npm install
-npm run build
-```
-
-## Quick Start
-
-```ts
-import { DoorKingClient } from 'doorking-cloud-sdk';
-
-const client = await DoorKingClient.login({
-  username: process.env.DK_USERNAME!,
-  password: process.env.DK_PASSWORD!,
-  headless: true,
-  channel: 'chrome',
-});
-
-try {
-  // 1. Discover all entry systems (gates) on the account
-  const systems = await client.getEntrySystems();
-  const gateId = systems[0].id;
-
-  // 2. Extract everything for a gate (strictly read-only)
-  const snapshot = await client.extractAll(gateId);
-  console.log(
-    `${snapshot.entrySystem.entrySystemName}: ${snapshot.residents.length} residents, ${snapshot.transactions.length} transactions`,
-  );
-
-  // 3. Add a resident with an initial card/device
-  await client.addResident(
-    gateId,
-    { name: 'Doe, Jane', directoryCode: '927', entryCode: '4321', securityLevel: '01' },
-    { device: '65001', notes: 'Primary fob' },
-  );
-
-  // 4. Push cloud changes to physical gate hardware ("Snd Data")
-  await client.sendData(gateId, { sendAll: false });
-  await client.waitForIdle(gateId);
-
-  // 5. Pull latest hardware transactions ("Rcv Tran")
-  await client.receiveTransactions(gateId);
-  await client.waitForIdle(gateId);
-  const transactions = await client.getTransactions(gateId);
-  console.log('Latest event:', transactions[0]);
-} finally {
-  await client.logout();
-  await client.close();
-}
-```
+- [Routes & Error Table](/api/http-routes) — Every endpoint, request body limit, and declared `{ status, code }` error response.
+- [Operations & Steps](/api/operations-and-steps) — Async `202` `preflight -> apply -> transmit` lifecycle, leases, cancellation, projections, card notes, and all 18 `CloudStep` kinds.
