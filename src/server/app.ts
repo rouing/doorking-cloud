@@ -12,7 +12,7 @@ import { DkCloudError } from '../sdk/errors.ts';
 import { type OperationManager, toSafeOperationError } from '../sdk/operations.ts';
 import type { EntrySystem } from '../sdk/types.ts';
 import { assertValidSidecarToken } from './auth.ts';
-import { registerSidecarRoutes } from './routes.ts';
+import { ROUTE_ERRORS, registerSidecarRoutes } from './routes.ts';
 import type { ManagedSession, SessionPool } from './session-pool.ts';
 
 /** Required collaborators and runtime options for {@link createSidecarApp}. */
@@ -24,6 +24,8 @@ export interface CreateSidecarAppOptions<TSession extends ManagedSession> {
   discoverSystems: (session: TSession) => Promise<EntrySystem[]>;
   logger?: FastifyServerOptions['logger'];
   startedAt?: number;
+  /** Enforce {@link ROUTE_ERRORS} on every matched-route error response (defaults to `NODE_ENV === 'test'`). */
+  assertDeclaredErrors?: boolean;
 }
 
 /** Creates the production Pino logger configuration logging route templates and error names only. */
@@ -92,11 +94,47 @@ export function createSidecarApp<TSession extends ManagedSession>(
   const token = assertValidSidecarToken(options.token);
   const startedAt = options.startedAt ?? Date.now();
   const { sessionPool, operationManager, discoverSystems } = options;
+  const checkRouteErrors = options.assertDeclaredErrors ?? process.env.NODE_ENV === 'test';
 
   const app = Fastify({
     logger: options.logger ?? createSidecarLoggerOptions(),
     bodyLimit: 4 * 1024 * 1024,
   });
+
+  if (checkRouteErrors) {
+    app.addHook('onSend', async (request, reply, payload) => {
+      if (reply.statusCode < 400) {
+        return payload;
+      }
+      const routeUrl = request.routeOptions?.url;
+      if (routeUrl === undefined) {
+        return payload;
+      }
+      const routeKey = `${request.method.toUpperCase()} ${routeUrl}`;
+      const declared = ROUTE_ERRORS[routeKey];
+      let code: unknown;
+      if (typeof payload === 'string') {
+        try {
+          const parsed: unknown = JSON.parse(payload);
+          if (typeof parsed === 'object' && parsed !== null && 'code' in parsed) {
+            code = parsed.code;
+          }
+        } catch {
+          code = undefined;
+        }
+      }
+      if (
+        declared === undefined ||
+        typeof code !== 'string' ||
+        !declared.some((entry) => entry.status === reply.statusCode && entry.code === code)
+      ) {
+        const message = `Undeclared error response on ${routeKey}: status=${reply.statusCode} code=${String(code)}`;
+        void reply.code(500);
+        return JSON.stringify({ code: 'UNDECLARED_ROUTE_ERROR', message });
+      }
+      return payload;
+    });
+  }
 
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof DkCloudError) {

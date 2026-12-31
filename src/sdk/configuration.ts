@@ -24,6 +24,7 @@ import {
   toDispatchOptions,
   waitForAsyncPostBack,
   withPopupPage,
+  writeFormControl,
   type FormFieldExpectation,
   type GridRowKey,
   type MutatorOptions,
@@ -229,7 +230,20 @@ export function getActiveSendSlots(sched: ScheduledTransfersData, entrySystemId:
 }
 
 /** Reads `SysInfo` controls from an already loaded `SysInfo` view, failing on any missing control. */
-export async function readSystemInfoFromPage(page: Page): Promise<SystemInfo> {
+export async function readSystemInfoFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<SystemInfo> {
+  const readOpts = {
+    screen: 'SysInfo',
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs,
+  };
+  const selectBudget: PageBudget = {
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+    action: 'reading SysInfo select',
+  };
   const base = await readControls(
     page,
     {
@@ -242,14 +256,44 @@ export async function readSystemInfoFromPage(page: Page): Promise<SystemInfo> {
       trackerEnabled: { id: 'chkSysInfoTracker', kind: 'checked' },
       multipleSystems: { id: 'chkSysInfoMultipleSystems', kind: 'checked' },
     },
-    { screen: 'SysInfo' },
+    readOpts,
   );
-  const memory = await readSelectLabels(page, 'ddlSysInfoMemory', 'SysInfo', false);
-  const serviceType = await readSelectLabels(page, 'ddlSysInfoServiceType', 'SysInfo', false);
-  const modelNumber = await readSelectLabels(page, 'ddlSysInfoModelNumber', 'SysInfo', false);
-  const areaCodes = await readSelectLabels(page, 'ddlSysInfoAreaCodes', 'SysInfo', true);
-  const baudRate = await readSelectLabels(page, 'ddlSysInfoBaudRate', 'SysInfo', false);
-  const timeZone = await readSelectLabels(page, 'ddlSysInfoTimeZone', 'SysInfo', false);
+  const memory = await readSelectLabels(page, 'ddlSysInfoMemory', 'SysInfo', false, selectBudget);
+  const serviceType = await readSelectLabels(
+    page,
+    'ddlSysInfoServiceType',
+    'SysInfo',
+    false,
+    selectBudget,
+  );
+  const modelNumber = await readSelectLabels(
+    page,
+    'ddlSysInfoModelNumber',
+    'SysInfo',
+    false,
+    selectBudget,
+  );
+  const areaCodes = await readSelectLabels(
+    page,
+    'ddlSysInfoAreaCodes',
+    'SysInfo',
+    true,
+    selectBudget,
+  );
+  const baudRate = await readSelectLabels(
+    page,
+    'ddlSysInfoBaudRate',
+    'SysInfo',
+    false,
+    selectBudget,
+  );
+  const timeZone = await readSelectLabels(
+    page,
+    'ddlSysInfoTimeZone',
+    'SysInfo',
+    false,
+    selectBudget,
+  );
 
   const relays: RelayToneConfig[] = [];
   for (const i of [0, 1, 2] as const) {
@@ -265,7 +309,7 @@ export async function readSystemInfoFromPage(page: Page): Promise<SystemInfo> {
         entryCodeFrom: { id: `txtSysInfoEntryCodeFrom${i}`, kind: 'value' },
         entryCodeTo: { id: `txtSysInfoEntryCodeTo${i}`, kind: 'value' },
       },
-      { screen: 'SysInfo' },
+      readOpts,
     );
     relays.push({
       relayIndex: i,
@@ -304,7 +348,10 @@ export async function getSystemInfo(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  return readSystemInfoFromPage(page);
+  return readSystemInfoFromPage(page, {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+  });
 }
 
 /** Updates `SysInfo` fields and saves through `dispatchWrite`. */
@@ -350,9 +397,15 @@ export async function updateSystemInfo(
   await navigateTree(page, 'SysInfo', entrySystemId, {
     timeoutMs: session.timeoutMs,
     refresh: true,
+    deadlineAt: options?.deadlineAt,
   });
   if (options?.verifyBefore !== undefined) {
-    await options.verifyBefore(await readSystemInfoFromPage(page));
+    await options.verifyBefore(
+      await readSystemInfoFromPage(page, {
+        deadlineAt: options.deadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    );
   }
 
   const fieldBudget: PageBudget = {
@@ -489,7 +542,7 @@ export async function readHoldOpenFromPage(
         fri: { id: `chkHoldOpen_Fri_${s}`, kind: 'checked' },
         sat: { id: `chkHoldOpen_Sat_${s}`, kind: 'checked' },
       },
-      { screen: 'HoldOpen' },
+      { screen: 'HoldOpen', deadlineAt: budget.deadlineAt, timeoutMs: budget.timeoutMs },
     );
     const relays = await readSparseCheckboxes(
       page,
@@ -498,6 +551,7 @@ export async function readHoldOpenFromPage(
       FIELD_LIMITS.relay.maxIndex,
       'HoldOpen',
       `_${s}`,
+      budget,
     );
     results.push({
       slot: s,
@@ -529,7 +583,11 @@ export async function getHoldOpen(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  return readHoldOpenFromPage(page);
+  return readHoldOpenFromPage(page, {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+    action: 'reading HoldOpen slots',
+  });
 }
 
 /** Updates one or more hold-open schedule slots, failing closed on any missing control. */
@@ -543,9 +601,16 @@ export async function updateHoldOpen(
   await navigateTree(page, 'HoldOpen', entrySystemId, {
     timeoutMs: session.timeoutMs,
     refresh: true,
+    deadlineAt: options?.deadlineAt,
   });
   if (options?.verifyBefore !== undefined) {
-    await options.verifyBefore(await readHoldOpenFromPage(page));
+    await options.verifyBefore(
+      await readHoldOpenFromPage(page, {
+        deadlineAt: options.deadlineAt,
+        timeoutMs: session.timeoutMs,
+        action: 'reading HoldOpen slots',
+      }),
+    );
   }
   const fieldBudget: PageBudget = {
     deadlineAt: options?.deadlineAt,
@@ -588,11 +653,18 @@ export async function updateHoldOpen(
 }
 
 /** Reads all editable security level options from an already loaded `Security` view. */
-async function readAvailableSecurityLevelsFromPage(page: Page): Promise<string[]> {
+async function readAvailableSecurityLevelsFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<string[]> {
   const { levels } = await readControls(
     page,
     { levels: { id: 'ddlSecurityLevel', kind: 'options' } },
-    { screen: 'Security' },
+    {
+      screen: 'Security',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
   if (levels.length === 0) {
     throw new DkCloudIncompleteReadError('No security level options found on Security.', {
@@ -614,7 +686,10 @@ export async function getAvailableSecurityLevels(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  return readAvailableSecurityLevelsFromPage(page);
+  return readAvailableSecurityLevelsFromPage(page, {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+  });
 }
 
 async function selectSecurityLevelAndTimeZone(
@@ -633,7 +708,10 @@ async function selectSecurityLevelAndTimeZone(
     deadlineAt,
   });
   const normalized = String(level).padStart(2, '0');
-  const available = await readAvailableSecurityLevelsFromPage(page);
+  const available = await readAvailableSecurityLevelsFromPage(page, {
+    deadlineAt,
+    timeoutMs: session.timeoutMs,
+  });
   if (!available.includes(normalized)) {
     throw new DkCloudValidationError(
       `Security level "${normalized}" is not editable in DK Cloud (available levels: ${available.join(', ')}).`,
@@ -643,7 +721,7 @@ async function selectSecurityLevelAndTimeZone(
   const { currentLevel } = await readControls(
     page,
     { currentLevel: { id: 'ddlSecurityLevel', kind: 'value' } },
-    { screen: 'Security' },
+    { screen: 'Security', deadlineAt, timeoutMs: session.timeoutMs },
   );
   const secBudget: PageBudget = {
     deadlineAt,
@@ -685,6 +763,7 @@ export async function readSecurityLevelFromPage(
   page: Page,
   level: string,
   timeZone: 1 | 2 | 3 | 4,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
 ): Promise<SecurityLevelConfig> {
   const normalized = String(level).padStart(2, '0');
   const base = await readControls(
@@ -701,10 +780,18 @@ export async function readSecurityLevelFromPage(
       fri: { id: 'chkSecurityLevelTime_Fri', kind: 'checked' },
       sat: { id: 'chkSecurityLevelTime_Sat', kind: 'checked' },
     },
-    { screen: 'Security' },
+    {
+      screen: 'Security',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
 
-  const secReadBudget: PageBudget = { timeoutMs: 30_000, action: 'reading Security level' };
+  const secReadBudget: PageBudget = {
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+    action: 'reading Security level',
+  };
   const tzLabel = await pageEvaluate(
     page,
     (tz: number) => {
@@ -733,6 +820,8 @@ export async function readSecurityLevelFromPage(
     0,
     FIELD_LIMITS.relay.maxIndex,
     'Security',
+    '',
+    secReadBudget,
   );
 
   const floorResult = await pageEvaluate(
@@ -808,7 +897,10 @@ export async function getSecurityLevel(
     false,
     options?.deadlineAt,
   );
-  return readSecurityLevelFromPage(session.getPage(), normalized, timeZone);
+  return readSecurityLevelFromPage(session.getPage(), normalized, timeZone, {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+  });
 }
 
 /**
@@ -842,9 +934,15 @@ export async function updateSecurityLevel(
     config.level,
     config.timeZone,
     true,
+    options?.deadlineAt,
   );
   if (options?.verifyBefore !== undefined) {
-    await options.verifyBefore(await readSecurityLevelFromPage(page, normalized, config.timeZone));
+    await options.verifyBefore(
+      await readSecurityLevelFromPage(page, normalized, config.timeZone, {
+        deadlineAt: options.deadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    );
   }
   const fieldBudget: PageBudget = {
     deadlineAt: options?.deadlineAt,
@@ -899,7 +997,15 @@ export async function updateSecurityLevel(
  * Reads Anti-Pass Back configuration from an already loaded `AntiPass` view.
  * Absent relay checkboxes are omitted instead of defaulted to `false`.
  */
-export async function readAntiPassBackFromPage(page: Page): Promise<AntiPassBackConfig> {
+export async function readAntiPassBackFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<AntiPassBackConfig> {
+  const apbBudget: PageBudget = {
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+    action: 'reading AntiPassBack',
+  };
   const base = await readControls(
     page,
     {
@@ -922,7 +1028,11 @@ export async function readAntiPassBackFromPage(page: Page): Promise<AntiPassBack
       sat: { id: 'chkEnableScheduledResync_Sat', kind: 'checked' },
       scheduledResyncTime: { id: 'txtEnableScheduledResyncTime', kind: 'value' },
     },
-    { screen: 'AntiPassBack' },
+    {
+      screen: 'AntiPassBack',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
   const relaysIn = await readSparseCheckboxes(
     page,
@@ -930,6 +1040,8 @@ export async function readAntiPassBackFromPage(page: Page): Promise<AntiPassBack
     0,
     FIELD_LIMITS.relay.maxIndex,
     'AntiPassBack',
+    '',
+    apbBudget,
   );
   const relaysOut = await readSparseCheckboxes(
     page,
@@ -937,13 +1049,17 @@ export async function readAntiPassBackFromPage(page: Page): Promise<AntiPassBack
     0,
     FIELD_LIMITS.relay.maxIndex,
     'AntiPassBack',
+    '',
+    apbBudget,
   );
 
-  const mode = await readSelectLabels(page, 'ddlTrueAntiPassBack', 'AntiPassBack');
+  const mode = await readSelectLabels(page, 'ddlTrueAntiPassBack', 'AntiPassBack', true, apbBudget);
   const recordFacilityCounterEvery = await readSelectLabels(
     page,
     'ddlRecordFacilityCounterEvery',
     'AntiPassBack',
+    true,
+    apbBudget,
   );
 
   return {
@@ -983,7 +1099,10 @@ export async function getAntiPassBack(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  return readAntiPassBackFromPage(page);
+  return readAntiPassBackFromPage(page, {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+  });
 }
 
 /**
@@ -1020,11 +1139,15 @@ export async function updateAntiPassBack(
   await navigateTree(page, 'AntiPass', entrySystemId, {
     timeoutMs: session.timeoutMs,
     refresh: true,
+    deadlineAt: options?.deadlineAt,
   });
 
   let loaded: AntiPassBackConfig | undefined;
   if (options?.verifyBefore !== undefined) {
-    loaded = await readAntiPassBackFromPage(page);
+    loaded = await readAntiPassBackFromPage(page, {
+      deadlineAt: options.deadlineAt,
+      timeoutMs: session.timeoutMs,
+    });
     await options.verifyBefore(loaded);
   }
 
@@ -1042,7 +1165,11 @@ export async function updateAntiPassBack(
               all: { id: 'chkResyncAllDevices', kind: 'checked' },
               list: { id: 'chkEnableResyncList', kind: 'checked' },
             },
-            { screen: 'AntiPassBack' },
+            {
+              screen: 'AntiPassBack',
+              deadlineAt: options?.deadlineAt,
+              timeoutMs: session.timeoutMs,
+            },
           );
     assertAntiPassBackExclusivity(
       patch.resyncAllDevices ?? flags.all,
@@ -1108,18 +1235,11 @@ export async function updateAntiPassBack(
     for (let i = 0; i < 5; i++) {
       const idx = i + 1;
       const val = patch.resyncList[i] ?? '';
-      await pageEvaluate(
+      await writeFormControl(
         page,
-        (n: number) => {
-          const el = document.getElementById(`txtResyncList_${n}`) as HTMLInputElement | null;
-          if (el) {
-            el.readOnly = false;
-          }
-        },
-        idx,
+        { kind: 'input', id: `txtResyncList_${idx}`, value: val, unlockReadOnly: true },
         fieldBudget,
       );
-      await setInputValue(page, `txtResyncList_${idx}`, val, fieldBudget);
       expectedFields.push({ kind: 'value', id: `txtResyncList_${idx}`, value: val });
     }
   }
@@ -1137,17 +1257,16 @@ export async function updateAntiPassBack(
     });
   }
   if (patch.facilityCounter !== undefined) {
-    await pageEvaluate(
+    await writeFormControl(
       page,
-      () => {
-        const el = document.getElementById('txtFacilityCounter') as HTMLInputElement | null;
-        if (el) {
-          el.readOnly = false;
-        }
+      {
+        kind: 'input',
+        id: 'txtFacilityCounter',
+        value: patch.facilityCounter,
+        unlockReadOnly: true,
       },
       fieldBudget,
     );
-    await setInputValue(page, 'txtFacilityCounter', patch.facilityCounter, fieldBudget);
     expectedFields.push({ kind: 'value', id: 'txtFacilityCounter', value: patch.facilityCounter });
   }
   if (patch.enableScheduledResyncAll !== undefined) {
@@ -1244,7 +1363,7 @@ export async function readScheduledTransfersFromPage(
         repeat: { id: `chkDataTransferSched_${s}_Repeat`, kind: 'checked' },
         time: { id: `txtDataTransferSched_${s}_Time`, kind: 'value' },
       },
-      { screen: 'ScheduledTransfers' },
+      { screen: 'ScheduledTransfers', timeoutMs, deadlineAt },
     );
     slots.push({
       slot: s,
@@ -1301,6 +1420,7 @@ export async function updateScheduledTransfers(
   await navigateTree(page, 'ScheduledTransfers', undefined, {
     timeoutMs: session.timeoutMs,
     refresh: true,
+    deadlineAt: options?.deadlineAt,
   });
 
   if (update.systems) {
@@ -1328,11 +1448,7 @@ export async function updateScheduledTransfers(
     }
     await dispatchWrite(
       page,
-      {
-        kind: 'commit',
-        gridId: 'grdDataTransferSched',
-        run: () => Promise.resolve(),
-      },
+      { kind: 'commit', gridId: 'grdDataTransferSched' },
       toDispatchOptions(
         'committing grdDataTransferSched',
         { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
@@ -1486,14 +1602,14 @@ export async function readRelaysConfigFromPage(
         holdOpen: { id: `chkRelayHoldOpen_${i}`, kind: 'checked' },
         description: { id: `txtRelayDescription_${i}`, kind: 'value' },
       },
-      { screen: 'Relays.aspx' },
+      { screen: 'Relays.aspx', deadlineAt: budget.deadlineAt, timeoutMs: budget.timeoutMs },
     );
     let time: string;
     if (i <= 2) {
       const timeCtrl = await readControls(
         page,
         { time: { id: `txtRelayTime_${i}`, kind: 'value' } },
-        { screen: 'Relays.aspx' },
+        { screen: 'Relays.aspx', deadlineAt: budget.deadlineAt, timeoutMs: budget.timeoutMs },
       );
       time = timeCtrl.time;
     } else {
@@ -1560,7 +1676,7 @@ export async function getRelaysConfig(
 
 /**
  * Sets a Tracker expansion board checkbox through `dispatchWrite`.
- * Per W-17, requesting `false` when the control is absent counts as already
+ * Requesting `false` when the control is absent counts as already
  * satisfied (the live portal hides Tracker 1/2 when the master switch is off),
  * while requesting `true` with no control throws {@link DkCloudIncompleteReadError}.
  */
@@ -1570,12 +1686,13 @@ async function setTrackerBoardState(
   desired: boolean,
   startTimeoutMs: number,
   answerTimeoutMs: number,
+  readDeadlineAt: number | undefined,
   options?: WriteDispatchOptions,
 ): Promise<void> {
   const id = `chkAddlRelaysTracker_${boardIndex}`;
   const locator = popup.locator(`#${id}`);
   const budget: PageBudget = {
-    deadlineAt: options?.deadlineAt,
+    deadlineAt: readDeadlineAt,
     timeoutMs: startTimeoutMs,
     action: `checking #${id}`,
   };
@@ -1610,6 +1727,18 @@ export async function updateRelays(
 ): Promise<void> {
   for (const r of relays) {
     assertRelayIndex(r.index);
+    const hasValue =
+      r.holdOpen !== undefined || r.description !== undefined || r.time !== undefined;
+    if (hasValue && options.tracker2Enabled === false && r.index >= 3 && r.index <= 10) {
+      throw new DkCloudValidationError(
+        `Cannot set values on relay ${r.index} while Tracker board 2 is being switched off.`,
+      );
+    }
+    if (hasValue && options.tracker1Enabled === false && r.index >= 11 && r.index <= 18) {
+      throw new DkCloudValidationError(
+        `Cannot set values on relay ${r.index} while Tracker board 1 is being switched off.`,
+      );
+    }
     assertMaxLength(`relay[${r.index}].description`, r.description, FIELD_LIMITS.relay.description);
     assertMaxLength(`relay[${r.index}].time`, r.time, FIELD_LIMITS.relay.timeDigits);
   }
@@ -1618,7 +1747,7 @@ export async function updateRelays(
     session.getContext(),
     url,
     '#txtRelayDescription_0',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       if (options.verifyBefore !== undefined) {
         await options.verifyBefore(
           await readRelaysConfigFromPage(popup, {
@@ -1627,15 +1756,27 @@ export async function updateRelays(
           }),
         );
       }
+      // Settle every Tracker AutoPostBack before filling any relay field so postbacks cannot clobber edits.
+      // Popup deadline bounds opening and the initial read only; each subsequent read, edit, and click
+      // gets min(now + session timeout, step deadline).
       for (const board of [1, 2] as const) {
         const desired = board === 1 ? options.tracker1Enabled : options.tracker2Enabled;
-        if (desired === true) {
-          await setTrackerBoardState(popup, board, true, remainingMs(), session.timeoutMs, options);
+        if (desired !== undefined) {
+          await setTrackerBoardState(
+            popup,
+            board,
+            desired,
+            session.timeoutMs,
+            session.timeoutMs,
+            options.deadlineAt,
+            options,
+          );
         }
       }
       const expectedFields: FormFieldExpectation[] = [];
       const relayBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'updating Relays.aspx fields',
       };
       for (const r of relays) {
@@ -1660,25 +1801,12 @@ export async function updateRelays(
           expectedFields.push({ kind: 'value', id: `txtRelayTime_${r.index}`, value: r.time });
         }
       }
-      for (const board of [1, 2] as const) {
-        const desired = board === 1 ? options.tracker1Enabled : options.tracker2Enabled;
-        if (desired === false) {
-          await setTrackerBoardState(
-            popup,
-            board,
-            false,
-            remainingMs(),
-            session.timeoutMs,
-            options,
-          );
-        }
-      }
       await dispatchWrite(
         popup,
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on Relays.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -1712,14 +1840,21 @@ async function getRelayControlUrl(
 }
 
 /** Reads live relay control state from an already loaded `RelayControl.aspx` page. */
-async function readRelayControlFromPage(popup: Page): Promise<RelayControlState> {
+async function readRelayControlFromPage(
+  popup: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<RelayControlState> {
   const controls = await readControls(
     popup,
     {
       autoRefresh: { id: 'chkAutoRefresh', kind: 'checked' },
       message: { id: 'lblMsg', kind: 'text' },
     },
-    { screen: 'RelayControl.aspx' },
+    {
+      screen: 'RelayControl.aspx',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
 
   const raw = await pageEvaluate(
@@ -1747,7 +1882,11 @@ async function readRelayControlFromPage(popup: Page): Promise<RelayControlState>
       });
       return { missingIds, relays };
     },
-    { timeoutMs: 30_000, action: 'reading RelayControl.aspx' },
+    {
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+      action: 'reading RelayControl.aspx',
+    },
   );
 
   if (raw.missingIds.length > 0) {
@@ -1783,9 +1922,17 @@ export async function getRelayControl(
   entrySystem?: EntrySystem,
 ): Promise<RelayControlState> {
   const url = await getRelayControlUrl(session, entrySystemId, entrySystem);
-  return withPopupPage(session.getContext(), url, '#chkAutoRefresh', readRelayControlFromPage, {
-    timeoutMs: session.timeoutMs,
-  });
+  return withPopupPage(
+    session.getContext(),
+    url,
+    '#chkAutoRefresh',
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readRelayControlFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    { timeoutMs: session.timeoutMs },
+  );
 }
 
 /** Triggers relay check (`#btnCheck`) on `RelayControl.aspx`. */
@@ -1799,18 +1946,21 @@ export async function checkRelays(
     session.getContext(),
     url,
     '#chkAutoRefresh',
-    async (popup, remainingMs) => {
+    async (popup) => {
       await dispatchWrite(
         popup,
         { kind: 'click', locator: popup.locator('#btnCheck') },
         toDispatchOptions(
           'clicking #btnCheck on RelayControl.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           { finalCheck: NO_FIELD_FINAL_CHECK },
         ),
       );
-      return readRelayControlFromPage(popup);
+      return readRelayControlFromPage(popup, {
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
+      });
     },
     { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
   );
@@ -1828,34 +1978,21 @@ export async function setRelayControl(
     session.getContext(),
     url,
     '#chkAutoRefresh',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup) => {
       const expectedFields: FormFieldExpectation[] = [];
       for (const cmd of commands) {
         const code = cmd.relayCode.padStart(2, '0');
-        const resolved = await pageEvaluate(
+        const resolved = await writeFormControl(
           popup,
-          ({ c, act }: { c: string; act: boolean }) => {
-            const activeEl = document.querySelector<HTMLInputElement>(
-              `input[id^="chkActive_${c}_"]`,
-            );
-            const inactiveEl = document.querySelector<HTMLInputElement>(
-              `input[id^="chkInactive_${c}_"]`,
-            );
-            if (!activeEl || !inactiveEl) {
-              return null;
-            }
-            activeEl.checked = act;
-            activeEl.dispatchEvent(new Event('input', { bubbles: true }));
-            activeEl.dispatchEvent(new Event('change', { bubbles: true }));
-            inactiveEl.checked = !act;
-            inactiveEl.dispatchEvent(new Event('input', { bubbles: true }));
-            inactiveEl.dispatchEvent(new Event('change', { bubbles: true }));
-            return { activeId: activeEl.id, inactiveId: inactiveEl.id };
+          { kind: 'relayPair', relayCode: code, active: cmd.active },
+          {
+            deadlineAt: options?.deadlineAt,
+            timeoutMs: session.timeoutMs,
+            action: `toggling relay ${code}`,
           },
-          { c: code, act: cmd.active },
-          { deadlineAt: popupDeadlineAt, action: `toggling relay ${code}` },
+          'RelayControl.aspx',
         );
-        if (resolved === null) {
+        if (resolved?.kind !== 'relayPair') {
           throw new DkCloudIncompleteReadError(
             `Relay code "${code}" not found on RelayControl.aspx.`,
             { relayCode: code },
@@ -1871,7 +2008,7 @@ export async function setRelayControl(
         { kind: 'click', locator: popup.locator('#btnApply') },
         toDispatchOptions(
           'clicking #btnApply on RelayControl.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -1881,7 +2018,10 @@ export async function setRelayControl(
           },
         ),
       );
-      return readRelayControlFromPage(popup);
+      return readRelayControlFromPage(popup, {
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
+      });
     },
     { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
   );
@@ -1889,7 +2029,7 @@ export async function setRelayControl(
 
 /**
  * Reads mass-enabled device associations from an already loaded `DeviceAssociation.aspx` page,
- * continuing past sparse index gaps (`D-16`) while requiring `txtFrom_i`/`txtTo_i` for each present row.
+ * continuing past sparse index gaps while requiring `txtFrom_i`/`txtTo_i` for each present row.
  */
 export async function readDeviceAssociationsFromPage(
   page: Page,
@@ -1918,14 +2058,18 @@ export async function readDeviceAssociationsFromPage(
         from: { id: `txtFrom_${i}`, kind: 'value' },
         to: { id: `txtTo_${i}`, kind: 'value' },
       },
-      { screen: 'DeviceAssociation.aspx' },
+      {
+        screen: 'DeviceAssociation.aspx',
+        deadlineAt: budget.deadlineAt,
+        timeoutMs: budget.timeoutMs,
+      },
     );
     entries.push({ index: i, ...row });
   }
   return entries;
 }
 
-/** Reads mass-enabled device associations, continuing past index gaps (`D-16`). */
+/** Reads mass-enabled device associations, continuing past index gaps. */
 export async function getDeviceAssociations(
   session: DoorKingSession,
   entrySystemId: string,
@@ -1939,6 +2083,7 @@ export async function getDeviceAssociations(
     (popup, _remainingMs, popupDeadlineAt) =>
       readDeviceAssociationsFromPage(popup, {
         deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'reading DeviceAssociation.aspx',
       }),
     {
@@ -1973,9 +2118,10 @@ export async function updateDeviceAssociations(
     session.getContext(),
     url,
     '#btnSave',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup) => {
       const assocBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'updating DeviceAssociation.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [];
@@ -1994,7 +2140,7 @@ export async function updateDeviceAssociations(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on DeviceAssociation.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2010,11 +2156,18 @@ export async function updateDeviceAssociations(
 }
 
 /** Reads facility codes from an already loaded `FacilityCodes.aspx` page. */
-async function readFacilityCodesFromPage(page: Page): Promise<FacilityCodesConfig> {
+async function readFacilityCodesFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<FacilityCodesConfig> {
   const { enabled } = await readControls(
     page,
     { enabled: { id: 'chkEnableFacilityCode', kind: 'checked' } },
-    { screen: 'FacilityCodes.aspx' },
+    {
+      screen: 'FacilityCodes.aspx',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
   const result = await pageEvaluate(
     page,
@@ -2035,7 +2188,11 @@ async function readFacilityCodesFromPage(page: Page): Promise<FacilityCodesConfi
       }
       return { invalidIds, codes };
     },
-    { timeoutMs: 30_000, action: 'reading FacilityCodes.aspx' },
+    {
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+      action: 'reading FacilityCodes.aspx',
+    },
   );
   if (result.invalidIds.length > 0) {
     throw new DkCloudIncompleteReadError(
@@ -2057,7 +2214,11 @@ export async function getFacilityCodes(
     session.getContext(),
     url,
     '#chkEnableFacilityCode',
-    readFacilityCodesFromPage,
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readFacilityCodesFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
     { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
   );
 }
@@ -2083,8 +2244,11 @@ export async function updateFacilityCodes(
     session.getContext(),
     url,
     '#chkEnableFacilityCode',
-    async (popup, remainingMs, popupDeadlineAt) => {
-      const current = await readFacilityCodesFromPage(popup);
+    async (popup, _remainingMs, popupDeadlineAt) => {
+      const current = await readFacilityCodesFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      });
       if (options?.verifyBefore !== undefined) {
         await options.verifyBefore(current);
       }
@@ -2094,7 +2258,7 @@ export async function updateFacilityCodes(
           { kind: 'click', locator: popup.locator('#chkEnableFacilityCode') },
           toDispatchOptions(
             'toggling #chkEnableFacilityCode',
-            { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+            { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
             options,
             { finalCheck: NO_FIELD_FINAL_CHECK },
           ),
@@ -2105,7 +2269,8 @@ export async function updateFacilityCodes(
         for (const c of config.codes) {
           const padded = c.value.trim() ? c.value.trim().padStart(3, '0') : '';
           await setInputValue(popup, `txtFC_${c.index}`, padded, {
-            deadlineAt: popupDeadlineAt,
+            deadlineAt: options?.deadlineAt,
+            timeoutMs: session.timeoutMs,
             action: 'setting facility code',
           });
           expectedFields.push({ kind: 'value', id: `txtFC_${c.index}`, value: padded });
@@ -2116,7 +2281,7 @@ export async function updateFacilityCodes(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on FacilityCodes.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2133,13 +2298,21 @@ export async function updateFacilityCodes(
 
 /**
  * Reads holiday schedule entries from an already loaded `HolidaySchedule.aspx` page,
- * continuing past sparse index gaps (`D-16`) while requiring `ddlMonth_i`/`ddlDay_i` for each present row.
+ * continuing past sparse index gaps while requiring `ddlMonth_i`/`ddlDay_i` for each present row.
  */
-export async function readHolidayScheduleFromPage(page: Page): Promise<HolidayScheduleConfig> {
+export async function readHolidayScheduleFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<HolidayScheduleConfig> {
+  const readOpts = {
+    screen: 'HolidaySchedule.aspx',
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs,
+  };
   const { holidaysForSecurityLevels } = await readControls(
     page,
     { holidaysForSecurityLevels: { id: 'chkHolidaysForSecurityLevels', kind: 'checked' } },
-    { screen: 'HolidaySchedule.aspx' },
+    readOpts,
   );
   const presentSeqs = await pageEvaluate(
     page,
@@ -2152,7 +2325,11 @@ export async function readHolidayScheduleFromPage(page: Page): Promise<HolidaySc
       }
       return seqs;
     },
-    { timeoutMs: 30_000, action: 'reading HolidaySchedule.aspx' },
+    {
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+      action: 'reading HolidaySchedule.aspx',
+    },
   );
 
   const holidays: HolidayEntry[] = [];
@@ -2164,14 +2341,14 @@ export async function readHolidayScheduleFromPage(page: Page): Promise<HolidaySc
         month: { id: `ddlMonth_${seq}`, kind: 'value' },
         day: { id: `ddlDay_${seq}`, kind: 'value' },
       },
-      { screen: 'HolidaySchedule.aspx' },
+      readOpts,
     );
     holidays.push({ seq, ...row });
   }
   return { holidaysForSecurityLevels, holidays };
 }
 
-/** Reads holiday schedule entries, continuing past index gaps (`D-16`). */
+/** Reads holiday schedule entries, continuing past index gaps. */
 export async function getHolidaySchedule(
   session: DoorKingSession,
   entrySystemId: string,
@@ -2182,7 +2359,11 @@ export async function getHolidaySchedule(
     session.getContext(),
     url,
     '#chkHolidaysForSecurityLevels',
-    readHolidayScheduleFromPage,
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readHolidayScheduleFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
     { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
   );
 }
@@ -2208,8 +2389,11 @@ export async function updateHolidaySchedule(
     session.getContext(),
     url,
     '#chkHolidaysForSecurityLevels',
-    async (popup, remainingMs, popupDeadlineAt) => {
-      const current = await readHolidayScheduleFromPage(popup);
+    async (popup, _remainingMs, popupDeadlineAt) => {
+      const current = await readHolidayScheduleFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      });
       if (options?.verifyBefore !== undefined) {
         await options.verifyBefore(current);
       }
@@ -2223,13 +2407,14 @@ export async function updateHolidaySchedule(
           toggle,
           expectedConfirm,
           '#chkHolidaysForSecurityLevels',
+          { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
         );
         await dispatchWrite(
           popup,
           { kind: 'click', locator: toggle },
           toDispatchOptions(
             'toggling #chkHolidaysForSecurityLevels',
-            { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+            { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
             options,
             {
               finalCheck: NO_FIELD_FINAL_CHECK,
@@ -2243,46 +2428,18 @@ export async function updateHolidaySchedule(
         const monthVal = h.month.trim() ? h.month.trim().padStart(2, '0') : '';
         const dayVal = h.day.trim() ? h.day.trim().padStart(2, '0') : '';
         const holBudget: PageBudget = {
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options?.deadlineAt,
+          timeoutMs: session.timeoutMs,
           action: 'updating HolidaySchedule.aspx',
         };
         await setInputValue(popup, `txtHoliday_${h.seq}`, h.name, holBudget);
         expectedFields.push({ kind: 'value', id: `txtHoliday_${h.seq}`, value: h.name });
-        const missingIds = await pageEvaluate(
+        await writeFormControl(
           popup,
-          ({ seq, mm, dd }: { seq: number; mm: string; dd: string }) => {
-            const monthId = `ddlMonth_${seq}`;
-            const dayId = `ddlDay_${seq}`;
-            const monthEl = document.getElementById(monthId) as HTMLSelectElement | null;
-            const dayEl = document.getElementById(dayId) as HTMLSelectElement | null;
-            const missing: string[] = [];
-            if (!monthEl) {
-              missing.push(monthId);
-            }
-            if (!dayEl) {
-              missing.push(dayId);
-            }
-            if (!monthEl || !dayEl) {
-              return missing;
-            }
-            monthEl.value = mm;
-            window.processMonth?.(monthEl);
-            monthEl.dispatchEvent(new Event('change', { bubbles: true }));
-            if (mm !== '' && dd !== '') {
-              dayEl.value = dd;
-              dayEl.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            return missing;
-          },
-          { seq: h.seq, mm: monthVal, dd: dayVal },
+          { kind: 'holidayDate', seq: h.seq, month: monthVal, day: dayVal },
           holBudget,
+          'HolidaySchedule.aspx',
         );
-        if (missingIds.length > 0) {
-          throw new DkCloudIncompleteReadError(
-            `Missing required holiday selector(s) on HolidaySchedule.aspx: ${missingIds.join(', ')}.`,
-            { missingIds, screen: 'HolidaySchedule.aspx' },
-          );
-        }
         expectedFields.push({ kind: 'value', id: `ddlMonth_${h.seq}`, value: monthVal });
         if (monthVal !== '' && dayVal !== '') {
           expectedFields.push({ kind: 'value', id: `ddlDay_${h.seq}`, value: dayVal });
@@ -2299,7 +2456,8 @@ export async function updateHolidaySchedule(
           };
         },
         {
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options?.deadlineAt,
+          timeoutMs: session.timeoutMs,
           action: 'guarding HolidaySchedule opener callback',
         },
       );
@@ -2308,7 +2466,7 @@ export async function updateHolidaySchedule(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on HolidaySchedule.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2405,7 +2563,9 @@ export async function readSystemMessageFromPage(
     );
   };
 
-  const readInactive = async <T>(readFn: () => Promise<T>): Promise<T> => {
+  const readInactive = async <T>(
+    readFn: () => Promise<T>,
+  ): Promise<{ value: T; switched: boolean }> => {
     const hasOtherSet = await pageEvaluate(
       page,
       (ids: string[]) => ids.every((id) => document.getElementById(id) !== null),
@@ -2413,7 +2573,7 @@ export async function readSystemMessageFromPage(
       { deadlineAt, timeoutMs, action: 'checking SysMsg.aspx fields' },
     );
     if (hasOtherSet) {
-      return readFn();
+      return { value: await readFn(), switched: false };
     }
     await switchMode(otherRadio, otherMode);
     let outcome: { ok: true; value: T } | { ok: false; error: unknown };
@@ -2439,17 +2599,21 @@ export async function readSystemMessageFromPage(
         { expectedMode: mode, screen: 'SysMsg.aspx' },
       );
     }
-    return outcome.value;
+    return { value: outcome.value, switched: true };
   };
 
   if (mode === '8 Line') {
     const eight = await readEight();
     const single = await readInactive(() => readControls(page, SYS_MSG_SINGLE_CONTROLS, readOpts));
-    return { mode, ...single, ...eight };
+    const finalEight = single.switched ? await readEight() : eight;
+    return { mode, ...single.value, ...finalEight };
   }
   const single = await readControls(page, SYS_MSG_SINGLE_CONTROLS, readOpts);
   const eight = await readInactive(readEight);
-  return { mode, ...single, ...eight };
+  const finalSingle = eight.switched
+    ? await readControls(page, SYS_MSG_SINGLE_CONTROLS, readOpts)
+    : single;
+  return { mode, ...finalSingle, ...eight.value };
 }
 
 /**
@@ -2528,7 +2692,7 @@ function validateSystemMessageUpdate(config: SystemMessageUpdate): void {
 
 /**
  * Updates `SysMsg.aspx` using a mode-discriminated payload WITHOUT ever implicitly
- * switching between `'Single Line'` and `'8 Line'` display modes (`D-19`).
+ * switching between `'Single Line'` and `'8 Line'` display modes.
  */
 export async function updateSystemMessage(
   session: DoorKingSession,
@@ -2543,7 +2707,7 @@ export async function updateSystemMessage(
     session.getContext(),
     url,
     '#rblLines_0',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       const current = await readSystemMessageFromPage(popup, {
         timeoutMs: session.timeoutMs,
         deadlineAt: popupDeadlineAt,
@@ -2559,7 +2723,8 @@ export async function updateSystemMessage(
       }
 
       const msgBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'updating SysMsg.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [];
@@ -2607,7 +2772,7 @@ export async function updateSystemMessage(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on SysMsg.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2623,7 +2788,10 @@ export async function updateSystemMessage(
 }
 
 /** Reads the relay-to-elevator permission matrix from an already loaded `RelayElevator.aspx` page. */
-async function readRelayElevatorFromPage(page: Page): Promise<RelayElevatorMatrix> {
+async function readRelayElevatorFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<RelayElevatorMatrix> {
   const { matrix, count } = await pageEvaluate(
     page,
     () => {
@@ -2645,7 +2813,11 @@ async function readRelayElevatorFromPage(page: Page): Promise<RelayElevatorMatri
       }
       return { matrix: result, count: boxCount };
     },
-    { timeoutMs: 30_000, action: 'reading RelayElevator.aspx' },
+    {
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+      action: 'reading RelayElevator.aspx',
+    },
   );
   if (count === 0) {
     throw new DkCloudIncompleteReadError(
@@ -2663,10 +2835,17 @@ export async function getRelayElevator(
   options?: { deadlineAt?: number },
 ): Promise<RelayElevatorMatrix> {
   const url = await session.buildPopupUrl('RelayElevator.aspx', { id: entrySystemId });
-  return withPopupPage(session.getContext(), url, '#btnSave', readRelayElevatorFromPage, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
+  return withPopupPage(
+    session.getContext(),
+    url,
+    '#btnSave',
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readRelayElevatorFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
+  );
 }
 
 /** Updates the relay-to-elevator permission matrix on `RelayElevator.aspx`. */
@@ -2681,12 +2860,18 @@ export async function updateRelayElevator(
     session.getContext(),
     url,
     '#btnSave',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       if (options?.verifyBefore !== undefined) {
-        await options.verifyBefore(await readRelayElevatorFromPage(popup));
+        await options.verifyBefore(
+          await readRelayElevatorFromPage(popup, {
+            deadlineAt: popupDeadlineAt,
+            timeoutMs: session.timeoutMs,
+          }),
+        );
       }
       const elevBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'updating RelayElevator.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [];
@@ -2702,7 +2887,7 @@ export async function updateRelayElevator(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on RelayElevator.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2719,11 +2904,17 @@ export async function updateRelayElevator(
 
 /**
  * Reads elevator reference rows from an already loaded `ElevatorReference.aspx` page,
- * continuing past sparse index gaps (`D-16`).
+ * continuing past sparse index gaps.
  */
 export async function readElevatorReferencesFromPage(
   page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
 ): Promise<ElevatorReferenceEntry[]> {
+  const elevBudget: PageBudget = {
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+    action: 'reading ElevatorReference.aspx',
+  };
   const presentIndices = await pageEvaluate(
     page,
     () => {
@@ -2735,7 +2926,7 @@ export async function readElevatorReferencesFromPage(
       }
       return indices;
     },
-    { timeoutMs: 30_000, action: 'reading ElevatorReference.aspx' },
+    elevBudget,
   );
   if (presentIndices.length === 0) {
     throw new DkCloudIncompleteReadError(
@@ -2749,28 +2940,47 @@ export async function readElevatorReferencesFromPage(
     const { text } = await readControls(
       page,
       { text: { id: `txt_${i}`, kind: 'value' } },
-      { screen: 'ElevatorReference.aspx' },
+      {
+        screen: 'ElevatorReference.aspx',
+        deadlineAt: budgetOptions?.deadlineAt,
+        timeoutMs: budgetOptions?.timeoutMs,
+      },
     );
-    const elevators = await readSparseCheckboxes(page, `chk_${i}_`, 1, 8, 'ElevatorReference.aspx');
+    const elevators = await readSparseCheckboxes(
+      page,
+      `chk_${i}_`,
+      1,
+      8,
+      'ElevatorReference.aspx',
+      '',
+      elevBudget,
+    );
     refs.push({ index: i, text, elevators });
   }
   return refs;
 }
 
-/** Reads elevator reference rows, continuing past index gaps (`D-16`). */
+/** Reads elevator reference rows, continuing past index gaps. */
 export async function getElevatorReferences(
   session: DoorKingSession,
   entrySystemId: string,
   options?: { deadlineAt?: number },
 ): Promise<ElevatorReferenceEntry[]> {
   const url = await session.buildPopupUrl('ElevatorReference.aspx', { id: entrySystemId });
-  return withPopupPage(session.getContext(), url, '#btnSave', readElevatorReferencesFromPage, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
+  return withPopupPage(
+    session.getContext(),
+    url,
+    '#btnSave',
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readElevatorReferencesFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
+  );
 }
 
-/** Validates and updates elevator reference rows on `ElevatorReference.aspx` (`D-17`). */
+/** Validates and updates elevator reference rows on `ElevatorReference.aspx`. */
 export async function updateElevatorReferences(
   session: DoorKingSession,
   entrySystemId: string,
@@ -2793,12 +3003,18 @@ export async function updateElevatorReferences(
     session.getContext(),
     url,
     '#btnSave',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       if (options?.verifyBefore !== undefined) {
-        await options.verifyBefore(await readElevatorReferencesFromPage(popup));
+        await options.verifyBefore(
+          await readElevatorReferencesFromPage(popup, {
+            deadlineAt: popupDeadlineAt,
+            timeoutMs: session.timeoutMs,
+          }),
+        );
       }
       const refBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'updating ElevatorReference.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [];
@@ -2816,7 +3032,7 @@ export async function updateElevatorReferences(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on ElevatorReference.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck:
@@ -2877,7 +3093,7 @@ export async function getTransactions(
 
 /**
  * Exports transactions with `maxRedirects: 0`, origin check, non-login check,
- * and `Content-Type` validation (`D-15`).
+ * and `Content-Type` validation.
  */
 export async function exportTransactions(
   session: DoorKingSession,
@@ -3029,11 +3245,18 @@ export async function getChangeLog(
 }
 
 /** Reads portal display preferences from an already loaded `Preferences.aspx` page. */
-export async function readPreferencesFromPage(page: Page): Promise<PreferencesConfig> {
+export async function readPreferencesFromPage(
+  page: Page,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
+): Promise<PreferencesConfig> {
   const { raw } = await readControls(
     page,
     { raw: { id: 'txtHistoryEntries', kind: 'value' } },
-    { screen: 'Preferences.aspx' },
+    {
+      screen: 'Preferences.aspx',
+      deadlineAt: budgetOptions?.deadlineAt,
+      timeoutMs: budgetOptions?.timeoutMs,
+    },
   );
   const historyEntries = raw.trim() === '' ? NaN : Number(raw);
   if (!Number.isFinite(historyEntries)) {
@@ -3048,12 +3271,22 @@ export async function readPreferencesFromPage(page: Page): Promise<PreferencesCo
 /** Reads portal display preferences from `Preferences.aspx`. */
 export async function getPreferences(session: DoorKingSession): Promise<PreferencesConfig> {
   const url = await session.buildPopupUrl('Preferences.aspx');
-  return withPopupPage(session.getContext(), url, '#txtHistoryEntries', readPreferencesFromPage, {
-    timeoutMs: session.timeoutMs,
-  });
+  return withPopupPage(
+    session.getContext(),
+    url,
+    '#txtHistoryEntries',
+    (popup, _remainingMs, popupDeadlineAt) =>
+      readPreferencesFromPage(popup, {
+        deadlineAt: popupDeadlineAt,
+        timeoutMs: session.timeoutMs,
+      }),
+    {
+      timeoutMs: session.timeoutMs,
+    },
+  );
 }
 
-/** Validates and updates portal display preferences (`1..9999`) (`D-17`). */
+/** Validates and updates portal display preferences (`1..9999`). */
 export async function updatePreferences(
   session: DoorKingSession,
   historyEntries: number,
@@ -3065,10 +3298,11 @@ export async function updatePreferences(
     session.getContext(),
     url,
     '#txtHistoryEntries',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup) => {
       const val = String(historyEntries);
       await setInputValue(popup, 'txtHistoryEntries', val, {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'setting txtHistoryEntries',
       });
       await dispatchWrite(
@@ -3076,7 +3310,7 @@ export async function updatePreferences(
         { kind: 'click', locator: popup.locator('#btnSave') },
         toDispatchOptions(
           'clicking #btnSave on Preferences.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             finalCheck: {
@@ -3104,21 +3338,26 @@ export async function allowUpload(
     session.getContext(),
     url,
     '#grdAllowUpload',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       const clearBtn = popup.locator('#btnClear');
-      const allowBudget: PageBudget = {
+      const clearCheckBudget: PageBudget = {
         deadlineAt: popupDeadlineAt,
-        action: 'clearing AllowUpload.aspx selection',
+        action: 'checking #btnClear on AllowUpload.aspx',
       };
-      if ((await locatorCount(clearBtn, allowBudget)) === 0) {
+      if ((await locatorCount(clearBtn, clearCheckBudget)) === 0) {
         throw new DkCloudIncompleteReadError(
           'Missing required control "#btnClear" on AllowUpload.aspx.',
           { missingIds: ['btnClear'], screen: 'AllowUpload.aspx' },
         );
       }
-      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, allowBudget), {
-        timeoutMs: remainingMs(),
-        deadlineAt: popupDeadlineAt,
+      const clearClickBudget: PageBudget = {
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
+        action: 'clearing AllowUpload.aspx selection',
+      };
+      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, clearClickBudget), {
+        timeoutMs: session.timeoutMs,
+        deadlineAt: options?.deadlineAt,
       });
       for (const id of ids) {
         await setGridCheckboxCell(
@@ -3132,7 +3371,7 @@ export async function allowUpload(
             commit: true,
             timeoutMs: session.timeoutMs,
             answerTimeoutMs: session.timeoutMs,
-            deadlineAt: popupDeadlineAt,
+            deadlineAt: options?.deadlineAt,
             onDispatch: options?.onDispatch,
           },
         );
@@ -3142,7 +3381,7 @@ export async function allowUpload(
         { kind: 'click', locator: popup.locator('#btnOK') },
         toDispatchOptions(
           'clicking #btnOK on AllowUpload.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           { finalCheck: NO_FIELD_FINAL_CHECK },
         ),
@@ -3153,7 +3392,7 @@ export async function allowUpload(
         {
           screen: 'AllowUpload.aspx',
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options?.deadlineAt,
           markOnPreExpiry: true,
         },
       );
@@ -3178,9 +3417,10 @@ export async function changePhoneOrMasterCode(
     session.getContext(),
     url,
     '#btnChangePhoneMC',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup) => {
       const phoneBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'filling EntrySystemChangePhoneMC.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [
@@ -3201,7 +3441,7 @@ export async function changePhoneOrMasterCode(
         { kind: 'click', locator: popup.locator('#btnChangePhoneMC') },
         toDispatchOptions(
           'clicking #btnChangePhoneMC on EntrySystemChangePhoneMC.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             allowRedirect: true,
@@ -3219,7 +3459,7 @@ export async function changePhoneOrMasterCode(
         {
           screen: 'EntrySystemChangePhoneMC.aspx',
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options?.deadlineAt,
           markOnPreExpiry: true,
         },
       );
@@ -3251,9 +3491,10 @@ export async function resetLastTransactionAddress(
     session.getContext(),
     url,
     '#btnReset',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup) => {
       const resetBudget: PageBudget = {
-        deadlineAt: popupDeadlineAt,
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
         action: 'filling ResetLastTransactionAddress.aspx',
       };
       const expectedFields: FormFieldExpectation[] = [
@@ -3267,7 +3508,7 @@ export async function resetLastTransactionAddress(
         { kind: 'click', locator: popup.locator('#btnReset') },
         toDispatchOptions(
           'clicking #btnReset on ResetLastTransactionAddress.aspx',
-          { startTimeoutMs: remainingMs(), answerTimeoutMs: session.timeoutMs },
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
             allowRedirect: true,
@@ -3285,7 +3526,7 @@ export async function resetLastTransactionAddress(
         {
           screen: 'ResetLastTransactionAddress.aspx',
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options?.deadlineAt,
           markOnPreExpiry: true,
         },
       );

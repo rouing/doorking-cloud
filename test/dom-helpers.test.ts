@@ -13,8 +13,8 @@ import type { Browser } from 'playwright-core';
 import {
   NO_FIELD_FINAL_CHECK,
   assertPostBackAccepted,
-  assertSelectSelections,
   cellBoolean,
+  clearUpdateWarning,
   dispatchWrite,
   escapeCssAttrValue,
   isPageUnusable,
@@ -30,6 +30,7 @@ import {
   setSelectByLabel,
   waitForAsyncPostBack,
   withPopupPage,
+  writeFormControl,
 } from '../src/sdk/dom-helpers.ts';
 import { getEntrySystems } from '../src/sdk/entry-systems.ts';
 import {
@@ -798,33 +799,53 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           child.id = 'txtCellEditor';
           grid.appendChild(child);
           document.body.appendChild(grid);
+          const origFind = window.$find;
+          const fakeGrid = {
+            get_columns: () => ({
+              get_length: () => 0,
+              get_column: () => ({
+                get_key: () => '',
+                get_headerText: () => '',
+                get_hidden: () => false,
+              }),
+            }),
+            get_rows: () => ({
+              get_length: () => 0,
+              get_row: () => ({
+                get_dataKey: () => [],
+                get_element: () => document.body,
+                get_cellByColumnKey: () => null,
+              }),
+            }),
+            get_behaviors: () => ({
+              get_paging: () => null,
+              get_editingCore: () => ({
+                commit: () => {
+                  const childReq = { kind: 'cell-blur' };
+                  // Real browser timing simulates a child cell editor blur postback while commit sends nothing.
+                  setTimeout(() => {
+                    window.__fireBeginRequest?.(child, childReq);
+                  }, 5);
+                  setTimeout(() => {
+                    const prm =
+                      window.Sys?.WebForms?.PageRequestManager?.getInstance() as unknown as {
+                        __fire(err: string | null, req: object): void;
+                      };
+                    prm.__fire(null, childReq);
+                  }, 25);
+                },
+              }),
+            }),
+          };
+          window.$find = (id: string) =>
+            id === 'grdDescendantBlur' ? fakeGrid : (origFind?.(id) ?? null);
         });
         dispatched = 0;
         await assert.rejects(
           () =>
             dispatchWrite(
               descPage,
-              {
-                kind: 'commit',
-                gridId: 'grdDescendantBlur',
-                run: async () => {
-                  await descPage.evaluate(() => {
-                    const child = document.getElementById('txtCellEditor');
-                    const childReq = { kind: 'cell-blur' };
-                    // Real browser timing simulates a child cell editor blur postback while commit sends nothing.
-                    setTimeout(() => {
-                      window.__fireBeginRequest?.(child, childReq);
-                    }, 5);
-                    setTimeout(() => {
-                      const prm =
-                        window.Sys?.WebForms?.PageRequestManager?.getInstance() as unknown as {
-                          __fire(err: string | null, req: object): void;
-                        };
-                      prm.__fire(null, childReq);
-                    }, 25);
-                  });
-                },
-              },
+              { kind: 'commit', gridId: 'grdDescendantBlur' },
               {
                 action: 'no-op grid commit with child editor blur',
                 startTimeoutMs: 5_000,
@@ -1912,18 +1933,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           e instanceof DkCloudValidationError && e.details?.reason === 'control_replaced',
       );
 
-      // Drift after setSelectByLabel succeeds is caught by assertSelectSelections before Save.
       await setSelectByLabel(page, 'selDrift', '255 Area Codes', 'SysInfo');
-      await assertSelectSelections(page, [['selDrift', '255 Area Codes']], 'SysInfo');
-      await page.evaluate(() => {
-        const el = document.getElementById('selDrift') as HTMLSelectElement;
-        el.selectedIndex = 0;
-      });
-      await assert.rejects(
-        () => assertSelectSelections(page, [['selDrift', '255 Area Codes']], 'SysInfo'),
-        (e: unknown) =>
-          e instanceof DkCloudValidationError && e.details?.reason === 'selection_changed',
-      );
     } finally {
       await session.close();
     }
@@ -2321,6 +2331,1249 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
       // Runs on the browser thread after the busy-wait turn finishes, confirming click never fired.
       const saved = await page.evaluate(() => document.body.dataset.r93Saved ?? '');
       assert.equal(saved, '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('DD-1: answer clock starts at dispatch admission so slow prep does not eat answer budget', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnDd1Prep';
+        save.textContent = 'Save';
+        save.onclick = () => {
+          document.body.dataset.dd1Saved = 'true';
+          // Scaled down 12s answer on a 60s step / 30s session (200ms prep + 120ms answer = 320ms > 300ms session timeout).
+          window.__fireEndRequest?.(null, 120, save);
+        };
+        document.body.append(save);
+      });
+
+      const realLocator = page.locator('#btnDd1Prep');
+      const slowTrialLocator = new Proxy(realLocator, {
+        get(target, prop, receiver) {
+          if (prop === 'click') {
+            return async (opts?: { trial?: boolean; timeout?: number }) => {
+              if (opts?.trial === true) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 200));
+              }
+              return target.click(opts);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      const outcome = await dispatchWrite(
+        page,
+        { kind: 'click', locator: slowTrialLocator },
+        {
+          action: 'dd-1 slow prep save',
+          startTimeoutMs: 600,
+          answerTimeoutMs: 300,
+          answerReserveMs: 150,
+          deadlineAt: Date.now() + 600,
+          onDispatch: () => {
+            dispatched += 1;
+          },
+          finalCheck: NO_FIELD_FINAL_CHECK,
+        },
+      );
+      assert.equal(outcome, 'postback');
+      assert.equal(dispatched, 1);
+      assert.equal(await page.evaluate(() => document.body.dataset.dd1Saved ?? ''), 'true');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('DD-1: abort during trial click prevents onDispatch and click', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnDd1Abort';
+        save.textContent = 'Save';
+        save.onclick = () => {
+          document.body.dataset.dd1AbortedClicked = 'true';
+          window.__fireEndRequest?.(null, 5, save);
+        };
+        document.body.append(save);
+      });
+
+      const controller = new AbortController();
+      const realLocator = page.locator('#btnDd1Abort');
+      const abortingTrialLocator = new Proxy(realLocator, {
+        get(target, prop, receiver) {
+          if (prop === 'click') {
+            return async (opts?: { trial?: boolean; timeout?: number }) => {
+              if (opts?.trial === true) {
+                await target.click(opts);
+                controller.abort(new Error('stopped during trial click'));
+                return;
+              }
+              return target.click(opts);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: abortingTrialLocator },
+            {
+              action: 'dd-1 abort trial',
+              startTimeoutMs: 2_000,
+              answerTimeoutMs: 2_000,
+              deadlineAt: Date.now() + 2_000,
+              signal: controller.signal,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        /stopped during trial click/,
+      );
+      assert.equal(dispatched, 0);
+      assert.equal(await page.evaluate(() => document.body.dataset.dd1AbortedClicked ?? ''), '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('EE-1: trigger evaluate returning after click-start cutoff still succeeds under answer deadline', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnEe1LateIpc';
+        save.textContent = 'Save';
+        save.onclick = () => {
+          document.body.dataset.ee1LateIpc = 'true';
+          window.__fireEndRequest?.(null, 20, save);
+        };
+        document.body.append(save);
+      });
+
+      const realEvaluate = realPage.evaluate.bind(realPage);
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'evaluate') {
+            return async (fn: unknown, arg?: unknown) => {
+              const res: unknown = await Reflect.apply(realEvaluate, target, [fn, arg]);
+              if (
+                typeof arg === 'object' &&
+                arg !== null &&
+                'timerSlotId' in arg &&
+                arg.timerSlotId !== undefined
+              ) {
+                // Click and answer happened quickly; delay IPC return past the 200ms start cutoff but inside 500ms answer deadline.
+                await new Promise<void>((resolve) => setTimeout(resolve, 260));
+              }
+              return res;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      const outcome = await dispatchWrite(
+        patchedPage,
+        { kind: 'click', locator: realPage.locator('#btnEe1LateIpc') },
+        {
+          action: 'ee-1 delayed trigger ipc',
+          startTimeoutMs: 500,
+          answerTimeoutMs: 500,
+          answerReserveMs: 300,
+          deadlineAt: Date.now() + 500,
+          onDispatch: () => {
+            dispatched += 1;
+          },
+          finalCheck: NO_FIELD_FINAL_CHECK,
+        },
+      );
+      assert.equal(outcome, 'postback');
+      assert.equal(dispatched, 1);
+      assert.equal(await realPage.evaluate(() => document.body.dataset.ee1LateIpc ?? ''), 'true');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('EE-1: page stalled past answer deadline refuses to click inside the browser turn', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const input = document.createElement('input');
+        input.id = 'txtEe1Stall';
+        input.value = 'ok';
+        let reads = 0;
+        let current = 'ok';
+        Object.defineProperty(input, 'value', {
+          configurable: true,
+          get(): string {
+            reads += 1;
+            if (reads === 2) {
+              const until = Date.now() + 350;
+              while (Date.now() < until) {
+                // Stall the browser turn past the admitted answer deadline.
+              }
+            }
+            return current;
+          },
+          set(v: string) {
+            current = v;
+          },
+        });
+        const save = document.createElement('button');
+        save.id = 'btnEe1StallSave';
+        save.onclick = () => {
+          document.body.dataset.ee1StallClicked = 'true';
+          window.__fireEndRequest?.(null, 5, save);
+        };
+        document.body.append(input, save);
+      });
+
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: page.locator('#btnEe1StallSave') },
+            {
+              action: 'ee-1 stalled page',
+              startTimeoutMs: 250,
+              answerTimeoutMs: 250,
+              deadlineAt: Date.now() + 250,
+              finalCheck: {
+                kind: 'form',
+                screen: 'EE1Stall',
+                fields: [{ kind: 'value', id: 'txtEe1Stall', value: 'ok' }],
+              },
+            },
+          ),
+        DkCloudTimeoutError,
+      );
+      assert.equal(await page.evaluate(() => document.body.dataset.ee1StallClicked ?? ''), '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('EE-1: beginRequest without endRequest times out and leaves no listener or slot on the page', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const win = window as unknown as {
+          __ee1BeginCount?: number;
+          __ee1EndCount?: number;
+        };
+        const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance() as
+          | {
+              add_beginRequest?: (fn: unknown) => void;
+              remove_beginRequest?: (fn: unknown) => void;
+              add_endRequest: (fn: unknown) => void;
+              remove_endRequest: (fn: unknown) => void;
+            }
+          | undefined;
+        if (prm) {
+          win.__ee1BeginCount = 0;
+          win.__ee1EndCount = 0;
+          const origAddB = prm.add_beginRequest?.bind(prm);
+          const origRemB = prm.remove_beginRequest?.bind(prm);
+          const origAddE = prm.add_endRequest.bind(prm);
+          const origRemE = prm.remove_endRequest.bind(prm);
+          prm.add_beginRequest = (fn: unknown) => {
+            win.__ee1BeginCount = (win.__ee1BeginCount ?? 0) + 1;
+            origAddB?.(fn);
+          };
+          prm.remove_beginRequest = (fn: unknown) => {
+            win.__ee1BeginCount = Math.max(0, (win.__ee1BeginCount ?? 0) - 1);
+            origRemB?.(fn);
+          };
+          prm.add_endRequest = (fn: unknown) => {
+            win.__ee1EndCount = (win.__ee1EndCount ?? 0) + 1;
+            origAddE(fn);
+          };
+          prm.remove_endRequest = (fn: unknown) => {
+            win.__ee1EndCount = Math.max(0, (win.__ee1EndCount ?? 0) - 1);
+            origRemE(fn);
+          };
+        }
+        const save = document.createElement('button');
+        save.id = 'btnEe1Orphan';
+        save.onclick = () => {
+          window.__fireBeginRequest?.(save, { kind: 'orphan' });
+        };
+        document.body.append(save);
+      });
+
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: page.locator('#btnEe1Orphan') },
+            {
+              action: 'ee-1 orphan beginRequest',
+              startTimeoutMs: 250,
+              answerTimeoutMs: 250,
+              deadlineAt: Date.now() + 250,
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        DkCloudTimeoutError,
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+      const state = await page.evaluate(() => {
+        const win = window as unknown as {
+          __ee1BeginCount?: number;
+          __ee1EndCount?: number;
+          __dkPostBackQueue?: Record<string, unknown>;
+          __dkPostBackCancels?: Record<string, unknown>;
+          __dkPostBackSettled?: Record<string, unknown>;
+          __dkPostBackStartTimers?: Record<string, unknown>;
+        };
+        return {
+          beginListeners: win.__ee1BeginCount ?? -1,
+          endListeners: win.__ee1EndCount ?? -1,
+          queueKeys: Object.keys(win.__dkPostBackQueue ?? {}),
+          cancelKeys: Object.keys(win.__dkPostBackCancels ?? {}),
+          settledKeys: Object.keys(win.__dkPostBackSettled ?? {}),
+          timerKeys: Object.keys(win.__dkPostBackStartTimers ?? {}),
+        };
+      });
+      assert.deepEqual(state, {
+        beginListeners: 0,
+        endListeners: 0,
+        queueKeys: [],
+        cancelKeys: [],
+        settledKeys: [],
+        timerKeys: [],
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('EE-1 (R3-3): exact reserve boundary refuses before onDispatch with zero clicks', async (t) => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnEe1Boundary';
+        save.onclick = () => {
+          document.body.dataset.ee1BoundaryClicked = 'true';
+        };
+        document.body.append(save);
+      });
+      t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: page.locator('#btnEe1Boundary') },
+            {
+              action: 'ee-1 exact reserve boundary',
+              startTimeoutMs: 30_000,
+              answerTimeoutMs: 30_000,
+              answerReserveMs: 15_000,
+              deadlineAt: 1_000_000 + 15_000,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudTimeoutError && err.details?.reason === 'answer_reserve_exceeded',
+      );
+      assert.equal(dispatched, 0);
+      assert.equal(await page.evaluate(() => document.body.dataset.ee1BoundaryClicked ?? ''), '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('EE-2: unexpected alert during trial click prevents onDispatch and click', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnEe2Alert';
+        save.onclick = () => {
+          document.body.dataset.ee2AlertClicked = 'true';
+          window.__fireEndRequest?.(null, 5, save);
+        };
+        document.body.append(save);
+      });
+
+      const realLocator = page.locator('#btnEe2Alert');
+      const alertingTrialLocator = new Proxy(realLocator, {
+        get(target, prop, receiver) {
+          if (prop === 'click') {
+            return async (opts?: { trial?: boolean; timeout?: number }) => {
+              if (opts?.trial === true) {
+                await target.click(opts);
+                await page.evaluate(() => {
+                  alert('Unexpected alert during trial');
+                });
+                return;
+              }
+              return target.click(opts);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: alertingTrialLocator },
+            {
+              action: 'ee-2 alert during trial',
+              startTimeoutMs: 2_000,
+              answerTimeoutMs: 2_000,
+              deadlineAt: Date.now() + 2_000,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        DkCloudValidationError,
+      );
+      assert.equal(dispatched, 0);
+      assert.equal(await page.evaluate(() => document.body.dataset.ee2AlertClicked ?? ''), '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('FF-4: hung dialog.accept() times out at deadline and retires the page', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const btn = document.createElement('button');
+        btn.id = 'btnFf4Hang';
+        btn.onclick = () => {
+          confirm('Delete item?');
+          window.__fireEndRequest?.(null, 5, btn);
+        };
+        document.body.append(btn);
+      });
+
+      const realOn = realPage.on.bind(realPage);
+      const realOff = realPage.off.bind(realPage);
+      const dialogListeners: Array<(d: unknown) => void> = [];
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'on') {
+            return (event: string, listener: (d: unknown) => void): unknown => {
+              if (event === 'dialog') {
+                dialogListeners.push(listener);
+                return target;
+              }
+              return Reflect.apply(realOn, target, [event, listener]) as unknown;
+            };
+          }
+          if (prop === 'off') {
+            return (event: string, listener: (d: unknown) => void): unknown => {
+              if (event === 'dialog') {
+                const idx = dialogListeners.indexOf(listener);
+                if (idx >= 0) {
+                  dialogListeners.splice(idx, 1);
+                }
+                return target;
+              }
+              return Reflect.apply(realOff, target, [event, listener]) as unknown;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Delete item?',
+        accept: () => new Promise<void>(() => {}),
+        dismiss: () => Promise.resolve(),
+      };
+      const realLocator = realPage.locator('#btnFf4Hang');
+      const triggeringLocator = new Proxy(realLocator, {
+        get(target, prop, receiver) {
+          if (prop === 'click') {
+            return async (opts?: { trial?: boolean; timeout?: number }) => {
+              if (opts?.trial === true) {
+                await target.click(opts);
+                for (const fn of [...dialogListeners]) {
+                  fn(fakeDialog);
+                }
+                return;
+              }
+              return target.click(opts);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      const startedAt = Date.now();
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            patchedPage,
+            { kind: 'click', locator: triggeringLocator },
+            {
+              action: 'ff-4 hung dialog accept',
+              startTimeoutMs: 250,
+              answerTimeoutMs: 250,
+              deadlineAt: startedAt + 250,
+              confirmText: 'Delete item?',
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        DkCloudTimeoutError,
+      );
+      assert.equal(isPageUnusable(patchedPage), true);
+      assert.ok(Date.now() - startedAt < 2_500);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('FF-4: dialog.accept() rejecting while click is pending produces no unhandledRejection', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const btn = document.createElement('button');
+        btn.id = 'btnFf4Rej';
+        btn.onclick = () => {
+          window.__fireEndRequest?.(null, 80, btn);
+        };
+        document.body.append(btn);
+      });
+
+      const realOn = realPage.on.bind(realPage);
+      const realOff = realPage.off.bind(realPage);
+      const dialogListeners: Array<(d: unknown) => void> = [];
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'on') {
+            return (event: string, listener: (d: unknown) => void): unknown => {
+              if (event === 'dialog') {
+                dialogListeners.push(listener);
+                return target;
+              }
+              return Reflect.apply(realOn, target, [event, listener]) as unknown;
+            };
+          }
+          if (prop === 'off') {
+            return (event: string, listener: (d: unknown) => void): unknown => {
+              if (event === 'dialog') {
+                const idx = dialogListeners.indexOf(listener);
+                if (idx >= 0) {
+                  dialogListeners.splice(idx, 1);
+                }
+                return target;
+              }
+              return Reflect.apply(realOff, target, [event, listener]) as unknown;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Delete item?',
+        accept: async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          throw new Error('accept failed while pending');
+        },
+        dismiss: () => Promise.resolve(),
+      };
+      const realLocator = realPage.locator('#btnFf4Rej');
+      const triggeringLocator = new Proxy(realLocator, {
+        get(target, prop, receiver) {
+          if (prop === 'click') {
+            return async (opts?: { trial?: boolean; timeout?: number }) => {
+              if (opts?.trial === true) {
+                await target.click(opts);
+                for (const fn of [...dialogListeners]) {
+                  fn(fakeDialog);
+                }
+                return;
+              }
+              return target.click(opts);
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            patchedPage,
+            { kind: 'click', locator: triggeringLocator },
+            {
+              action: 'ff-4 rejected dialog accept',
+              startTimeoutMs: 2_000,
+              answerTimeoutMs: 2_000,
+              deadlineAt: Date.now() + 2_000,
+              confirmText: 'Delete item?',
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        /accept failed while pending/,
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      await session.close();
+    }
+  });
+
+  test('FF-5: redirect during the click call recovers as navigated (submitted, not unknown)', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const realPage = session.getPage();
+      await realPage.goto(`${portal.baseUrl}/SendData.aspx`, { waitUntil: 'domcontentloaded' });
+      const realEvaluate = realPage.evaluate.bind(realPage);
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'evaluate') {
+            return async (fn: unknown, arg?: unknown) => {
+              if (
+                typeof arg === 'object' &&
+                arg !== null &&
+                'timerSlotId' in arg &&
+                arg.timerSlotId !== undefined
+              ) {
+                // Simulate same-origin navigation destroying the JS execution context during the click call.
+                await realPage.goto(`${portal.baseUrl}/SessionLog.aspx`, {
+                  waitUntil: 'domcontentloaded',
+                });
+                throw new Error(
+                  'page.evaluate: Execution context was destroyed, most likely because of a navigation.',
+                );
+              }
+              return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      const outcome = await dispatchWrite(
+        patchedPage,
+        { kind: 'click', locator: realPage.locator('#btnOK') },
+        {
+          action: 'ff-5 sendData click redirect',
+          startTimeoutMs: 5_000,
+          answerTimeoutMs: 5_000,
+          deadlineAt: Date.now() + 5_000,
+          allowRedirect: true,
+          onDispatch: () => {
+            dispatched += 1;
+          },
+          finalCheck: NO_FIELD_FINAL_CHECK,
+        },
+      );
+      assert.equal(outcome, 'navigated');
+      assert.equal(dispatched, 1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('GG-1: trigger evaluate delayed past startDeadlineAt inside answerDeadlineAt refuses to click and keeps dispatch evidence', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const save = document.createElement('button');
+        save.id = 'btnGg1LateStart';
+        save.textContent = 'Save';
+        save.onclick = () => {
+          document.body.dataset.gg1Clicked = 'true';
+          window.__fireEndRequest?.(null, 10, save);
+        };
+        document.body.append(save);
+      });
+
+      const realEvaluate = realPage.evaluate.bind(realPage);
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'evaluate') {
+            return async (fn: unknown, arg?: unknown) => {
+              if (
+                typeof arg === 'object' &&
+                arg !== null &&
+                'timerSlotId' in arg &&
+                arg.timerSlotId !== undefined
+              ) {
+                // Delay BEFORE executing the browser mutation past startDeadlineAt (+200ms) while staying inside answerDeadlineAt (+600ms).
+                await new Promise<void>((resolve) => setTimeout(resolve, 260));
+              }
+              return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            patchedPage,
+            { kind: 'click', locator: realPage.locator('#btnGg1LateStart') },
+            {
+              action: 'gg-1 delayed before click',
+              startTimeoutMs: 600,
+              answerTimeoutMs: 600,
+              answerReserveMs: 400,
+              deadlineAt: Date.now() + 600,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+              finalCheck: NO_FIELD_FINAL_CHECK,
+            },
+          ),
+        DkCloudTimeoutError,
+      );
+      assert.equal(dispatched, 1);
+      assert.equal(await realPage.evaluate(() => document.body.dataset.gg1Clicked ?? ''), '');
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('HH-7: setGridCheckboxCell with commit: false enforces deadlineAt in browser before mutating cell', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const gridEl = document.createElement('div');
+        gridEl.id = 'grdHh7';
+        document.body.append(gridEl);
+
+        const row = { id: '10001', enabled: false };
+        let setValueCalls = 0;
+        const grid = {
+          get_columns: () => ({
+            get_length: () => 2,
+            get_column: (i: number) => ({
+              get_key: () => (i === 0 ? 'EntrySystemID' : 'Enabled'),
+              get_headerText: () => '',
+              get_hidden: () => false,
+            }),
+          }),
+          get_rows: () => ({
+            get_length: () => 1,
+            get_row: () => ({
+              get_dataKey: () => [row.id],
+              get_element: () => document.body,
+              get_cellByColumnKey: (key: string) =>
+                key === 'EntrySystemID'
+                  ? { get_value: () => row.id, set_value: () => {} }
+                  : {
+                      get_value: () => row.enabled,
+                      set_value: (v: unknown) => {
+                        setValueCalls += 1;
+                        row.enabled = Boolean(v);
+                      },
+                    },
+            }),
+          }),
+          get_behaviors: () => ({
+            get_paging: () => null,
+            get_editingCore: () => null,
+          }),
+        };
+        const origFind = window.$find;
+        window.$find = (id: string) => (id === 'grdHh7' ? grid : (origFind?.(id) ?? null));
+        (
+          window as unknown as {
+            __hh7State: () => { setValueCalls: number; enabled: boolean };
+          }
+        ).__hh7State = () => ({ setValueCalls, enabled: row.enabled });
+      });
+
+      const realEvaluate = realPage.evaluate.bind(realPage);
+      let delayedSet = false;
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'evaluate') {
+            return async (fn: unknown, arg?: unknown) => {
+              const isGridCellSet =
+                typeof arg === 'object' &&
+                arg !== null &&
+                'action' in arg &&
+                typeof arg.action === 'object' &&
+                arg.action !== null &&
+                'kind' in arg.action &&
+                arg.action.kind === 'gridCellSet';
+              if (isGridCellSet) {
+                delayedSet = true;
+                await new Promise<void>((resolve) => setTimeout(resolve, 260));
+              }
+              return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          setGridCheckboxCell(
+            patchedPage,
+            'grdHh7',
+            { kind: 'column', name: 'EntrySystemID' },
+            '10001',
+            'Enabled',
+            true,
+            { commit: false, timeoutMs: 2_000, deadlineAt: Date.now() + 180 },
+          ),
+        DkCloudTimeoutError,
+      );
+      assert.equal(delayedSet, true);
+      const state = await realPage.evaluate(() =>
+        (
+          window as unknown as {
+            __hh7State: () => { setValueCalls: number; enabled: boolean };
+          }
+        ).__hh7State(),
+      );
+      assert.deepEqual(state, { setValueCalls: 0, enabled: false });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('II-2: form setters delayed past deadlineAt leave controls unchanged and emit no events', async () => {
+    for (const kind of ['input', 'checkbox', 'select'] as const) {
+      const session = await openMockSession(browser, portal.baseUrl);
+      try {
+        const realPage = session.getPage();
+        await realPage.evaluate(() => {
+          const wrap = document.createElement('div');
+          const input = document.createElement('input');
+          input.id = 'ii2Input';
+          input.value = 'orig';
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.id = 'ii2Check';
+          chk.checked = false;
+          const sel = document.createElement('select');
+          sel.id = 'ii2Select';
+          const optA = document.createElement('option');
+          optA.value = 'a';
+          optA.text = 'Alpha';
+          const optB = document.createElement('option');
+          optB.value = 'b';
+          optB.text = 'Beta';
+          sel.append(optA, optB);
+          sel.selectedIndex = 0;
+          let events = 0;
+          for (const el of [input, chk, sel]) {
+            el.addEventListener('input', () => {
+              events += 1;
+            });
+            el.addEventListener('change', () => {
+              events += 1;
+            });
+          }
+          wrap.append(input, chk, sel);
+          document.body.append(wrap);
+          (
+            window as unknown as {
+              __ii2State: () => {
+                input: string;
+                checked: boolean;
+                selectedIndex: number;
+                events: number;
+              };
+            }
+          ).__ii2State = () => ({
+            input: input.value,
+            checked: chk.checked,
+            selectedIndex: sel.selectedIndex,
+            events,
+          });
+        });
+
+        const realEvaluate = realPage.evaluate.bind(realPage);
+        let delayNext = true;
+        const patchedPage = new Proxy(realPage, {
+          get(target, prop, receiver) {
+            if (prop === 'evaluate') {
+              return async (fn: unknown, arg?: unknown) => {
+                if (delayNext) {
+                  delayNext = false;
+                  await new Promise<void>((resolve) => setTimeout(resolve, 260));
+                }
+                return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+              };
+            }
+            const value: unknown = Reflect.get(target, prop, receiver);
+            if (typeof value === 'function') {
+              return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+            }
+            return value;
+          },
+        });
+
+        const budget = {
+          deadlineAt: Date.now() + 180,
+          timeoutMs: 2_000,
+          action: `setting ii2 ${kind}`,
+        };
+        await assert.rejects(
+          () =>
+            kind === 'input'
+              ? setInputValue(patchedPage, 'ii2Input', 'changed', budget)
+              : kind === 'checkbox'
+                ? setCheckboxValue(patchedPage, 'ii2Check', true, budget)
+                : setSelectByLabel(patchedPage, 'ii2Select', 'Beta', 'II2Screen', budget),
+          DkCloudTimeoutError,
+          kind,
+        );
+
+        const state = await realPage.evaluate(() =>
+          (
+            window as unknown as {
+              __ii2State: () => {
+                input: string;
+                checked: boolean;
+                selectedIndex: number;
+                events: number;
+              };
+            }
+          ).__ii2State(),
+        );
+        assert.deepEqual(
+          state,
+          { input: 'orig', checked: false, selectedIndex: 0, events: 0 },
+          kind,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
+  test('JJ-2: writeFormControl enforces deadlineAt in browser for relayPair, holidayDate, clearInputs, and clearUpdateWarning', async () => {
+    for (const kind of [
+      'relayPair',
+      'holidayDate',
+      'holidayDateBetween',
+      'clearInputs',
+      'clearUpdateWarning',
+    ] as const) {
+      const session = await openMockSession(browser, portal.baseUrl);
+      try {
+        const realPage = session.getPage();
+        await realPage.evaluate(() => {
+          const wrap = document.createElement('div');
+          const active = document.createElement('input');
+          active.type = 'checkbox';
+          active.id = 'chkActive_01_1';
+          active.checked = false;
+          const inactive = document.createElement('input');
+          inactive.type = 'checkbox';
+          inactive.id = 'chkInactive_01_1';
+          inactive.checked = true;
+          const month = document.createElement('select');
+          month.id = 'ddlMonth_1';
+          for (const v of ['', '01', '12']) {
+            const opt = document.createElement('option');
+            opt.value = v;
+            opt.text = v;
+            month.append(opt);
+          }
+          month.value = '01';
+          const day = document.createElement('select');
+          day.id = 'ddlDay_1';
+          for (const v of ['', '01', '25']) {
+            const opt = document.createElement('option');
+            opt.value = v;
+            opt.text = v;
+            day.append(opt);
+          }
+          day.value = '01';
+          const search = document.createElement('input');
+          search.id = 'txtSearchA';
+          search.value = 'keep';
+          const warn = document.createElement('input');
+          warn.id = 'hdnUpdateWarning';
+          warn.value = 'y';
+
+          let events = 0;
+          let dayEvents = 0;
+          for (const el of [active, inactive, month, search]) {
+            el.addEventListener('input', () => {
+              events += 1;
+            });
+            el.addEventListener('change', () => {
+              events += 1;
+            });
+          }
+          day.addEventListener('change', () => {
+            dayEvents += 1;
+          });
+          wrap.append(active, inactive, month, day, search, warn);
+          document.body.append(wrap);
+          (
+            window as unknown as {
+              __jj2State: () => {
+                active: boolean;
+                inactive: boolean;
+                month: string;
+                day: string;
+                search: string;
+                warn: string;
+                events: number;
+                dayEvents: number;
+              };
+            }
+          ).__jj2State = () => ({
+            active: active.checked,
+            inactive: inactive.checked,
+            month: month.value,
+            day: day.value,
+            search: search.value,
+            warn: warn.value,
+            events,
+            dayEvents,
+          });
+        });
+
+        const realEvaluate = realPage.evaluate.bind(realPage);
+        if (kind === 'holidayDateBetween') {
+          await realPage.evaluate(() => {
+            const origNow = Date.now.bind(Date);
+            window.processMonth = () => {
+              Date.now = () => origNow() + 60_000;
+            };
+          });
+          await assert.rejects(
+            () =>
+              writeFormControl(
+                realPage,
+                { kind: 'holidayDate', seq: 1, month: '12', day: '25' },
+                { deadlineAt: Date.now() + 5_000, timeoutMs: 5_000, action: 'jj2 holiday between' },
+                'HolidaySchedule.aspx',
+              ),
+            DkCloudTimeoutError,
+            kind,
+          );
+          const state = await realPage.evaluate(() =>
+            (
+              window as unknown as {
+                __jj2State: () => {
+                  month: string;
+                  day: string;
+                  events: number;
+                  dayEvents: number;
+                };
+              }
+            ).__jj2State(),
+          );
+          assert.deepEqual(
+            {
+              month: state.month,
+              day: state.day,
+              events: state.events,
+              dayEvents: state.dayEvents,
+            },
+            { month: '12', day: '01', events: 1, dayEvents: 0 },
+            kind,
+          );
+          continue;
+        }
+
+        let delayNext = true;
+        const patchedPage = new Proxy(realPage, {
+          get(target, prop, receiver) {
+            if (prop === 'evaluate') {
+              return async (fn: unknown, arg?: unknown) => {
+                if (delayNext) {
+                  delayNext = false;
+                  await new Promise<void>((resolve) => setTimeout(resolve, 260));
+                }
+                return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+              };
+            }
+            const value: unknown = Reflect.get(target, prop, receiver);
+            if (typeof value === 'function') {
+              return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+            }
+            return value;
+          },
+        });
+
+        const budget = {
+          deadlineAt: Date.now() + 180,
+          timeoutMs: 2_000,
+          action: `jj2 ${kind}`,
+        };
+        await assert.rejects(
+          () =>
+            kind === 'relayPair'
+              ? writeFormControl(
+                  patchedPage,
+                  { kind: 'relayPair', relayCode: '01', active: true },
+                  budget,
+                )
+              : kind === 'holidayDate'
+                ? writeFormControl(
+                    patchedPage,
+                    { kind: 'holidayDate', seq: 1, month: '12', day: '25' },
+                    budget,
+                  )
+                : kind === 'clearInputs'
+                  ? writeFormControl(
+                      patchedPage,
+                      { kind: 'clearInputs', ids: ['txtSearchA'] },
+                      budget,
+                    )
+                  : clearUpdateWarning(patchedPage, budget),
+          DkCloudTimeoutError,
+          kind,
+        );
+        const state = await realPage.evaluate(() =>
+          (
+            window as unknown as {
+              __jj2State: () => {
+                active: boolean;
+                inactive: boolean;
+                month: string;
+                day: string;
+                search: string;
+                warn: string;
+                events: number;
+                dayEvents: number;
+              };
+            }
+          ).__jj2State(),
+        );
+        assert.deepEqual(
+          state,
+          {
+            active: false,
+            inactive: true,
+            month: '01',
+            day: '01',
+            search: 'keep',
+            warn: 'y',
+            events: 0,
+            dayEvents: 0,
+          },
+          kind,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
+  test('MM-2: page-reported timeout error marks page unusable after trigger starts', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await assert.rejects(
+        () =>
+          waitForAsyncPostBack(
+            page,
+            async () => {
+              await page.evaluate(() => {
+                (
+                  window as unknown as {
+                    __fireEndRequest: (err: string, delayMs?: number) => void;
+                  }
+                ).__fireEndRequest('Async postback timed out on server.', 5);
+              });
+            },
+            { timeoutMs: 2_000 },
+          ),
+        DkCloudTimeoutError,
+      );
+      assert.equal(isPageUnusable(page), true);
     } finally {
       await session.close();
     }

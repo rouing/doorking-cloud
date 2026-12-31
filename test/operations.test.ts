@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DkCloudBusyError,
   DkCloudConflictError,
+  DkCloudIncompleteReadError,
   DkCloudOperationError,
   DkCloudTimeoutError,
   DkCloudValidationError,
@@ -16,9 +17,21 @@ import {
   type OperationLeaseProvider,
   type SessionLease,
 } from '../src/sdk/operations.ts';
-import type { CloudStep, DkCloudCredentials, EntrySystem, GateBinding } from '../src/sdk/types.ts';
+import type { ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
+import type {
+  CloudStep,
+  DkCloudCredentials,
+  EntrySystem,
+  GateBinding,
+  PlannedOwnerBefore,
+} from '../src/sdk/types.ts';
 import { SessionPool, type ManagedSession, type PoolBrowser } from '../src/server/session-pool.ts';
 import { makeProjection } from './fixtures/projection.ts';
+
+const EMPTY_DIRECTORY_INDEX: ProjectionDirectoryIndex = {
+  resident: { byCode: new Map(), pageSize: 1 },
+  vendor: { byCode: new Map(), pageSize: 1 },
+};
 
 interface FakeSession {
   id: string;
@@ -58,9 +71,10 @@ function makeSteps(count = 2): CloudStep[] {
     stepId: `step-${idx + 1}`,
     kind: 'add_resident',
     data: { name: `Resident ${idx + 1}`, directoryCode: String(100 + idx) },
-    expectedBefore: null,
   }));
 }
+
+const NO_OWNERS: PlannedOwnerBefore[] = [];
 
 interface FakeLeaseRecord {
   id: number;
@@ -133,12 +147,31 @@ function createHarness(
       readCount += 1;
       const label = readCount % 2 === 1 ? 'preflight' : 'applied';
       events.push(`readProjection:${label}`);
-      return { projection: makeProjection(label), activeSendSlots: [] };
+      return {
+        projection: makeProjection(label),
+        activeSendSlots: [],
+        directoryIndex: EMPTY_DIRECTORY_INDEX,
+      };
     },
-    async runApplyStep(_session, _id, step, opts) {
-      events.push(`apply:${step.stepId}`);
-      opts.onDispatch();
-      return 'applied';
+    async readCardNotes(_session, _id, owners, _index, opts) {
+      events.push(`readCardNotes:${owners.map((o) => `${o.tab}:${o.directoryCode}`).join(',')}`);
+      opts.onProgress(owners.length);
+      return owners.map((o) => ({
+        tab: o.tab,
+        directoryCode: o.directoryCode,
+        cards: [{ device: '12345', notes: 'Gate card' }],
+      }));
+    },
+    async runApplyPlan(_session, _id, _owners, steps, opts) {
+      for (const step of steps) {
+        if (opts.signal?.aborted) {
+          throw new DkCloudBusyError('Apply aborted.');
+        }
+        await opts.onStepStart?.(step);
+        events.push(`apply:${step.stepId}`);
+        opts.onDispatch?.(step);
+        opts.onStepComplete?.(step, 'applied');
+      }
     },
     async runTransmit(_session, _id, mode, opts) {
       events.push(`transmit:before-trigger:${mode}`);
@@ -192,11 +225,22 @@ function createRealPoolFixture(options: {
       return [];
     },
     async readProjection() {
-      return { projection: makeProjection('p'), activeSendSlots: [] };
+      return {
+        projection: makeProjection('p'),
+        activeSendSlots: [],
+        directoryIndex: EMPTY_DIRECTORY_INDEX,
+      };
     },
-    async runApplyStep(_s, _id, _step, opts) {
-      opts.onDispatch();
-      return 'applied';
+    async readCardNotes(_s, _id, owners, _index, opts) {
+      opts.onProgress(owners.length);
+      return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+    },
+    async runApplyPlan(_s, _id, _owners, steps, opts) {
+      for (const step of steps) {
+        await opts.onStepStart?.(step);
+        opts.onDispatch?.(step);
+        opts.onStepComplete?.(step, 'applied');
+      }
     },
     async runTransmit(_s, _id, _mode, opts) {
       opts.onDispatch();
@@ -211,8 +255,13 @@ describe('OperationManager', () => {
     const deadline = Date.now() + 30_000;
     const settleDeadline = deadline + 900_000;
 
-    const p1 = await manager.startPreflight('op-1', CREDS, BINDING, deadline);
-    assert.deepEqual(p1, { operationId: 'op-1', phase: 'preflight' });
+    const p1 = await manager.startPreflight('op-1', CREDS, BINDING, 15_000, deadline);
+    assert.deepEqual(p1, {
+      operationId: 'op-1',
+      phase: 'preflight',
+      applyCompleted: false,
+      appliedSteps: [],
+    });
     await manager.waitForIdle();
 
     assert.equal(manager.getOperation('op-1').phase, 'preflight_ready');
@@ -227,8 +276,21 @@ describe('OperationManager', () => {
       (err: unknown) => err instanceof DkCloudOperationError && err.code === 'PROJECTION_NOT_READY',
     );
 
-    const a1 = manager.startApply('op-1', CREDS, BINDING, makeSteps(2), deadline);
-    assert.deepEqual(a1, { operationId: 'op-1', phase: 'applying' });
+    const a1 = manager.startApply(
+      'op-1',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      30_000,
+      settleDeadline,
+    );
+    assert.deepEqual(a1, {
+      operationId: 'op-1',
+      phase: 'applying',
+      applyCompleted: false,
+      appliedSteps: [],
+    });
     await manager.waitForIdle();
 
     const afterApply = manager.getOperation('op-1');
@@ -240,8 +302,25 @@ describe('OperationManager', () => {
       'applied',
     );
 
-    const t1 = manager.startTransmit('op-1', CREDS, BINDING, 'delta', deadline, settleDeadline);
-    assert.deepEqual(t1, { operationId: 'op-1', phase: 'transmitting' });
+    const t1 = manager.startTransmit(
+      'op-1',
+      CREDS,
+      BINDING,
+      'delta',
+      deadline,
+      settleDeadline,
+      settleDeadline,
+    );
+    assert.equal(t1.operationId, 'op-1');
+    assert.equal(t1.phase, 'transmitting');
+    assert.equal(t1.applyCompleted, true);
+    assert.deepEqual(
+      t1.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [
+        { stepId: 'step-1', status: 'applied' },
+        { stepId: 'step-2', status: 'applied' },
+      ],
+    );
     await manager.waitForIdle();
 
     const done = manager.getOperation('op-1');
@@ -278,7 +357,7 @@ describe('OperationManager', () => {
     const deadline = Date.now() + 30_000;
 
     await assert.rejects(
-      () => manager.startPreflight('op-busy', CREDS, BINDING, deadline),
+      () => manager.startPreflight('op-busy', CREDS, BINDING, 5_000, deadline),
       DkCloudBusyError,
     );
     assert.throws(
@@ -286,8 +365,8 @@ describe('OperationManager', () => {
       (err: unknown) => err instanceof DkCloudOperationError && err.code === 'OPERATION_NOT_FOUND',
     );
 
-    const first = manager.startPreflight('op-busy', CREDS, BINDING, deadline);
-    const second = manager.startPreflight('op-busy', CREDS, BINDING, deadline);
+    const first = manager.startPreflight('op-busy', CREDS, BINDING, 5_000, deadline);
+    const second = manager.startPreflight('op-busy', CREDS, BINDING, 5_000, deadline);
     gate.resolve();
     const [r1, r2] = await Promise.all([first, second]);
     assert.equal(r1.operationId, 'op-busy');
@@ -301,16 +380,33 @@ describe('OperationManager', () => {
     const { manager } = createHarness();
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-bind', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-bind', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
 
     assert.throws(
-      () => manager.startApply('op-bind', CREDS, SECOND_BINDING, makeSteps(1), deadline),
+      () =>
+        manager.startApply(
+          'op-bind',
+          CREDS,
+          SECOND_BINDING,
+          NO_OWNERS,
+          makeSteps(1),
+          30_000,
+          deadline + 60_000,
+        ),
       (err: unknown) => err instanceof DkCloudOperationError && err.code === 'BINDING_MISMATCH',
     );
     assert.equal(manager.getOperation('op-bind').phase, 'preflight_ready');
 
-    manager.startApply('op-bind', CREDS, BINDING, makeSteps(1), deadline);
+    manager.startApply(
+      'op-bind',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await manager.waitForIdle();
 
     assert.throws(
@@ -321,6 +417,7 @@ describe('OperationManager', () => {
           SECOND_BINDING,
           'delta',
           deadline,
+          deadline + 60_000,
           deadline + 60_000,
         ),
       (err: unknown) => err instanceof DkCloudOperationError && err.code === 'BINDING_MISMATCH',
@@ -333,17 +430,27 @@ describe('OperationManager', () => {
     const release = Promise.withResolvers<void>();
     const { manager, releaseCalls } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, _step, opts) {
-          opts.onDispatch();
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          const step = steps[0] as CloudStep;
+          await opts.onStepStart?.(step);
+          opts.onDispatch?.(step);
           throw new DkCloudTimeoutError('Postback timed out after dispatch.');
         },
       },
     });
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-indet-fail', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-indet-fail', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
-    manager.startApply('op-indet-fail', CREDS, BINDING, makeSteps(1), deadline);
+    manager.startApply(
+      'op-indet-fail',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await manager.waitForIdle();
 
     const failed = manager.getOperation('op-indet-fail');
@@ -351,21 +458,32 @@ describe('OperationManager', () => {
     assert.equal(failed.error?.code, 'CLOUD_PARTIAL_APPLY');
     assert.equal(failed.appliedSteps.length, 1);
     assert.equal(failed.appliedSteps[0]?.status, 'indeterminate');
+    assert.equal(failed.grantUntil, null);
     assert.equal(releaseCalls.at(-1)?.disposition, 'discard');
 
     const { manager: cancelMgr } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, _step, opts) {
-          opts.onDispatch();
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          const step = steps[0] as CloudStep;
+          await opts.onStepStart?.(step);
+          opts.onDispatch?.(step);
           started.resolve();
           await release.promise;
           throw new DkCloudTimeoutError('Timed out during cancel.');
         },
       },
     });
-    await cancelMgr.startPreflight('op-indet-cancel', CREDS, BINDING, deadline);
+    await cancelMgr.startPreflight('op-indet-cancel', CREDS, BINDING, 5_000, deadline);
     await cancelMgr.waitForIdle();
-    cancelMgr.startApply('op-indet-cancel', CREDS, BINDING, makeSteps(1), deadline);
+    cancelMgr.startApply(
+      'op-indet-cancel',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await started.promise;
 
     const cancelPromise = cancelMgr.cancelOperation('op-indet-cancel');
@@ -377,16 +495,26 @@ describe('OperationManager', () => {
 
     const { manager: multiMgr } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, _step, opts) {
-          opts.onDispatch();
-          opts.onDispatch();
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          const step = steps[0] as CloudStep;
+          await opts.onStepStart?.(step);
+          opts.onDispatch?.(step);
+          opts.onDispatch?.(step);
           throw new DkCloudTimeoutError('Second click blocked after first fired.');
         },
       },
     });
-    await multiMgr.startPreflight('op-multi', CREDS, BINDING, deadline);
+    await multiMgr.startPreflight('op-multi', CREDS, BINDING, 5_000, deadline);
     await multiMgr.waitForIdle();
-    multiMgr.startApply('op-multi', CREDS, BINDING, makeSteps(1), deadline);
+    multiMgr.startApply(
+      'op-multi',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await multiMgr.waitForIdle();
     assert.equal(multiMgr.getOperation('op-multi').error?.code, 'CLOUD_PARTIAL_APPLY');
     assert.equal(multiMgr.getOperation('op-multi').appliedSteps[0]?.status, 'indeterminate');
@@ -395,21 +523,33 @@ describe('OperationManager', () => {
   it('W-1: routes skipped steps to progress only so skip-then-conflict yields CLOUD_STATE_CONFLICT', async () => {
     const { manager } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, step) {
-          if (step.stepId === 'step-1') {
-            return 'skipped_idempotent';
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            await opts.onStepStart?.(step);
+            if (step.stepId === 'step-1') {
+              opts.onStepComplete?.(step, 'skipped_idempotent');
+              continue;
+            }
+            throw new DkCloudConflictError('Row drifted.', {
+              conflicts: [{ kind: 'resident', directoryCode: '101', fields: ['name'] }],
+            });
           }
-          throw new DkCloudConflictError('Row drifted.', {
-            conflicts: [{ kind: 'resident', directoryCode: '101', fields: ['name'] }],
-          });
         },
       },
     });
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-skip-conflict', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-skip-conflict', CREDS, BINDING, 15_000, deadline);
     await manager.waitForIdle();
-    manager.startApply('op-skip-conflict', CREDS, BINDING, makeSteps(2), deadline);
+    manager.startApply(
+      'op-skip-conflict',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      30_000,
+      deadline + 60_000,
+    );
     await manager.waitForIdle();
 
     const state = manager.getOperation('op-skip-conflict');
@@ -421,19 +561,28 @@ describe('OperationManager', () => {
   });
 
   it('enforces per-(operationId, command) idempotency excluding credentials, deadlineAt, and settleDeadlineAt', async () => {
+    const clock = Date.parse('2026-12-30T00:00:00.000Z');
     let preflightCalls = 0;
     let applyCalls = 0;
     let transmitCalls = 0;
     const { manager } = createHarness({
+      now: () => clock,
       backendOverrides: {
         async readProjection() {
           preflightCalls += 1;
-          return { projection: makeProjection('p'), activeSendSlots: [] };
+          return {
+            projection: makeProjection('p'),
+            activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
+          };
         },
-        async runApplyStep(_s, _id, _step, opts) {
-          applyCalls += 1;
-          opts.onDispatch();
-          return 'applied';
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            applyCalls += 1;
+            await opts.onStepStart?.(step);
+            opts.onDispatch?.(step);
+            opts.onStepComplete?.(step, 'applied');
+          }
         },
         async runTransmit(_s, _id, _mode, opts) {
           transmitCalls += 1;
@@ -443,58 +592,96 @@ describe('OperationManager', () => {
       },
     });
 
-    const d1 = Date.now() + 10_000;
-    const d2 = Date.now() + 99_000;
+    const d1 = clock + 10_000;
+    const d2 = clock + 99_000;
     const altCreds = { username: 'other-user', password: 'other-password' };
     const steps = makeSteps(1);
 
-    await manager.startPreflight('op-idem', CREDS, BINDING, d1);
+    await manager.startPreflight('op-idem', CREDS, BINDING, 10_000, d1);
     await manager.waitForIdle();
 
-    const preflightRepeat = await manager.startPreflight('op-idem', altCreds, BINDING, d2);
-    assert.deepEqual(preflightRepeat, { operationId: 'op-idem', phase: 'preflight_ready' });
+    const preflightRepeat = await manager.startPreflight('op-idem', altCreds, BINDING, 50_000, d2);
+    assert.deepEqual(preflightRepeat, {
+      operationId: 'op-idem',
+      phase: 'preflight_ready',
+      applyCompleted: false,
+      appliedSteps: [],
+    });
     assert.equal(preflightCalls, 1);
 
     await assert.rejects(
-      () => manager.startPreflight('op-idem', CREDS, { ...BINDING, entrySystemId: '99999' }, d1),
+      () =>
+        manager.startPreflight(
+          'op-idem',
+          CREDS,
+          { ...BINDING, entrySystemId: '99999' },
+          10_000,
+          d1,
+        ),
       (err: unknown) =>
         err instanceof DkCloudOperationError && err.code === 'OPERATION_PAYLOAD_MISMATCH',
     );
 
-    manager.startApply('op-idem', CREDS, BINDING, steps, d1);
+    manager.startApply('op-idem', CREDS, BINDING, NO_OWNERS, steps, 10_000, d1 + 60_000);
     await manager.waitForIdle();
 
-    assert.deepEqual(await manager.startPreflight('op-idem', altCreds, BINDING, d2), {
-      operationId: 'op-idem',
-      phase: 'applied',
-    });
-    assert.deepEqual(manager.startApply('op-idem', altCreds, BINDING, steps, d2), {
-      operationId: 'op-idem',
-      phase: 'applied',
-    });
+    const preflightApplied = await manager.startPreflight('op-idem', altCreds, BINDING, 50_000, d2);
+    assert.equal(preflightApplied.operationId, 'op-idem');
+    assert.equal(preflightApplied.phase, 'applied');
+    assert.equal(preflightApplied.applyCompleted, true);
+    assert.deepEqual(
+      preflightApplied.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [{ stepId: 'step-1', status: 'applied' }],
+    );
+    const applyRepeat = manager.startApply(
+      'op-idem',
+      altCreds,
+      BINDING,
+      NO_OWNERS,
+      steps,
+      99_000,
+      d2 + 60_000,
+    );
+    assert.equal(applyRepeat.operationId, 'op-idem');
+    assert.equal(applyRepeat.phase, 'applied');
+    assert.equal(applyRepeat.applyCompleted, true);
+    assert.deepEqual(
+      applyRepeat.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [{ stepId: 'step-1', status: 'applied' }],
+    );
     assert.equal(applyCalls, 1);
     assert.equal(preflightCalls, 2);
 
     assert.throws(
-      () => manager.startApply('op-idem', CREDS, BINDING, makeSteps(2), d1),
+      () =>
+        manager.startApply('op-idem', CREDS, BINDING, NO_OWNERS, makeSteps(2), 10_000, d1 + 60_000),
       (err: unknown) =>
         err instanceof DkCloudOperationError && err.code === 'OPERATION_PAYLOAD_MISMATCH',
     );
 
-    manager.startTransmit('op-idem', CREDS, BINDING, 'delta', d1, d1 + 60_000);
+    manager.startTransmit('op-idem', CREDS, BINDING, 'delta', d1, d1 + 60_000, d1 + 60_000);
     await manager.waitForIdle();
 
+    const transmitRepeat = manager.startTransmit(
+      'op-idem',
+      altCreds,
+      BINDING,
+      'delta',
+      d2,
+      d2 + 120_000,
+      d2 + 120_000,
+    );
+    assert.equal(transmitRepeat.operationId, 'op-idem');
+    assert.equal(transmitRepeat.phase, 'transmit_complete');
+    assert.equal(transmitRepeat.applyCompleted, true);
     assert.deepEqual(
-      manager.startTransmit('op-idem', altCreds, BINDING, 'delta', d2, d2 + 120_000),
-      {
-        operationId: 'op-idem',
-        phase: 'transmit_complete',
-      },
+      transmitRepeat.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [{ stepId: 'step-1', status: 'applied' }],
     );
     assert.equal(transmitCalls, 1);
 
     assert.throws(
-      () => manager.startTransmit('op-idem', CREDS, BINDING, 'full', d1, d1 + 60_000),
+      () => manager.startTransmit('op-idem', CREDS, BINDING, 'full', d1, d1 + 60_000, d1 + 60_000),
       (err: unknown) =>
         err instanceof DkCloudOperationError && err.code === 'OPERATION_PAYLOAD_MISMATCH',
     );
@@ -512,11 +699,19 @@ describe('OperationManager', () => {
       },
     });
     const d = Date.now() + 30_000;
-    await prepFailMgr.startPreflight('op-prep-fail', CREDS, BINDING, d);
+    await prepFailMgr.startPreflight('op-prep-fail', CREDS, BINDING, 5_000, d);
     await prepFailMgr.waitForIdle();
-    prepFailMgr.startApply('op-prep-fail', CREDS, BINDING, makeSteps(1), d);
+    prepFailMgr.startApply(
+      'op-prep-fail',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      d + 60_000,
+    );
     await prepFailMgr.waitForIdle();
-    prepFailMgr.startTransmit('op-prep-fail', CREDS, BINDING, 'delta', d, d + 60_000);
+    prepFailMgr.startTransmit('op-prep-fail', CREDS, BINDING, 'delta', d, d + 60_000, d + 60_000);
     await prepFailMgr.waitForIdle();
     assert.equal(prepFailMgr.getOperation('op-prep-fail').sendTriggered, false);
 
@@ -532,11 +727,11 @@ describe('OperationManager', () => {
         },
       },
     });
-    await settleMgr.startPreflight('op-settle', CREDS, BINDING, 2_000);
+    await settleMgr.startPreflight('op-settle', CREDS, BINDING, 1_000, 2_000);
     await settleMgr.waitForIdle();
-    settleMgr.startApply('op-settle', CREDS, BINDING, makeSteps(1), 2_000);
+    settleMgr.startApply('op-settle', CREDS, BINDING, NO_OWNERS, makeSteps(1), 1_000, 5_000);
     await settleMgr.waitForIdle();
-    settleMgr.startTransmit('op-settle', CREDS, BINDING, 'delta', 2_000, 900_000);
+    settleMgr.startTransmit('op-settle', CREDS, BINDING, 'delta', 2_000, 900_000, 900_000);
     await settleMgr.waitForIdle();
 
     assert.equal(seenSettle, 900_000);
@@ -552,9 +747,17 @@ describe('OperationManager', () => {
       },
     });
     const deadline = Date.now() + 30_000;
-    await manager.startPreflight('op-sched', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-sched', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
-    manager.startApply('op-sched', CREDS, BINDING, makeSteps(1), deadline);
+    manager.startApply(
+      'op-sched',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await manager.waitForIdle();
 
     const schedState = manager.getOperation('op-sched');
@@ -570,7 +773,7 @@ describe('OperationManager', () => {
       retentionMs: 1_000,
     });
 
-    await manager.startPreflight('op-abandon-pre', CREDS, BINDING, 2_000);
+    await manager.startPreflight('op-abandon-pre', CREDS, BINDING, 1_000, 2_000);
     await manager.waitForIdle();
     assert.equal(activeLeases.size, 1);
 
@@ -587,9 +790,9 @@ describe('OperationManager', () => {
       (err: unknown) => err instanceof DkCloudOperationError && err.code === 'OPERATION_NOT_FOUND',
     );
 
-    await manager.startPreflight('op-abandon-app', CREDS, BINDING, 4_000);
+    await manager.startPreflight('op-abandon-app', CREDS, BINDING, 1_000, 4_000);
     await manager.waitForIdle();
-    manager.startApply('op-abandon-app', CREDS, BINDING, makeSteps(1), 5_000);
+    manager.startApply('op-abandon-app', CREDS, BINDING, NO_OWNERS, makeSteps(1), 2_000, 5_000);
     await manager.waitForIdle();
     assert.equal(manager.getOperation('op-abandon-app').phase, 'applied');
 
@@ -599,6 +802,7 @@ describe('OperationManager', () => {
     const appState = manager.getOperation('op-abandon-app');
     assert.equal(appState.phase, 'failed');
     assert.equal(appState.error?.code, 'CLOUD_PARTIAL_APPLY');
+    assert.equal(appState.grantUntil, null);
     assert.equal(activeLeases.size, 0);
     assert.deepEqual(releaseCalls.at(-1), { id: 2, disposition: 'reuse' });
   });
@@ -612,7 +816,7 @@ describe('OperationManager', () => {
     });
 
     const deadline = Date.now() + 50;
-    await manager.startPreflight('op-real-expiry', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-real-expiry', CREDS, BINDING, 10, deadline);
     await manager.waitForIdle();
     assert.equal(activeLeases.size, 1);
 
@@ -636,7 +840,7 @@ describe('OperationManager', () => {
     try {
       const { manager, activeLeases, releaseCalls } = createHarness();
       const farFuture = Date.now() + 30 * 86_400_000;
-      await manager.startPreflight('op-far', CREDS, BINDING, farFuture);
+      await manager.startPreflight('op-far', CREDS, BINDING, 30_000, farFuture);
       await manager.waitForIdle();
 
       await delay(50);
@@ -663,29 +867,35 @@ describe('OperationManager', () => {
     const deadline = Date.now() + 5_000;
 
     // Hold the account lock with op-1.
-    await manager.startPreflight('op-1', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-1', CREDS, BINDING, 1_000, deadline);
     await manager.waitForIdle();
     assert.equal(getLoginCalls(), 1);
 
     // op-2 waits in admission behind op-1.
-    const op2Post = manager.startPreflight('op-2', CREDS, BINDING, deadline);
+    const op2Post = manager.startPreflight('op-2', CREDS, BINDING, 1_000, deadline);
     await delay(10);
 
     const cancelRes = await manager.cancelOperation('op-2');
     assert.deepEqual(cancelRes, {
       operationId: 'op-2',
       phase: 'cancelled',
+      applyCompleted: false,
       appliedSteps: [],
     });
 
     const postRes = await op2Post;
-    assert.deepEqual(postRes, { operationId: 'op-2', phase: 'cancelled' });
+    assert.deepEqual(postRes, {
+      operationId: 'op-2',
+      phase: 'cancelled',
+      applyCompleted: false,
+      appliedSteps: [],
+    });
     assert.equal(manager.getOperation('op-2').phase, 'cancelled');
     assert.equal(getLoginCalls(), 1);
 
     // Releasing op-1 frees the account immediately for op-3 without hanging.
     await manager.cancelOperation('op-1');
-    const op3 = await manager.startPreflight('op-3', CREDS, BINDING, deadline);
+    const op3 = await manager.startPreflight('op-3', CREDS, BINDING, 1_000, deadline);
     assert.equal(op3.phase, 'preflight');
     await manager.waitForIdle();
     assert.equal(manager.getOperation('op-3').phase, 'preflight_ready');
@@ -700,8 +910,10 @@ describe('OperationManager', () => {
     const releaseStep = Promise.withResolvers<void>();
     const { manager, releaseCalls } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, _step, opts) {
-          opts.onDispatch();
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          const step = steps[0] as CloudStep;
+          await opts.onStepStart?.(step);
+          opts.onDispatch?.(step);
           stepStarted.resolve();
           await releaseStep.promise;
           throw new DkCloudTimeoutError('Step failed after dispatch.');
@@ -710,9 +922,17 @@ describe('OperationManager', () => {
     });
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-race-fail', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-race-fail', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
-    manager.startApply('op-race-fail', CREDS, BINDING, makeSteps(2), deadline);
+    manager.startApply(
+      'op-race-fail',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      30_000,
+      deadline + 60_000,
+    );
     await stepStarted.promise;
 
     const cancelPromise = manager.cancelOperation('op-race-fail');
@@ -737,7 +957,7 @@ describe('OperationManager', () => {
     });
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-failed', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-failed', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
 
     const before = manager.getOperation('op-failed');
@@ -780,11 +1000,11 @@ describe('OperationManager', () => {
     });
     const deadline = Date.now() + 5_000;
 
-    await manager.startPreflight('op-holder', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-holder', CREDS, BINDING, 1_000, deadline);
     await manager.waitForIdle();
 
     const queuedPost = manager
-      .startPreflight('op-queued', CREDS, BINDING, deadline)
+      .startPreflight('op-queued', CREDS, BINDING, 1_000, deadline)
       .catch((err) => {
         events.push('queued:rejected');
         throw err;
@@ -821,15 +1041,31 @@ describe('OperationManager', () => {
     });
     const deadline = Date.now() + 30_000;
 
-    await manager.startPreflight('op-wait-lease', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-wait-lease', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
     assert.equal(activeLeases.size, 1);
 
-    await manager.startPreflight('op-polling', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-polling', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
-    manager.startApply('op-polling', CREDS, BINDING, makeSteps(1), deadline);
+    manager.startApply(
+      'op-polling',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await manager.waitForIdle();
-    manager.startTransmit('op-polling', CREDS, BINDING, 'full', deadline, deadline + 900_000);
+    manager.startTransmit(
+      'op-polling',
+      CREDS,
+      BINDING,
+      'full',
+      deadline,
+      deadline + 900_000,
+      deadline + 900_000,
+    );
     await pollingStarted.promise;
 
     await manager.shutdown();
@@ -837,24 +1073,28 @@ describe('OperationManager', () => {
     assert.equal(activeLeases.size, 0);
     assert.equal(manager.getOperation('op-polling').sendTriggered, true);
     await assert.rejects(
-      () => manager.startPreflight('op-after', CREDS, BINDING, deadline),
+      () => manager.startPreflight('op-after', CREDS, BINDING, 5_000, deadline),
       DkCloudBusyError,
     );
   });
 
-  it('starts no portal write or #btnOK trigger after deadlineAt', async () => {
+  it('starts no portal write or #btnOK trigger after grantUntil (BB-1)', async () => {
     let clock = 1_000;
     let applyStepCount = 0;
     let transmitCalled = false;
 
-    const { manager } = createHarness({
+    const { manager, releaseCalls } = createHarness({
       now: () => clock,
       backendOverrides: {
-        async runApplyStep(_s, _id, _step, opts) {
-          applyStepCount += 1;
-          opts.onDispatch();
-          clock = 5_000;
-          return 'applied';
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            await opts.onStepStart?.(step);
+            applyStepCount += 1;
+            opts.onDispatch?.(step);
+            // Jump clock past grantUntil without any api lease renewal.
+            clock = 5_000;
+            opts.onStepComplete?.(step, 'applied');
+          }
         },
         async runTransmit() {
           transmitCalled = true;
@@ -862,16 +1102,19 @@ describe('OperationManager', () => {
       },
     });
 
-    await manager.startPreflight('op-deadline-apply', CREDS, BINDING, 2_000);
+    await manager.startPreflight('op-deadline-apply', CREDS, BINDING, 1_000, 2_000);
     await manager.waitForIdle();
-    manager.startApply('op-deadline-apply', CREDS, BINDING, makeSteps(2), 2_000);
+    manager.startApply('op-deadline-apply', CREDS, BINDING, NO_OWNERS, makeSteps(2), 1_000, 4_000);
     await manager.waitForIdle();
 
+    // BB-1: sidecar never self-extends past grantUntil (4_000), so step 2 never starts.
     assert.equal(applyStepCount, 1);
     const applyState = manager.getOperation('op-deadline-apply');
     assert.equal(applyState.phase, 'failed');
     assert.equal(applyState.error?.code, 'CLOUD_PARTIAL_APPLY');
     assert.equal(applyState.appliedSteps.length, 1);
+    assert.equal(applyState.grantUntil, null);
+    assert.equal(releaseCalls.at(-1)?.disposition, 'discard');
 
     clock = 1_000;
     const { manager: txManager } = createHarness({
@@ -882,12 +1125,12 @@ describe('OperationManager', () => {
         },
       },
     });
-    await txManager.startPreflight('op-tx', CREDS, BINDING, 5_000);
+    await txManager.startPreflight('op-tx', CREDS, BINDING, 4_000, 5_000);
     await txManager.waitForIdle();
-    txManager.startApply('op-tx', CREDS, BINDING, makeSteps(1), 5_000);
+    txManager.startApply('op-tx', CREDS, BINDING, NO_OWNERS, makeSteps(1), 4_000, 10_000);
     await txManager.waitForIdle();
     clock = 3_000;
-    txManager.startTransmit('op-tx', CREDS, BINDING, 'delta', 2_000, 900_000);
+    txManager.startTransmit('op-tx', CREDS, BINDING, 'delta', 2_000, 900_000, 900_000);
     await txManager.waitForIdle();
 
     const txState = txManager.getOperation('op-tx');
@@ -928,13 +1171,14 @@ describe('OperationManager', () => {
           return {
             projection: makeProjection(`p-${readCount}`),
             activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
           };
         },
       },
     });
 
     try {
-      await manager.startPreflight('op-y1-pre', CREDS, BINDING, Date.now() + 40);
+      await manager.startPreflight('op-y1-pre', CREDS, BINDING, 20, Date.now() + 40);
 
       // No getOperation / getProjection call — wait purely on real timers for lease release.
       const disposition = await Promise.race([
@@ -943,15 +1187,21 @@ describe('OperationManager', () => {
           throw new Error('Preflight lease leaked after read finished past deadline.');
         }),
       ]);
-      assert.equal(disposition, 'reuse');
+      assert.equal(disposition, 'discard');
 
       const second = await manager.startPreflight(
         'op-y1-pre-next',
         CREDS,
         BINDING,
+        1_000,
         Date.now() + 5_000,
       );
-      assert.deepEqual(second, { operationId: 'op-y1-pre-next', phase: 'preflight' });
+      assert.deepEqual(second, {
+        operationId: 'op-y1-pre-next',
+        phase: 'preflight',
+        applyCompleted: false,
+        appliedSteps: [],
+      });
       await manager.waitForIdle();
     } finally {
       await manager.shutdown();
@@ -991,16 +1241,16 @@ describe('OperationManager', () => {
           return {
             projection: makeProjection(`p-${readCount}`),
             activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
           };
         },
       },
     });
 
     try {
-      // Longer preflight deadline than apply deadline also proves current phase deadline is used.
-      await manager.startPreflight('op-y1-app', CREDS, BINDING, Date.now() + 5_000);
+      await manager.startPreflight('op-y1-app', CREDS, BINDING, 40, Date.now() + 60);
       await manager.waitForIdle();
-      manager.startApply('op-y1-app', CREDS, BINDING, makeSteps(1), Date.now() + 40);
+      manager.startApply('op-y1-app', CREDS, BINDING, NO_OWNERS, makeSteps(1), 40, Date.now() + 60);
 
       // No getOperation / getProjection call — wait purely on real timers for lease release.
       const disposition = await Promise.race([
@@ -1009,15 +1259,21 @@ describe('OperationManager', () => {
           throw new Error('Post-apply lease leaked after read finished past deadline.');
         }),
       ]);
-      assert.equal(disposition, 'reuse');
+      assert.equal(disposition, 'discard');
 
       const second = await manager.startPreflight(
         'op-y1-app-next',
         CREDS,
         BINDING,
+        1_000,
         Date.now() + 5_000,
       );
-      assert.deepEqual(second, { operationId: 'op-y1-app-next', phase: 'preflight' });
+      assert.deepEqual(second, {
+        operationId: 'op-y1-app-next',
+        phase: 'preflight',
+        applyCompleted: false,
+        appliedSteps: [],
+      });
       await manager.waitForIdle();
     } finally {
       await manager.shutdown();
@@ -1062,28 +1318,52 @@ describe('OperationManager', () => {
     const deadline = Date.now() + 30_000;
 
     try {
-      await manager.startPreflight('op-y12-apply', CREDS, BINDING, deadline);
+      await manager.startPreflight('op-y12-apply', CREDS, BINDING, 5_000, deadline);
       await manager.waitForIdle();
       assert.equal(manager.getOperation('op-y12-apply').phase, 'preflight_ready');
 
       disconnect();
 
-      manager.startApply('op-y12-apply', CREDS, BINDING, makeSteps(1), deadline);
+      manager.startApply(
+        'op-y12-apply',
+        CREDS,
+        BINDING,
+        NO_OWNERS,
+        makeSteps(1),
+        30_000,
+        deadline + 60_000,
+      );
       await manager.waitForIdle();
       const applyState = manager.getOperation('op-y12-apply');
       assert.equal(applyState.phase, 'failed');
       assert.equal(applyState.error?.code, 'SESSION_EXPIRED');
 
       browserState.connected = true;
-      await manager.startPreflight('op-y12-tx', CREDS, BINDING, deadline);
+      await manager.startPreflight('op-y12-tx', CREDS, BINDING, 5_000, deadline);
       await manager.waitForIdle();
-      manager.startApply('op-y12-tx', CREDS, BINDING, makeSteps(1), deadline);
+      manager.startApply(
+        'op-y12-tx',
+        CREDS,
+        BINDING,
+        NO_OWNERS,
+        makeSteps(1),
+        30_000,
+        deadline + 60_000,
+      );
       await manager.waitForIdle();
       assert.equal(manager.getOperation('op-y12-tx').phase, 'applied');
 
       disconnect();
 
-      manager.startTransmit('op-y12-tx', CREDS, BINDING, 'delta', deadline, deadline + 60_000);
+      manager.startTransmit(
+        'op-y12-tx',
+        CREDS,
+        BINDING,
+        'delta',
+        deadline,
+        deadline + 60_000,
+        deadline + 60_000,
+      );
       await manager.waitForIdle();
       const txState = manager.getOperation('op-y12-tx');
       assert.equal(txState.phase, 'failed');
@@ -1102,24 +1382,38 @@ describe('OperationManager', () => {
 
     const { manager, activeLeases } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, step, opts) {
-          events.push(`start:${step.stepId}`);
-          opts.onDispatch();
-          if (step.stepId === 'step-1') {
-            stepStarted.resolve();
-            await releaseStep.promise;
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            if (opts.signal?.aborted) {
+              break;
+            }
+            await opts.onStepStart?.(step);
+            events.push(`start:${step.stepId}`);
+            opts.onDispatch?.(step);
+            if (step.stepId === 'step-1') {
+              stepStarted.resolve();
+              await releaseStep.promise;
+            }
+            events.push(`end:${step.stepId}`);
+            opts.onStepComplete?.(step, 'applied');
           }
-          events.push(`end:${step.stepId}`);
-          return 'applied';
         },
       },
     });
 
     const deadline = Date.now() + 30_000;
-    await manager.startPreflight('op-cancel', CREDS, BINDING, deadline);
+    await manager.startPreflight('op-cancel', CREDS, BINDING, 5_000, deadline);
     await manager.waitForIdle();
 
-    manager.startApply('op-cancel', CREDS, BINDING, makeSteps(2), deadline);
+    manager.startApply(
+      'op-cancel',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      30_000,
+      deadline + 60_000,
+    );
     await stepStarted.promise;
 
     let cancelResolved = false;
@@ -1154,11 +1448,27 @@ describe('OperationManager', () => {
         },
       },
     });
-    await txManager.startPreflight('op-no-cancel', CREDS, BINDING, deadline);
+    await txManager.startPreflight('op-no-cancel', CREDS, BINDING, 5_000, deadline);
     await txManager.waitForIdle();
-    txManager.startApply('op-no-cancel', CREDS, BINDING, makeSteps(1), deadline);
+    txManager.startApply(
+      'op-no-cancel',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      30_000,
+      deadline + 60_000,
+    );
     await txManager.waitForIdle();
-    txManager.startTransmit('op-no-cancel', CREDS, BINDING, 'full', deadline, deadline + 60_000);
+    txManager.startTransmit(
+      'op-no-cancel',
+      CREDS,
+      BINDING,
+      'full',
+      deadline,
+      deadline + 60_000,
+      deadline + 60_000,
+    );
     await txStarted.promise;
 
     await assert.rejects(
@@ -1191,39 +1501,1191 @@ describe('OperationManager', () => {
       },
     });
     const preDeadline = Date.now() + 30_000;
-    const applyDeadline = preDeadline + 5_000;
-    await manager.startPreflight('op-d2', CREDS, BINDING, preDeadline);
+    await manager.startPreflight('op-d2', CREDS, BINDING, 5_000, preDeadline);
     await manager.waitForIdle();
-    manager.startApply('op-d2', CREDS, BINDING, makeSteps(1), applyDeadline);
+    const beforeApply = Date.now();
+    manager.startApply(
+      'op-d2',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      5_000,
+      preDeadline + 60_000,
+    );
     await manager.waitForIdle();
-    assert.deepEqual(seenDeadlines, [
-      { fn: 'verifyBinding', deadlineAt: applyDeadline },
-      { fn: 'checkActiveSendSlots', deadlineAt: applyDeadline },
-    ]);
+    assert.equal(seenDeadlines.length, 2);
+    assert.equal(seenDeadlines[0]?.fn, 'verifyBinding');
+    assert.equal(seenDeadlines[1]?.fn, 'checkActiveSendSlots');
+    assert.ok((seenDeadlines[0]?.deadlineAt ?? 0) >= beforeApply + 5_000);
+    assert.equal(seenDeadlines[0]?.deadlineAt, seenDeadlines[1]?.deadlineAt);
   });
 
   it('F-3: CLOUD_PARTIAL_APPLY preserves original error code in details.reason', async () => {
     const { manager } = createHarness({
       backendOverrides: {
-        async runApplyStep(_s, _id, step, opts) {
-          opts?.onDispatch?.();
-          if (step.stepId === 'step-2') {
-            throw new DkCloudValidationError('Field rejected by portal.');
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            await opts.onStepStart?.(step);
+            opts.onDispatch?.(step);
+            if (step.stepId === 'step-2') {
+              throw new DkCloudValidationError('Field rejected by portal.');
+            }
+            opts.onStepComplete?.(step, 'applied');
           }
-          return 'applied';
         },
       },
     });
     const preDeadline = Date.now() + 30_000;
-    const applyDeadline = preDeadline + 5_000;
-    await manager.startPreflight('op-f3', CREDS, BINDING, preDeadline);
+    await manager.startPreflight('op-f3', CREDS, BINDING, 5_000, preDeadline);
     await manager.waitForIdle();
-    manager.startApply('op-f3', CREDS, BINDING, makeSteps(2), applyDeadline);
+    manager.startApply(
+      'op-f3',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      5_000,
+      preDeadline + 60_000,
+    );
     await manager.waitForIdle();
 
     const op = manager.getOperation('op-f3');
     assert.equal(op.phase, 'failed');
     assert.equal(op.error?.code, 'CLOUD_PARTIAL_APPLY');
     assert.equal(op.error?.details?.reason, 'CLOUD_VALIDATION_ERROR');
+  });
+
+  it('Z-1: async card-notes supports idempotency, replacement after done/failed, busy guards, and preserves phase/evidence on failure', async () => {
+    let nowMs = 10_000;
+    const readGate = Promise.withResolvers<void>();
+    const readStarted = Promise.withResolvers<void>();
+    let failNextRead: Error | null = null;
+    let blockNextRead = false;
+    let backendCalls = 0;
+
+    const { manager } = createHarness({
+      now: () => nowMs,
+      backendOverrides: {
+        async readCardNotes(_session, _id, owners, _index, opts) {
+          backendCalls += 1;
+          assert.equal(opts.deadlineAt > nowMs, true);
+          if (blockNextRead) {
+            blockNextRead = false;
+            readStarted.resolve();
+            await readGate.promise;
+          }
+          if (failNextRead !== null) {
+            const err = failNextRead;
+            failNextRead = null;
+            throw err;
+          }
+          const out = owners.map((o) => ({
+            tab: o.tab,
+            directoryCode: o.directoryCode,
+            cards: [{ device: '12345', notes: 'Gate card' }],
+          }));
+          opts.onProgress(out.length);
+          return out;
+        },
+      },
+    });
+
+    await manager.startPreflight('op-cn', CREDS, BINDING, 1_000, nowMs + 1_000);
+    await manager.waitForIdle();
+
+    // GET before any POST throws PROJECTION_NOT_READY.
+    assert.throws(
+      () => manager.getCardNotes('op-cn'),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'PROJECTION_NOT_READY',
+    );
+
+    // Start in preflight_ready, verify running state hides owners/error, busy on different owners/apply.
+    blockNextRead = true;
+    const accepted = manager.startCardNotes(
+      'op-cn',
+      [{ tab: 'resident', directoryCode: '101' }],
+      2_000,
+      nowMs + 2_000,
+    );
+    assert.deepEqual(accepted, {
+      operationId: 'op-cn',
+      phase: 'preflight_ready',
+      applyCompleted: false,
+      appliedSteps: [],
+    });
+    await readStarted.promise;
+
+    const running = manager.getCardNotes('op-cn');
+    assert.deepEqual(running, {
+      operationId: 'op-cn',
+      phase: 'preflight_ready',
+      applyCompleted: false,
+      appliedSteps: [],
+      status: 'running',
+      completed: 0,
+      total: 1,
+      grantUntil: 12_000,
+    });
+    assert.equal('owners' in running, false);
+    assert.equal('error' in running, false);
+
+    // Same owners while running is idempotent (no second backend call).
+    assert.deepEqual(
+      manager.startCardNotes(
+        'op-cn',
+        [{ tab: 'resident', directoryCode: '101' }],
+        2_000,
+        nowMs + 2_000,
+      ),
+      {
+        operationId: 'op-cn',
+        phase: 'preflight_ready',
+        applyCompleted: false,
+        appliedSteps: [],
+      },
+    );
+    // Different owners or apply while running gets SIDECAR_BUSY.
+    assert.throws(
+      () =>
+        manager.startCardNotes(
+          'op-cn',
+          [{ tab: 'vendor', directoryCode: '900' }],
+          2_000,
+          nowMs + 2_000,
+        ),
+      DkCloudBusyError,
+    );
+    assert.throws(
+      () => manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 2_000, nowMs + 2_000),
+      DkCloudBusyError,
+    );
+
+    readGate.resolve();
+    await manager.waitForIdle();
+
+    const done = manager.getCardNotes('op-cn');
+    assert.deepEqual(done, {
+      operationId: 'op-cn',
+      phase: 'preflight_ready',
+      applyCompleted: false,
+      appliedSteps: [],
+      status: 'done',
+      completed: 1,
+      total: 1,
+      grantUntil: 12_000,
+      owners: [
+        { tab: 'resident', directoryCode: '101', cards: [{ device: '12345', notes: 'Gate card' }] },
+      ],
+    });
+    assert.equal(backendCalls, 1);
+    assert.equal(manager.getOperation('op-cn').phase, 'preflight_ready');
+    assert.equal(manager.getOperation('op-cn').appliedSteps.length, 0);
+    assert.equal(manager.getOperation('op-cn').sendTriggered, false);
+
+    // New owners after done replaces result; read failure preserves phase and dispatch evidence.
+    failNextRead = new DkCloudIncompleteReadError('Missing Notes column.');
+    manager.startCardNotes(
+      'op-cn',
+      [{ tab: 'vendor', directoryCode: '900' }],
+      3_000,
+      nowMs + 3_000,
+    );
+    await manager.waitForIdle();
+    const failed = manager.getCardNotes('op-cn');
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.error?.code, 'CLOUD_INCOMPLETE_READ');
+    assert.equal('owners' in failed, false);
+    assert.equal(manager.getOperation('op-cn').phase, 'preflight_ready');
+    assert.equal(manager.getOperation('op-cn').appliedSteps.length, 0);
+    assert.equal(manager.getOperation('op-cn').sendTriggered, false);
+
+    // New owners after failed replaces result and succeeds.
+    manager.startCardNotes(
+      'op-cn',
+      [
+        { tab: 'resident', directoryCode: '101' },
+        { tab: 'vendor', directoryCode: '900' },
+      ],
+      4_000,
+      nowMs + 4_000,
+    );
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-cn').status, 'done');
+    assert.equal(manager.getCardNotes('op-cn').completed, 2);
+
+    // Moving to applied clears stale card-notes; startCardNotes works in applied and blocks transmit while running.
+    manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 5_000, nowMs + 5_000);
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-cn').phase, 'applied');
+    assert.throws(
+      () => manager.getCardNotes('op-cn'),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'PROJECTION_NOT_READY',
+    );
+    blockNextRead = true;
+    manager.startCardNotes(
+      'op-cn',
+      [{ tab: 'vendor', directoryCode: '900' }],
+      6_000,
+      nowMs + 6_000,
+    );
+    await readStarted.promise;
+    assert.throws(
+      () =>
+        manager.startTransmit(
+          'op-cn',
+          CREDS,
+          BINDING,
+          'delta',
+          nowMs + 7_000,
+          nowMs + 8_000,
+          nowMs + 8_000,
+        ),
+      DkCloudBusyError,
+    );
+    readGate.resolve();
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-cn').phase, 'applied');
+    assert.equal(manager.getCardNotes('op-cn').status, 'done');
+
+    // After grantUntil expires, startCardNotes rejects and does not call backend.
+    const callsBeforeExpiry = backendCalls;
+    nowMs += 10_000;
+    assert.throws(
+      () =>
+        manager.startCardNotes(
+          'op-cn',
+          [{ tab: 'resident', directoryCode: '101' }],
+          1_000,
+          nowMs + 1_000,
+        ),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'INVALID_PHASE',
+    );
+    assert.equal(backendCalls, callsBeforeExpiry);
+    // Completed card-notes payload is dropped on terminal settlement.
+    assert.throws(
+      () => manager.getCardNotes('op-cn'),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'PROJECTION_NOT_READY',
+    );
+  });
+
+  it('BB-1 & BB-2: only api grants time, renewLease is monotonic, grid reads have their own limit, and loops wait for renewal', async () => {
+    let clock = 10_000;
+    const seenGridDeadlines: number[] = [];
+    const seenOwnerDeadlines: number[] = [];
+    const seenStepDeadlines: number[] = [];
+    const step2Entered = Promise.withResolvers<void>();
+
+    const { manager } = createHarness({
+      now: () => clock,
+      backendOverrides: {
+        async readCardNotes(_s, _id, owners, _index, opts) {
+          seenGridDeadlines.push((await opts.onGridReadStart?.()) ?? 0);
+          clock += 2_000;
+          opts.onGridReadComplete?.();
+          for (let i = 0; i < owners.length; i++) {
+            const owner = owners[i];
+            if (owner !== undefined && opts.onOwnerStart) {
+              seenOwnerDeadlines.push(await opts.onOwnerStart(owner, i));
+            }
+            clock += 600;
+            opts.onProgress(i + 1);
+          }
+          return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+        },
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          seenGridDeadlines.push((await opts.onGridReadStart?.()) ?? 0);
+          clock += 2_000;
+          opts.onGridReadComplete?.();
+          for (const step of steps) {
+            if (step.stepId === 'step-2') {
+              step2Entered.resolve();
+            }
+            const stepDeadline = (await opts.onStepStart?.(step)) ?? 0;
+            seenStepDeadlines.push(stepDeadline);
+            opts.onDispatch?.(step);
+            clock += 600;
+            opts.onStepComplete?.(step, 'applied');
+          }
+        },
+      },
+    });
+
+    // Preflight sets explicit gridReadTimeoutMs = 5_000 and grantUntil = 15_000.
+    await manager.startPreflight('op-bb1', CREDS, BINDING, 5_000, clock + 5_000);
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-bb1').grantUntil, 15_000);
+
+    // Earlier grant is ignored and returns current grantUntil.
+    assert.deepEqual(manager.renewLease('op-bb1', 12_000), {
+      operationId: 'op-bb1',
+      phase: 'preflight_ready',
+      applyCompleted: false,
+      appliedSteps: [],
+      grantUntil: 15_000,
+    });
+
+    // Grid read gets its own 5_000 limit; each owner gets a fresh 1_000 limit; grantUntil never self-extends.
+    manager.startCardNotes(
+      'op-bb1',
+      [
+        { tab: 'resident', directoryCode: '101' },
+        { tab: 'resident', directoryCode: '102' },
+        { tab: 'vendor', directoryCode: '900' },
+      ],
+      1_000,
+      20_000,
+    );
+    await manager.waitForIdle();
+    assert.deepEqual(seenGridDeadlines, [15_000]);
+    assert.deepEqual(seenOwnerDeadlines, [13_000, 13_600, 14_200]);
+    assert.equal(manager.getCardNotes('op-bb1').grantUntil, 20_000);
+    assert.equal(manager.getOperation('op-bb1').grantUntil, 20_000);
+
+    // Apply: step 1 fits (15_800 + 1_000 <= 20_000); step 2 initially waits? Give grantUntil = 16_900?
+    // Step grid read at 13_800 needs 5_000 -> grantUntil >= 18_800; use 19_000 -> grid ends 15_800;
+    // step 1 at 15_800 fits (16_800 <= 19_000), ends 16_400; if we want step 2 to wait, start with 20_000:
+    // grantUntil is already 20_000; step 1 (15_800..16_400), step 2 (16_400..17_000).
+    // Now verify waiting for renewal using a fresh operation:
+    const { manager: waitMgr } = createHarness({
+      now: () => clock,
+      backendOverrides: {
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            if (step.stepId === 'step-2') {
+              step2Entered.resolve();
+            }
+            const stepDeadline = (await opts.onStepStart?.(step)) ?? 0;
+            seenStepDeadlines.push(stepDeadline);
+            opts.onDispatch?.(step);
+            clock += 600;
+            opts.onStepComplete?.(step, 'applied');
+          }
+        },
+      },
+    });
+    clock = 10_000;
+    await waitMgr.startPreflight('op-bb1-wait', CREDS, BINDING, 1_000, 11_000);
+    await waitMgr.waitForIdle();
+    // Initial grant allows step 1 (10_000 + 1_000 <= 11_200) but not step 2 (10_600 + 1_000 > 11_200).
+    waitMgr.startApply('op-bb1-wait', CREDS, BINDING, NO_OWNERS, makeSteps(2), 1_000, 11_200);
+    await step2Entered.promise;
+    await delay(10);
+    assert.equal(waitMgr.getOperation('op-bb1-wait').phase, 'applying');
+    // Renewing the lease unblocks step 2 immediately.
+    const renewed = waitMgr.renewLease('op-bb1-wait', 15_000);
+    assert.equal(renewed.grantUntil, 15_000);
+    await waitMgr.waitForIdle();
+    assert.equal(waitMgr.getOperation('op-bb1-wait').phase, 'applied');
+    assert.equal(waitMgr.getOperation('op-bb1-wait').grantUntil, 15_000);
+    assert.deepEqual(seenStepDeadlines, [11_000, 11_600]);
+
+    // Terminal renewal throws INVALID_PHASE; unknown throws OPERATION_NOT_FOUND.
+    waitMgr.startTransmit('op-bb1-wait', CREDS, BINDING, 'delta', 14_000, 15_000, 15_000);
+    await waitMgr.waitForIdle();
+    assert.equal(waitMgr.getOperation('op-bb1-wait').grantUntil, null);
+    assert.throws(
+      () => waitMgr.renewLease('op-bb1-wait', 99_000),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'INVALID_PHASE',
+    );
+    assert.throws(
+      () => waitMgr.renewLease('op-missing', 99_000),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'OPERATION_NOT_FOUND',
+    );
+  });
+
+  it('BB-1: slow portal request is aborted at grantUntil with fake clock and timers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    let clock = 1_000;
+    let portalAbortedAt: number | null = null;
+    const portalStarted = Promise.withResolvers<void>();
+    const { manager, releaseCalls } = createHarness({
+      now: () => clock,
+      backendOverrides: {
+        async readCardNotes(_s, _id, _owners, _index, opts) {
+          portalStarted.resolve();
+          return new Promise<never>((_resolve, reject) => {
+            opts.signal.addEventListener(
+              'abort',
+              () => {
+                portalAbortedAt = clock;
+                reject(new DkCloudTimeoutError('Grant expired mid-request.'));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+    });
+
+    await manager.startPreflight('op-bb1-slow', CREDS, BINDING, 500, clock + 500);
+    await manager.waitForIdle();
+    manager.startCardNotes(
+      'op-bb1-slow',
+      [{ tab: 'resident', directoryCode: '101' }],
+      500,
+      clock + 500,
+    );
+    await portalStarted.promise;
+
+    // Advance fake clock and timers directly to grantUntil (1_500).
+    clock = 1_500;
+    t.mock.timers.tick(500);
+    await manager.waitForIdle();
+
+    assert.equal(portalAbortedAt, 1_500);
+    const op = manager.getOperation('op-bb1-slow');
+    assert.equal(op.phase, 'failed');
+    assert.equal(op.error?.code, 'TIMEOUT');
+    assert.equal(op.grantUntil, null);
+    assert.equal(releaseCalls.at(-1)?.disposition, 'discard');
+  });
+
+  it('AA-13: failed card-notes session is discarded on subsequent cancel', async () => {
+    const { manager, releaseCalls } = createHarness({
+      backendOverrides: {
+        async readCardNotes() {
+          throw new DkCloudTimeoutError('Portal hung reading card notes.');
+        },
+      },
+    });
+
+    await manager.startPreflight('op-aa13', CREDS, BINDING, 10_000, Date.now() + 30_000);
+    await manager.waitForIdle();
+    manager.startCardNotes(
+      'op-aa13',
+      [{ tab: 'resident', directoryCode: '101' }],
+      10_000,
+      Date.now() + 60_000,
+    );
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-aa13').status, 'failed');
+
+    await manager.cancelOperation('op-aa13');
+    assert.deepEqual(releaseCalls, [{ id: 1, disposition: 'discard' }]);
+  });
+
+  it('Z-1: cancel after completed card-notes drops owners payload and rejects GET', async () => {
+    const { manager } = createHarness();
+    await manager.startPreflight('op-cn-cancel-done', CREDS, BINDING, 5_000, Date.now() + 30_000);
+    await manager.waitForIdle();
+
+    manager.startCardNotes(
+      'op-cn-cancel-done',
+      [{ tab: 'resident', directoryCode: '101' }],
+      30_000,
+      Date.now() + 60_000,
+    );
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-cn-cancel-done').status, 'done');
+
+    await manager.cancelOperation('op-cn-cancel-done');
+    assert.throws(
+      () => manager.getCardNotes('op-cn-cancel-done'),
+      (err: unknown) => err instanceof DkCloudOperationError && err.code === 'PROJECTION_NOT_READY',
+    );
+  });
+
+  it('Z-1: cancel and shutdown stop an in-flight async card-notes read and release the lease once', async () => {
+    const readStarted = Promise.withResolvers<void>();
+    const readRelease = Promise.withResolvers<void>();
+    let observedAbort = false;
+    const { manager, releaseCalls, activeLeases } = createHarness({
+      backendOverrides: {
+        async readCardNotes(_session, _id, owners, _index, opts) {
+          readStarted.resolve();
+          await readRelease.promise;
+          observedAbort = opts.signal.aborted;
+          if (opts.signal.aborted) {
+            throw new DkCloudBusyError('Card notes read aborted.');
+          }
+          return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+        },
+      },
+    });
+
+    await manager.startPreflight('op-cn-shut', CREDS, BINDING, 5_000, Date.now() + 30_000);
+    await manager.waitForIdle();
+
+    manager.startCardNotes(
+      'op-cn-shut',
+      [{ tab: 'resident', directoryCode: '101' }],
+      30_000,
+      Date.now() + 60_000,
+    );
+    await readStarted.promise;
+
+    const shutdownPromise = manager.shutdown();
+    readRelease.resolve();
+    await shutdownPromise;
+
+    assert.equal(observedAbort, true);
+    assert.equal(activeLeases.size, 0);
+    assert.deepEqual(releaseCalls, [{ id: 1, disposition: 'reuse' }]);
+    assert.equal(manager.getOperation('op-cn-shut').phase, 'failed');
+    assert.equal(manager.getCardNotes('op-cn-shut').status, 'failed');
+  });
+
+  it('BB-1/BB-2 decision: default timings (180s/60s/30s) with 170s grid read and multi-grant preflight on fake clock', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+    const GRID_MS = 180_000;
+    const STEP_MS = 60_000;
+    const OWNER_MS = 30_000;
+    const MARGIN_MS = 10_000;
+    const LARGEST = Math.max(GRID_MS, STEP_MS, OWNER_MS);
+    const GRANT_MS = 2 * LARGEST + MARGIN_MS; // 370_000
+    const RENEW_BELOW_MS = LARGEST + MARGIN_MS; // 190_000
+    let clock = 1_000_000;
+    const events: string[] = [];
+
+    const { manager } = createHarness({
+      now: () => clock,
+      backendOverrides: {
+        async readProjection(_s, _b, _d, opts) {
+          const items = ['residents', 'vendors', 'securityLevel:02:1'];
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i] as string;
+            await opts?.onItemStart?.(item);
+            events.push(`proj:${item}`);
+            clock += 170_000;
+            opts?.onItemComplete?.(item, i + 1);
+            const op = manager.getOperation('op-default-timings');
+            if (op.grantUntil !== null && op.grantUntil - clock < RENEW_BELOW_MS) {
+              manager.renewLease('op-default-timings', clock + GRANT_MS);
+            }
+          }
+          return {
+            projection: makeProjection('big'),
+            activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
+          };
+        },
+        async readCardNotes(_s, _id, owners, _index, opts) {
+          await opts.onGridReadStart?.();
+          events.push('cn:grid');
+          clock += 170_000;
+          opts.onGridReadComplete?.();
+          for (let i = 0; i < owners.length; i++) {
+            const owner = owners[i] as { tab: 'resident' | 'vendor'; directoryCode: string };
+            await opts.onOwnerStart?.(owner, i);
+            clock += 20_000;
+            opts.onProgress(i + 1);
+            const op = manager.getOperation('op-default-timings');
+            if (op.grantUntil !== null && op.grantUntil - clock < RENEW_BELOW_MS) {
+              manager.renewLease('op-default-timings', clock + GRANT_MS);
+            }
+          }
+          return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+        },
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          await opts.onGridReadStart?.();
+          events.push('apply:grid');
+          clock += 170_000;
+          opts.onGridReadComplete?.();
+          for (const step of steps) {
+            await opts.onStepStart?.(step);
+            opts.onDispatch?.(step);
+            clock += 25_000;
+            opts.onStepComplete?.(step, 'applied');
+            const op = manager.getOperation('op-default-timings');
+            if (op.grantUntil !== null && op.grantUntil - clock < RENEW_BELOW_MS) {
+              manager.renewLease('op-default-timings', clock + GRANT_MS);
+            }
+          }
+        },
+      },
+    });
+
+    // Commands with less room than their largest single item fail immediately with 400 VALIDATION_ERROR.
+    await assert.rejects(
+      () => manager.startPreflight('op-too-short', CREDS, BINDING, GRID_MS, clock + GRID_MS - 1),
+      (err: unknown) =>
+        err instanceof DkCloudOperationError &&
+        err.code === 'VALIDATION_ERROR' &&
+        err.statusCode === 400,
+    );
+
+    // Preflight reads 3 items x 170s = 510s (> 370s single grant) via per-item renewal.
+    await manager.startPreflight('op-default-timings', CREDS, BINDING, GRID_MS, clock + GRANT_MS);
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-default-timings').phase, 'preflight_ready');
+    assert.deepEqual(events, ['proj:residents', 'proj:vendors', 'proj:securityLevel:02:1']);
+
+    // Card-notes rejects grant smaller than max(180s, 30s) immediately, then succeeds with 170s grid read.
+    assert.throws(
+      () =>
+        manager.startCardNotes(
+          'op-default-timings',
+          [{ tab: 'resident', directoryCode: '101' }],
+          OWNER_MS,
+          clock + GRID_MS - 1,
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudOperationError &&
+        err.code === 'VALIDATION_ERROR' &&
+        err.statusCode === 400,
+    );
+    manager.startCardNotes(
+      'op-default-timings',
+      [
+        { tab: 'resident', directoryCode: '101' },
+        { tab: 'vendor', directoryCode: '900' },
+      ],
+      OWNER_MS,
+      clock + GRANT_MS,
+    );
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-default-timings').status, 'done');
+
+    // Apply rejects grant smaller than max(180s, 60s) immediately, then runs 170s grid + step + 3x170s post-apply.
+    assert.throws(
+      () =>
+        manager.startApply(
+          'op-default-timings',
+          CREDS,
+          BINDING,
+          NO_OWNERS,
+          makeSteps(1),
+          STEP_MS,
+          clock + GRID_MS - 1,
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudOperationError &&
+        err.code === 'VALIDATION_ERROR' &&
+        err.statusCode === 400,
+    );
+    manager.startApply(
+      'op-default-timings',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      STEP_MS,
+      clock + GRANT_MS,
+    );
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-default-timings').phase, 'applied');
+  });
+
+  it('CC-1: aborts delayed login when grant expires without renewal and succeeds when renewed in time', async (t) => {
+    const start = Date.parse('2026-12-30T00:00:00.000Z');
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+
+    const runScenario = async (renewInTime: boolean) => {
+      let abortedDuringOpen = false;
+      let credentialsSubmitted = false;
+      const loginGate = Promise.withResolvers<void>();
+      const openStarted = Promise.withResolvers<void>();
+      const session: ManagedSession = {
+        async ensureAuthenticated() {},
+        async logout() {},
+        async close() {},
+      };
+      const leaseProvider: OperationLeaseProvider<ManagedSession> = {
+        async admit() {
+          return {
+            async open(signal) {
+              openStarted.resolve();
+              if (signal?.aborted) {
+                abortedDuringOpen = true;
+                throw new DkCloudTimeoutError('Grant expired before login.');
+              }
+              const aborted = Promise.withResolvers<never>();
+              const onAbort = (): void => {
+                abortedDuringOpen = true;
+                aborted.reject(new DkCloudTimeoutError('Grant expired during login.'));
+              };
+              signal?.addEventListener('abort', onAbort, { once: true });
+              try {
+                await Promise.race([loginGate.promise, aborted.promise]);
+              } finally {
+                signal?.removeEventListener('abort', onAbort);
+              }
+              if (signal?.aborted) {
+                throw new DkCloudTimeoutError('Grant expired during login.');
+              }
+              credentialsSubmitted = true;
+              return session;
+            },
+            current: () => (credentialsSubmitted ? session : null),
+            release() {},
+          };
+        },
+      };
+      const backend: OperationBackend<ManagedSession> = {
+        async verifyBinding() {
+          return ENTRY_SYSTEM;
+        },
+        async checkActiveSendSlots() {
+          return [];
+        },
+        async readProjection() {
+          return {
+            projection: makeProjection('login-fence'),
+            activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
+          };
+        },
+        async readCardNotes() {
+          return [];
+        },
+        async runApplyPlan() {},
+        async runTransmit() {},
+      };
+      const manager = new OperationManager<ManagedSession>({
+        leaseProvider,
+        backend,
+        now: () => Date.now(),
+      });
+
+      await manager.startPreflight('op-login-fence', CREDS, BINDING, 5_000, Date.now() + 12_000);
+      await openStarted.promise;
+
+      if (renewInTime) {
+        t.mock.timers.tick(8_000);
+        manager.renewLease('op-login-fence', Date.now() + 30_000);
+        t.mock.timers.tick(6_000);
+        loginGate.resolve();
+      } else {
+        t.mock.timers.tick(13_000);
+        loginGate.resolve();
+      }
+      await manager.waitForIdle();
+      const state = manager.getOperation('op-login-fence');
+      await manager.shutdown();
+      return { state, abortedDuringOpen, credentialsSubmitted };
+    };
+
+    const expired = await runScenario(false);
+    assert.equal(expired.abortedDuringOpen, true);
+    assert.equal(expired.credentialsSubmitted, false);
+    assert.equal(expired.state.phase, 'failed');
+    assert.equal(expired.state.error?.code, 'TIMEOUT');
+
+    const renewed = await runScenario(true);
+    assert.equal(renewed.abortedDuringOpen, false);
+    assert.equal(renewed.credentialsSubmitted, true);
+    assert.equal(renewed.state.phase, 'preflight_ready');
+  });
+
+  it('EE-7: failedStepId names the waiting step when the grant expires between steps', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+    const session: ManagedSession = {
+      async ensureAuthenticated() {},
+      async logout() {},
+      async close() {},
+    };
+    const leaseProvider: OperationLeaseProvider<ManagedSession> = {
+      async admit() {
+        return {
+          async open() {
+            return session;
+          },
+          current: () => session,
+          release() {},
+        };
+      },
+    };
+    const waitingForStep2 = Promise.withResolvers<void>();
+    const manager = new OperationManager<ManagedSession>({
+      leaseProvider,
+      backend: {
+        async verifyBinding() {
+          return ENTRY_SYSTEM;
+        },
+        async readProjection() {
+          return {
+            projection: makeProjection('ee7'),
+            activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
+          };
+        },
+        async readCardNotes() {
+          return [];
+        },
+        async checkActiveSendSlots() {
+          return [];
+        },
+        async runApplyPlan(_session, _id, _owners, steps, opts) {
+          for (const step of steps) {
+            if (step.stepId === 'step-2-waiting') {
+              // Consume 3s so step-2-waiting (< 8s left of 10s grant) waits for renewal.
+              t.mock.timers.tick(3_000);
+              waitingForStep2.resolve();
+            }
+            await opts.onStepStart?.(step);
+            opts.onDispatch?.(step);
+            opts.onStepComplete?.(step, 'applied');
+          }
+        },
+        async runTransmit() {},
+      },
+      now: () => Date.now(),
+    });
+
+    await manager.startPreflight('op-ee7', CREDS, BINDING, 5_000, Date.now() + 10_000);
+    await manager.waitForIdle();
+    manager.startApply(
+      'op-ee7',
+      CREDS,
+      BINDING,
+      [],
+      [
+        {
+          stepId: 'step-1-ok',
+          kind: 'add_resident',
+          data: { name: 'One', directoryCode: '101', securityLevel: '02' },
+        },
+        {
+          stepId: 'step-2-waiting',
+          kind: 'add_resident',
+          data: { name: 'Two', directoryCode: '102', securityLevel: '02' },
+        },
+      ],
+      8_000,
+      Date.now() + 10_000,
+    );
+    await waitingForStep2.promise;
+    await Promise.resolve();
+    t.mock.timers.tick(8_000);
+    await manager.waitForIdle();
+    const state = manager.getOperation('op-ee7');
+    assert.equal(state.phase, 'failed');
+    assert.equal(state.error?.code, 'CLOUD_PARTIAL_APPLY');
+    assert.equal(state.error?.details?.failedStepId, 'step-2-waiting');
+    await manager.shutdown();
+  });
+
+  it('FF-1: applyCompleted flips true only after runApplyPlan finishes every step and stays true through card-notes, transmit, cancel, and failure', async () => {
+    const applyGate = Promise.withResolvers<void>();
+    const applyStarted = Promise.withResolvers<void>();
+    const postReadGate = Promise.withResolvers<void>();
+    const postReadStarted = Promise.withResolvers<void>();
+    let readCount = 0;
+    const session: ManagedSession = {
+      async ensureAuthenticated() {},
+      async logout() {},
+      async close() {},
+    };
+    const leaseProvider: OperationLeaseProvider<ManagedSession> = {
+      async admit() {
+        return {
+          async open() {
+            return session;
+          },
+          current: () => session,
+          release() {},
+        };
+      },
+    };
+    const manager = new OperationManager<ManagedSession>({
+      leaseProvider,
+      backend: {
+        async verifyBinding() {
+          return ENTRY_SYSTEM;
+        },
+        async readProjection() {
+          readCount += 1;
+          if (readCount === 2) {
+            postReadStarted.resolve();
+            await postReadGate.promise;
+          }
+          return {
+            projection: makeProjection(`ff1-${readCount}`),
+            activeSendSlots: [],
+            directoryIndex: EMPTY_DIRECTORY_INDEX,
+          };
+        },
+        async readCardNotes(_s, _id, owners, _index, opts) {
+          opts.onProgress(owners.length);
+          return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+        },
+        async checkActiveSendSlots() {
+          return [];
+        },
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          applyStarted.resolve();
+          await applyGate.promise;
+          for (const step of steps) {
+            opts.onDispatch?.(step);
+            opts.onStepComplete?.(step, 'applied');
+          }
+        },
+        async runTransmit(_s, _id, _mode, opts) {
+          opts.onDispatch();
+          throw new DkCloudTimeoutError('transmit timeout after send');
+        },
+      },
+      now: () => Date.now(),
+    });
+
+    const grant = Date.now() + 30_000;
+    const preflightAccepted = await manager.startPreflight('op-ff1', CREDS, BINDING, 5_000, grant);
+    assert.equal(preflightAccepted.applyCompleted, false);
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-ff1').applyCompleted, false);
+
+    const applyAccepted = manager.startApply(
+      'op-ff1',
+      CREDS,
+      BINDING,
+      [],
+      [
+        {
+          stepId: 's1',
+          kind: 'add_resident',
+          data: { name: 'A', directoryCode: '101', securityLevel: '02' },
+        },
+      ],
+      5_000,
+      grant,
+    );
+    assert.equal(applyAccepted.applyCompleted, false);
+    await applyStarted.promise;
+    assert.equal(manager.getOperation('op-ff1').applyCompleted, false);
+    applyGate.resolve();
+    await postReadStarted.promise;
+    // Flip occurs immediately after runApplyPlan finishes, even while post-apply read is still running.
+    assert.equal(manager.getOperation('op-ff1').applyCompleted, true);
+    postReadGate.resolve();
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-ff1').applyCompleted, true);
+
+    const leaseRes = manager.renewLease('op-ff1', grant + 10_000);
+    assert.equal(leaseRes.applyCompleted, true);
+    const notesAccepted = manager.startCardNotes(
+      'op-ff1',
+      [{ tab: 'resident', directoryCode: '101' }],
+      5_000,
+      grant + 10_000,
+    );
+    assert.equal(notesAccepted.applyCompleted, true);
+    await manager.waitForIdle();
+    assert.equal(manager.getCardNotes('op-ff1').applyCompleted, true);
+
+    const txAccepted = manager.startTransmit(
+      'op-ff1',
+      CREDS,
+      BINDING,
+      'delta',
+      Date.now() + 5_000,
+      Date.now() + 10_000,
+      grant + 10_000,
+    );
+    assert.equal(txAccepted.applyCompleted, true);
+    await manager.waitForIdle();
+    assert.equal(manager.getOperation('op-ff1').phase, 'failed');
+    assert.equal(manager.getOperation('op-ff1').applyCompleted, true);
+    await manager.shutdown();
+  });
+
+  it('GG-3: renewLease returns final appliedSteps atomically when apply completes between GET and lease', async () => {
+    const step1Dispatched = Promise.withResolvers<void>();
+    const releaseApply = Promise.withResolvers<void>();
+    const { manager } = createHarness({
+      backendOverrides: {
+        async runApplyPlan(_s, _id, _owners, steps, opts) {
+          const s1 = steps[0];
+          const s2 = steps[1];
+          if (s1 === undefined || s2 === undefined) {
+            throw new Error('expected 2 steps');
+          }
+          await opts.onStepStart?.(s1);
+          opts.onDispatch?.(s1);
+          step1Dispatched.resolve();
+          await releaseApply.promise;
+          opts.onStepComplete?.(s1, 'applied');
+          await opts.onStepStart?.(s2);
+          opts.onDispatch?.(s2);
+          opts.onStepComplete?.(s2, 'applied');
+        },
+      },
+    });
+    const grant = Date.now() + 30_000;
+    await manager.startPreflight('op-gg3', CREDS, BINDING, 5_000, grant);
+    await manager.waitForIdle();
+
+    manager.startApply('op-gg3', CREDS, BINDING, NO_OWNERS, makeSteps(2), 5_000, grant);
+    await step1Dispatched.promise;
+
+    // Snapshot during apply shows only step-1 indeterminate and applyCompleted=false.
+    const midGet = manager.getOperation('op-gg3');
+    assert.equal(midGet.applyCompleted, false);
+    assert.deepEqual(
+      midGet.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [{ stepId: 'step-1', status: 'indeterminate' }],
+    );
+
+    releaseApply.resolve();
+    await manager.waitForIdle();
+
+    // Earlier GET snapshot must remain immutable (not mutated in place when step-1 finished).
+    assert.deepEqual(
+      midGet.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [{ stepId: 'step-1', status: 'indeterminate' }],
+    );
+
+    // Lease renewal carries applyCompleted=true together with the full final appliedSteps snapshot.
+    const leaseRes = manager.renewLease('op-gg3', grant + 10_000);
+    assert.equal(leaseRes.applyCompleted, true);
+    assert.deepEqual(
+      leaseRes.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [
+        { stepId: 'step-1', status: 'applied' },
+        { stepId: 'step-2', status: 'applied' },
+      ],
+    );
+
+    // Repeated 202 apply also carries the full final snapshot.
+    const repeatApply = manager.startApply(
+      'op-gg3',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      5_000,
+      grant + 20_000,
+    );
+    assert.equal(repeatApply.applyCompleted, true);
+    assert.deepEqual(
+      repeatApply.appliedSteps.map((s) => ({ stepId: s.stepId, status: s.status })),
+      [
+        { stepId: 'step-1', status: 'applied' },
+        { stepId: 'step-2', status: 'applied' },
+      ],
+    );
+    await manager.shutdown();
+  });
+
+  it('JJ-3: card-notes grid reads publish currentStep without changing progress counts and clear it on complete', async () => {
+    const observedSteps: Array<{
+      step: string | undefined;
+      completed: number;
+      total: number;
+    }> = [];
+    let managerRef: OperationManager<FakeSession> | null = null;
+    const { manager } = createHarness({
+      backendOverrides: {
+        async readCardNotes(_s, _id, owners, _index, opts) {
+          for (const label of ['residents', 'vendors']) {
+            await opts.onGridReadStart?.(label);
+            const state = managerRef?.getOperation('op-jj3');
+            observedSteps.push({
+              step: state?.progress.currentStep,
+              completed: state?.progress.completed ?? -1,
+              total: state?.progress.total ?? -1,
+            });
+            opts.onGridReadComplete?.();
+            const after = managerRef?.getOperation('op-jj3');
+            observedSteps.push({
+              step: after?.progress.currentStep,
+              completed: after?.progress.completed ?? -1,
+              total: after?.progress.total ?? -1,
+            });
+          }
+          return owners.map((o) => ({ tab: o.tab, directoryCode: o.directoryCode, cards: [] }));
+        },
+      },
+    });
+    managerRef = manager;
+    const grant = Date.now() + 30_000;
+    await manager.startPreflight('op-jj3', CREDS, BINDING, 5_000, grant);
+    await manager.waitForIdle();
+    const before = manager.getOperation('op-jj3').progress;
+
+    manager.startCardNotes('op-jj3', [{ tab: 'resident', directoryCode: '101' }], 5_000, grant);
+    await manager.waitForIdle();
+
+    assert.deepEqual(observedSteps, [
+      { step: 'card_notes:residents', completed: before.completed, total: before.total },
+      { step: undefined, completed: before.completed, total: before.total },
+      { step: 'card_notes:vendors', completed: before.completed, total: before.total },
+      { step: undefined, completed: before.completed, total: before.total },
+    ]);
+    await manager.shutdown();
+  });
+
+  it('MM-1: grant expiry converts DkCloudBusyError to TIMEOUT for operation and card-notes, while shutdown keeps SIDECAR_BUSY', async () => {
+    // 1) Preflight ending with DkCloudBusyError on grant_expired settles as TIMEOUT.
+    {
+      const { manager } = createHarness({
+        backendOverrides: {
+          async readProjection(_s, _b, _d, opts) {
+            return new Promise<never>((_resolve, reject) => {
+              opts?.signal?.addEventListener(
+                'abort',
+                () => reject(new DkCloudBusyError('Preflight aborted.')),
+                { once: true },
+              );
+            });
+          },
+        },
+      });
+      await manager.startPreflight('op-mm1-pre', CREDS, BINDING, 20, Date.now() + 40);
+      await manager.waitForIdle();
+      const op = manager.getOperation('op-mm1-pre');
+      assert.equal(op.phase, 'failed');
+      assert.equal(op.error?.code, 'TIMEOUT');
+      assert.equal(op.error?.message, 'DK Cloud operation timed out.');
+      await manager.shutdown();
+    }
+
+    // 2) Card-notes ending with DkCloudBusyError on grant_expired reports TIMEOUT on job and operation.
+    {
+      const { manager } = createHarness({
+        backendOverrides: {
+          async readCardNotes(_s, _id, _owners, _index, opts) {
+            return new Promise<never>((_resolve, reject) => {
+              opts.signal.addEventListener(
+                'abort',
+                () => reject(new DkCloudBusyError('Card notes aborted.')),
+                { once: true },
+              );
+            });
+          },
+        },
+      });
+      await manager.startPreflight('op-mm1-cn', CREDS, BINDING, 20, Date.now() + 5_000);
+      await manager.waitForIdle();
+      manager.startCardNotes(
+        'op-mm1-cn',
+        [{ tab: 'resident', directoryCode: '101' }],
+        20,
+        Date.now() + 40,
+      );
+      await manager.waitForIdle();
+      const op = manager.getOperation('op-mm1-cn');
+      assert.equal(op.phase, 'failed');
+      assert.equal(op.error?.code, 'TIMEOUT');
+      const cn = manager.getCardNotes('op-mm1-cn');
+      assert.equal(cn.status, 'failed');
+      assert.equal(cn.error?.code, 'TIMEOUT');
+      await manager.shutdown();
+    }
+
+    // 3) Shutdown ending with DkCloudBusyError stays SIDECAR_BUSY (not TIMEOUT).
+    {
+      const started = Promise.withResolvers<void>();
+      const { manager } = createHarness({
+        backendOverrides: {
+          async readProjection(_s, _b, _d, opts) {
+            started.resolve();
+            return new Promise<never>((_resolve, reject) => {
+              opts?.signal?.addEventListener(
+                'abort',
+                () => reject(new DkCloudBusyError('Shutting down.')),
+                { once: true },
+              );
+            });
+          },
+        },
+      });
+      await manager.startPreflight('op-mm1-sd', CREDS, BINDING, 20, Date.now() + 5_000);
+      await started.promise;
+      await manager.shutdown();
+      const op = manager.getOperation('op-mm1-sd');
+      assert.equal(op.phase, 'failed');
+      assert.equal(op.error?.code, 'SIDECAR_BUSY');
+    }
   });
 });

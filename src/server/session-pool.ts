@@ -37,7 +37,7 @@ const DEFAULT_LOGOUT_TIMEOUT_MS = 5_000;
 
 /** Minimal session contract required by {@link SessionPool}. */
 export interface ManagedSession {
-  ensureAuthenticated(): Promise<void>;
+  ensureAuthenticated(options?: { signal?: AbortSignal }): Promise<void>;
   logout(deadlineAt?: number): Promise<void>;
   close(deadlineAt?: number): Promise<void>;
 }
@@ -49,7 +49,7 @@ export interface PoolBrowser<TSession extends ManagedSession> {
   close(): Promise<void>;
   /** Force-terminates the underlying browser process and resolves only once it has exited. */
   kill?(): Promise<void>;
-  login(credentials: DkCloudCredentials): Promise<TSession>;
+  login(credentials: DkCloudCredentials, options?: { signal?: AbortSignal }): Promise<TSession>;
 }
 
 /** Diagnostic callback receiving only static event labels and error class names. */
@@ -180,15 +180,36 @@ function wrapPlaywrightBrowser(
     },
     close: () => managed.close(),
     kill: () => managed.kill(),
-    async login(credentials: DkCloudCredentials): Promise<DoorKingSession> {
+    async login(
+      credentials: DkCloudCredentials,
+      options?: { signal?: AbortSignal },
+    ): Promise<DoorKingSession> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new DkCloudBusyError('Login aborted.');
+      }
       const context = await DoorKingSession.createContext(browser, { baseUrl });
+      const onAbort = (): void => {
+        void context.close().catch(() => {
+          // Best-effort close on abort; catch block below enforces bounded teardown.
+        });
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new DkCloudBusyError('Login aborted.');
+        }
         return await DoorKingSession.loginOnContext(context, {
           username: credentials.username,
           password: credentials.password,
           baseUrl,
           browser,
           ownsBrowser: false,
+          signal,
         });
       } catch (error) {
         const deadlineAt = Date.now() + disposalTimeoutMs;
@@ -206,6 +227,8 @@ function wrapPlaywrightBrowser(
           }
         }
         throw error;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
       }
     },
   };
@@ -296,8 +319,9 @@ async function terminateBrowserBounded<TSession extends ManagedSession>(
   closeDeadlineAt: number,
   now: () => number,
   onDiagnostic?: SessionPoolDiagnosticFn,
+  skipGracefulClose = false,
 ): Promise<boolean> {
-  if (now() >= closeDeadlineAt) {
+  if (skipGracefulClose || now() >= closeDeadlineAt) {
     // Shared disposal deadline already expired; skip graceful close wait and escalate directly to kill.
     onDiagnostic?.('browser_close_failed', 'DkCloudTimeoutError');
   } else {
@@ -331,6 +355,7 @@ interface RetiredBrowserRecord<TSession extends ManagedSession> {
   browser: PoolBrowser<TSession>;
   heldSlots: Set<symbol>;
   closeDeadlineAt: number;
+  skipGracefulClose: boolean;
   terminatePromise: Promise<boolean> | null;
 }
 
@@ -453,7 +478,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
   ): Promise<SessionLease<TSession>> {
     const record = await this.admitRecord(credentials, options);
     return {
-      open: () => this.openLease(record),
+      open: (signal?: AbortSignal) => this.openLease(record, signal),
       current: () =>
         record.state === 'session' &&
         record.entry !== null &&
@@ -597,10 +622,22 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       if (activeBrowser !== null) {
         void this.trackBrowserClose(activeBrowser, activeGen);
       }
-      for (const generation of [...this.retiredBrowsers.keys()]) {
-        this.maybeTerminateRetiredBrowser(generation);
-      }
-      while (this.browserDisposals.size > 0) {
+      const attemptedOnShutdown = new Set<number>();
+      for (;;) {
+        for (const generation of [...this.retiredBrowsers.keys()]) {
+          const retired = this.retiredBrowsers.get(generation);
+          if (
+            retired !== undefined &&
+            retired.terminatePromise === null &&
+            !attemptedOnShutdown.has(generation)
+          ) {
+            attemptedOnShutdown.add(generation);
+            this.maybeTerminateRetiredBrowser(generation);
+          }
+        }
+        if (this.browserDisposals.size === 0) {
+          break;
+        }
         await Promise.allSettled([...this.browserDisposals]);
       }
     })();
@@ -713,14 +750,39 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     );
   }
 
-  private openLease(record: LeaseRecord<TSession>): Promise<TSession> {
+  private openLease(record: LeaseRecord<TSession>, signal?: AbortSignal): Promise<TSession> {
+    const onOpenAbort = (): void => {
+      record.abortController.abort(signal?.reason);
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        record.abortController.abort(signal.reason);
+      } else {
+        signal.addEventListener('abort', onOpenAbort, { once: true });
+      }
+    }
     if (record.openPromise !== null) {
+      if (signal !== undefined) {
+        void record.openPromise.finally(() => {
+          signal.removeEventListener('abort', onOpenAbort);
+        });
+      }
       return record.openPromise;
     }
     if (record.releaseRequested || record.state === 'released') {
+      signal?.removeEventListener('abort', onOpenAbort);
       return Promise.reject(new DkCloudBusyError('Lease was already released.'));
     }
+    if (record.abortController.signal.aborted) {
+      signal?.removeEventListener('abort', onOpenAbort);
+      return Promise.reject(
+        record.abortController.signal.reason instanceof Error
+          ? record.abortController.signal.reason
+          : new DkCloudBusyError('Lease open aborted.'),
+      );
+    }
     if (record.state === 'session' && record.entry !== null && record.authenticated) {
+      signal?.removeEventListener('abort', onOpenAbort);
       if (record.entry.dead) {
         return Promise.reject(
           new DkCloudSessionExpiredError(
@@ -732,6 +794,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     }
 
     const promise = this.runOpenLease(record).finally(() => {
+      signal?.removeEventListener('abort', onOpenAbort);
       record.openPromise = null;
       this.activeWorkCount -= 1;
       if (record.releaseRequested) {
@@ -753,8 +816,14 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
           );
         }
         try {
-          await record.entry.session.ensureAuthenticated();
-          if (record.releaseRequested || this.shuttingDown) {
+          await record.entry.session.ensureAuthenticated({
+            signal: record.abortController.signal,
+          });
+          if (
+            record.releaseRequested ||
+            record.abortController.signal.aborted ||
+            this.shuttingDown
+          ) {
             throw new DkCloudBusyError('Lease was released during session check.');
           }
           record.entry.lastUsedAt = this.now();
@@ -894,6 +963,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     browser: PoolBrowser<TSession>,
     heldSlot?: symbol,
     closeDeadlineAt?: number,
+    skipGracefulClose = false,
   ): void {
     if (this.browserGeneration === generation && this.browser === browser) {
       this.browser = null;
@@ -905,12 +975,18 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
         browser,
         heldSlots: new Set(),
         closeDeadlineAt: effectiveCloseDeadline,
+        skipGracefulClose,
         terminatePromise: null,
       };
       this.retiredBrowsers.set(generation, retired);
       this.onDiagnostic?.('browser_retired', 'ContextCloseTimeout');
-    } else if (closeDeadlineAt !== undefined) {
-      retired.closeDeadlineAt = Math.min(retired.closeDeadlineAt, closeDeadlineAt);
+    } else {
+      if (closeDeadlineAt !== undefined) {
+        retired.closeDeadlineAt = Math.min(retired.closeDeadlineAt, closeDeadlineAt);
+      }
+      if (skipGracefulClose) {
+        retired.skipGracefulClose = true;
+      }
     }
     if (heldSlot !== undefined) {
       this.heldRetiredSlots.add(heldSlot);
@@ -937,6 +1013,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       retired.browser,
       generation,
       retired.closeDeadlineAt,
+      retired.skipGracefulClose,
     ).then((confirmedExited) => {
       if (confirmedExited) {
         this.releaseRetiredGeneration(generation);
@@ -967,7 +1044,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       .then(({ timedOut }) => {
         if (timedOut && generation !== undefined && browser !== undefined) {
           // Hold the slot in heldRetiredSlots (not sessionDisposals) until the retired process exits.
-          this.retireBrowser(generation, browser, Symbol('retired-slot'), disposalDeadlineAt);
+          this.retireBrowser(generation, browser, Symbol('retired-slot'), disposalDeadlineAt, true);
         }
       })
       .finally(() => {
@@ -982,6 +1059,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     browser: PoolBrowser<TSession>,
     generation?: number,
     closeDeadlineAt?: number,
+    skipGracefulClose = false,
   ): Promise<boolean> {
     const effectiveDeadline = closeDeadlineAt ?? this.now() + this.browserCloseTimeoutMs;
     const promise = terminateBrowserBounded(
@@ -989,6 +1067,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       effectiveDeadline,
       this.now,
       this.onDiagnostic,
+      skipGracefulClose,
     ).finally(() => {
       this.browserDisposals.delete(promise);
     });
@@ -1252,7 +1331,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     this.inFlightLoginsByGen.set(generation, (this.inFlightLoginsByGen.get(generation) ?? 0) + 1);
     let session: TSession;
     try {
-      session = await browser.login(record.credentials);
+      session = await browser.login(record.credentials, { signal: record.abortController.signal });
     } finally {
       const remaining = (this.inFlightLoginsByGen.get(generation) ?? 1) - 1;
       if (remaining <= 0) {

@@ -96,13 +96,14 @@ export {
 } from './sdk/configuration.ts';
 export {
   classifySessionLogEntry,
-  executeCloudStep,
+  executeApplyPlan,
   getSessionLog,
+  normalizeDirectoryCodeKey,
   readFullProjection,
   receiveTransactions,
   sendData,
   waitForIdle,
-  type ExecuteCloudStepOptions,
+  type ExecuteApplyPlanOptions,
   type SessionLogStatus,
 } from './sdk/transfer.ts';
 export * from './sdk/types.ts';

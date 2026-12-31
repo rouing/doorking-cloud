@@ -990,6 +990,7 @@ describe('SessionPool', () => {
     let closeCalledAfterExpiry = false;
     let killAttempts = 0;
     let ctrlRef: FakeBrowserControl | undefined;
+    const firstKillFailed = Promise.withResolvers<void>();
 
     const pool = new SessionPool<FakeSession>({
       maxSessions: 1,
@@ -997,6 +998,11 @@ describe('SessionPool', () => {
       disposalTimeoutMs: 80,
       browserCloseTimeoutMs: 1_000,
       shutdownTimeoutMs: 1_500,
+      onDiagnostic: (event) => {
+        if (event === 'browser_kill_failed') {
+          firstKillFailed.resolve();
+        }
+      },
       launchBrowser: async () => {
         const ctrl = createFakeBrowser('b1', (_creds, session) => {
           session.onClose = () => new Promise<void>(() => {});
@@ -1023,8 +1029,8 @@ describe('SessionPool', () => {
     await lease.open();
     lease.release('discard');
 
-    // Wait for disposal timeout + failed kill attempt.
-    await new Promise((r) => setTimeout(r, 150));
+    // Wait deterministically for the disposal timeout + failed kill attempt.
+    await firstKillFailed.promise;
     // Shared disposal deadline had already elapsed, so close() was skipped in favor of kill().
     assert.equal(closeCalledAfterExpiry, false);
     assert.equal(killAttempts, 1);

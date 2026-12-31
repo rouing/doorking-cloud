@@ -22,18 +22,30 @@ import {
   DkCloudTimeoutError,
 } from './errors.ts';
 import type { DoorKingSession } from './session.ts';
-import { executeCloudStep, readFullProjection, transmitAndSettle } from './transfer.ts';
+import {
+  executeApplyPlan,
+  readCardNotes,
+  readFullProjection,
+  transmitAndSettle,
+  type ExecuteApplyPlanOptions,
+  type ProjectionDirectoryIndex,
+} from './transfer.ts';
 import type {
   AppliedStepRecord,
   CancelOperationResponse,
+  CardNotesOwnerRequest,
+  CardNotesOwnerResult,
   CloudStep,
   DkCloudCredentials,
   EntrySystem,
   GateBinding,
+  LeaseRenewalResponse,
   OperationAcceptedResponse,
+  OperationCardNotesResponse,
   OperationCommand,
   OperationPhase,
   OperationProjectionResponse,
+  PlannedOwnerBefore,
   PortalProjection,
   SidecarOperationError,
   SidecarOperationState,
@@ -57,7 +69,7 @@ export interface AdmitLeaseOptions {
 
 /** Single-owner lease handle for one account lock and session slot. */
 export interface SessionLease<TSession = DoorKingSession> {
-  open(): Promise<TSession>;
+  open(signal?: AbortSignal): Promise<TSession>;
   current(): TSession | null;
   release(disposition: LeaseDisposition): void;
 }
@@ -68,12 +80,6 @@ export interface OperationLeaseProvider<TSession = DoorKingSession> {
     credentials: DkCloudCredentials,
     options?: AdmitLeaseOptions,
   ): Promise<SessionLease<TSession>>;
-}
-
-/** Dispatch and deadline options passed to {@link OperationBackend.runApplyStep}. */
-export interface ApplyStepExecutionOptions {
-  deadlineAt: number;
-  onDispatch: () => void;
 }
 
 /** Injectable portal execution backend enabling deterministic unit tests. */
@@ -88,13 +94,37 @@ export interface OperationBackend<TSession = DoorKingSession> {
     session: TSession,
     binding: GateBinding,
     deadlineAt: number,
-  ): Promise<{ projection: PortalProjection; activeSendSlots: string[] }>;
-  runApplyStep(
+    options?: {
+      signal?: AbortSignal;
+      onItemStart?: (itemName: string) => Promise<number> | number;
+      onItemComplete?: (itemName: string, completed: number) => void;
+    },
+  ): Promise<{
+    projection: PortalProjection;
+    activeSendSlots: string[];
+    directoryIndex: ProjectionDirectoryIndex;
+  }>;
+  readCardNotes(
     session: TSession,
     entrySystemId: string,
-    step: CloudStep,
-    options: ApplyStepExecutionOptions,
-  ): Promise<'applied' | 'skipped_idempotent'>;
+    owners: CardNotesOwnerRequest[],
+    directoryIndex: ProjectionDirectoryIndex,
+    options: {
+      deadlineAt: number;
+      signal: AbortSignal;
+      onGridReadStart?: (label?: string) => Promise<number> | number;
+      onGridReadComplete?: () => void;
+      onOwnerStart?: (owner: CardNotesOwnerRequest, index: number) => Promise<number> | number;
+      onProgress: (completed: number) => void;
+    },
+  ): Promise<CardNotesOwnerResult[]>;
+  runApplyPlan(
+    session: TSession,
+    entrySystemId: string,
+    owners: PlannedOwnerBefore[],
+    steps: CloudStep[],
+    options: ExecuteApplyPlanOptions,
+  ): Promise<void>;
   runTransmit(
     session: TSession,
     entrySystemId: string,
@@ -130,12 +160,16 @@ export const defaultOperationBackend: OperationBackend<DoorKingSession> = {
     return getActiveSendSlots(sched, entrySystemId);
   },
 
-  readProjection(session, binding, deadlineAt) {
-    return readFullProjection(session, binding, { deadlineAt });
+  readProjection(session, binding, deadlineAt, options) {
+    return readFullProjection(session, binding, { deadlineAt, ...options });
   },
 
-  runApplyStep(session, entrySystemId, step, options) {
-    return executeCloudStep(session, entrySystemId, step, options);
+  readCardNotes(session, entrySystemId, owners, directoryIndex, options) {
+    return readCardNotes(session, entrySystemId, owners, directoryIndex, options);
+  },
+
+  runApplyPlan(session, entrySystemId, owners, steps, options) {
+    return executeApplyPlan(session, entrySystemId, owners, steps, options);
   },
 
   runTransmit(session, entrySystemId, transferMode, options) {
@@ -143,7 +177,7 @@ export const defaultOperationBackend: OperationBackend<DoorKingSession> = {
   },
 };
 
-type StopReason = 'cancel' | 'shutdown';
+type StopReason = 'cancel' | 'shutdown' | 'grant_expired';
 
 type OperationOutcome =
   { kind: 'completed' } | { kind: 'cancelled' } | { kind: 'failed'; error: unknown };
@@ -151,12 +185,23 @@ type OperationOutcome =
 interface StoredProjection {
   fetchedAt: string;
   projection: PortalProjection;
+  directoryIndex: ProjectionDirectoryIndex;
+}
+
+interface CardNotesJobState {
+  hash: string;
+  status: 'running' | 'done' | 'failed';
+  completed: number;
+  total: number;
+  owners: CardNotesOwnerResult[] | null;
+  error: SidecarOperationError | null;
 }
 
 interface OperationRecord<TSession> {
   operationId: string;
   binding: GateBinding;
   phase: OperationPhase;
+  applyCompleted: boolean;
   progress: {
     completed: number;
     total: number;
@@ -171,9 +216,14 @@ interface OperationRecord<TSession> {
   error: SidecarOperationError | null;
   preflightProjection: StoredProjection | null;
   appliedProjection: StoredProjection | null;
+  cardNotes: CardNotesJobState | null;
   commands: Partial<Record<OperationCommand, string>>;
-  phaseDeadlineAt: number;
-  waitingTimer: NodeJS.Timeout | null;
+  grantUntil: number;
+  /** Handoff-sized limit reserved for directory grid reads (never extends `grantUntil`). */
+  gridReadTimeoutMs: number;
+  sessionFailed: boolean;
+  grantTimer: NodeJS.Timeout | null;
+  grantWaiter: PromiseWithResolvers<void> | null;
   evictionTimer: NodeJS.Timeout | null;
   terminalAt: number | null;
   lease: SessionLease<TSession> | null;
@@ -204,6 +254,12 @@ function hashCommandPayload(payload: unknown): string {
   return createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex');
 }
 
+function hashesEqual(expected: string, actual: string): boolean {
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const actualBuf = Buffer.from(actual, 'utf8');
+  return expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
+}
+
 const SAFE_ERROR_MESSAGES: Record<string, string> = {
   AUTH_FAILED: 'DK Cloud authentication failed.',
   SESSION_EXPIRED: 'DK Cloud session expired.',
@@ -213,6 +269,7 @@ const SAFE_ERROR_MESSAGES: Record<string, string> = {
   CLOUD_TRANSPORT_ERROR: 'Failed to communicate with DK Cloud.',
   CLOUD_INCOMPLETE_READ: 'DK Cloud returned an incomplete response.',
   SIDECAR_BUSY: 'Sidecar session pool is busy.',
+  VALIDATION_ERROR: 'Invalid request payload.',
   OPERATION_NOT_FOUND: 'Operation not found.',
   OPERATION_PAYLOAD_MISMATCH: 'Operation payload does not match the initial request.',
   INVALID_PHASE: 'Operation is not in a valid phase for this command.',
@@ -288,6 +345,8 @@ export class OperationManager<TSession = DoorKingSession> {
 
   /**
    * Reserves lock and slot capacity before returning `202`, then runs `preflight`.
+   * Requires `gridReadTimeoutMs` explicitly and refuses immediately if `grantUntil`
+   * leaves less room than one grid read needs.
    * On busy admission, removes the record so the operation ID may be retried cleanly.
    * On cancel during admission, settles `cancelled`, keeps the record, and returns `202` with `phase: 'cancelled'`.
    */
@@ -295,7 +354,8 @@ export class OperationManager<TSession = DoorKingSession> {
     operationId: string,
     credentials: DkCloudCredentials,
     binding: GateBinding,
-    deadlineAt: number,
+    gridReadTimeoutMs: number,
+    grantUntil: number,
   ): Promise<OperationAcceptedResponse> {
     this.assertNotShuttingDown();
     const normalizedBinding = normalizeBinding(binding);
@@ -315,7 +375,12 @@ export class OperationManager<TSession = DoorKingSession> {
           this.checkHash(current, 'preflight', hash);
           await current.admitted.promise;
           this.assertNotShuttingDown();
-          return { operationId, phase: current.phase };
+          return {
+            operationId,
+            phase: current.phase,
+            applyCompleted: current.applyCompleted,
+            appliedSteps: [...current.appliedSteps],
+          };
         }
         const repeat = this.checkCommandIdempotency(current, 'preflight', hash);
         if (repeat !== null) {
@@ -328,10 +393,19 @@ export class OperationManager<TSession = DoorKingSession> {
       }
     }
 
+    if (grantUntil - this.now() < gridReadTimeoutMs) {
+      throw new DkCloudOperationError(
+        'VALIDATION_ERROR',
+        `grantUntil must leave at least gridReadTimeoutMs (${gridReadTimeoutMs}ms).`,
+        { command: 'preflight', min: gridReadTimeoutMs },
+      );
+    }
+
     const op: OperationRecord<TSession> = {
       operationId,
       binding: normalizedBinding,
       phase: 'preflight',
+      applyCompleted: false,
       progress: { completed: 0, total: 1, skipped: 0 },
       appliedSteps: [],
       dataCommSessionId: null,
@@ -341,9 +415,13 @@ export class OperationManager<TSession = DoorKingSession> {
       error: null,
       preflightProjection: null,
       appliedProjection: null,
+      cardNotes: null,
       commands: { preflight: hash },
-      phaseDeadlineAt: deadlineAt,
-      waitingTimer: null,
+      grantUntil,
+      gridReadTimeoutMs,
+      sessionFailed: false,
+      grantTimer: null,
+      grantWaiter: null,
       evictionTimer: null,
       terminalAt: null,
       lease: null,
@@ -354,25 +432,54 @@ export class OperationManager<TSession = DoorKingSession> {
       work: null,
     };
     this.operations.set(operationId, op);
+    this.armGrantTimer(op);
 
-    this.launchWork(op, () =>
-      this.executePreflight(op, credentials, normalizedBinding, deadlineAt),
-    );
+    this.launchWork(op, () => this.executePreflight(op, credentials, normalizedBinding));
     await op.admitted.promise;
     this.assertNotShuttingDown();
-    return { operationId, phase: op.phase };
+    return {
+      operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+    };
+  }
+
+  /**
+   * Monotonically advances `grantUntil` for a non-terminal operation.
+   * An earlier or equal value changes nothing and returns the current grant.
+   */
+  renewLease(operationId: string, grantUntil: number): LeaseRenewalResponse {
+    const op = this.requireOperation(operationId);
+    if (op.terminalStatus !== null) {
+      throw new DkCloudOperationError(
+        'INVALID_PHASE',
+        `Cannot renew lease for terminal operation ${operationId} in phase ${op.phase}.`,
+      );
+    }
+    this.grantLease(op, grantUntil);
+    return {
+      operationId: op.operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+      grantUntil: op.grantUntil,
+    };
   }
 
   /**
    * Starts (or idempotently repeats) the `apply` stage for `operationId`.
    * Rejects a different binding with `409 BINDING_MISMATCH` before any phase change.
+   * `grantUntil` is granted by `api` and never extended by the sidecar itself.
    */
   startApply(
     operationId: string,
     _credentials: DkCloudCredentials,
     binding: GateBinding,
+    owners: PlannedOwnerBefore[],
     steps: CloudStep[],
-    deadlineAt: number,
+    stepTimeoutMs: number,
+    grantUntil: number,
   ): OperationAcceptedResponse {
     this.assertNotShuttingDown();
     const op = this.requireOperation(operationId);
@@ -383,11 +490,15 @@ export class OperationManager<TSession = DoorKingSession> {
       command: 'apply',
       operationId,
       binding: normalizedBinding,
+      owners,
       steps,
     });
     const repeat = this.checkCommandIdempotency(op, 'apply', hash);
     if (repeat !== null) {
       return repeat;
+    }
+    if (op.work !== null) {
+      throw new DkCloudBusyError(`Operation ${operationId} is busy running another command.`);
     }
     if (op.phase !== 'preflight_ready') {
       throw new DkCloudOperationError(
@@ -395,21 +506,36 @@ export class OperationManager<TSession = DoorKingSession> {
         `Cannot apply operation ${operationId} from phase ${op.phase}.`,
       );
     }
+    const requiredMs = Math.max(op.gridReadTimeoutMs, stepTimeoutMs);
+    if (grantUntil - this.now() < requiredMs) {
+      throw new DkCloudOperationError(
+        'VALIDATION_ERROR',
+        `grantUntil must leave at least max(gridReadTimeoutMs, stepTimeoutMs) (${requiredMs}ms).`,
+        { command: 'apply', min: requiredMs },
+      );
+    }
 
-    this.clearWaitingTimer(op);
+    op.cardNotes = null;
     op.commands.apply = hash;
-    op.phaseDeadlineAt = deadlineAt;
+    this.grantLease(op, grantUntil);
     op.phase = 'applying';
     op.progress = { completed: 0, total: steps.length, skipped: 0 };
     op.error = null;
-    this.launchWork(op, () => this.executeApply(op, normalizedBinding, steps, deadlineAt));
-    return { operationId, phase: op.phase };
+    this.launchWork(op, () =>
+      this.executeApply(op, normalizedBinding, owners, steps, stepTimeoutMs),
+    );
+    return {
+      operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+    };
   }
 
   /**
    * Starts (or idempotently repeats) the `transmit` stage for `operationId`.
-   * `deadlineAt` gates the `#btnOK` click; `settleDeadlineAt` caps completion polling
-   * and is excluded from the idempotency hash.
+   * `deadlineAt` gates the `#btnOK` click; `settleDeadlineAt` caps completion polling;
+   * `grantUntil` must be `>= settleDeadlineAt`. All three are excluded from idempotency.
    */
   startTransmit(
     operationId: string,
@@ -418,8 +544,23 @@ export class OperationManager<TSession = DoorKingSession> {
     transferMode: 'delta' | 'full',
     deadlineAt: number,
     settleDeadlineAt: number,
+    grantUntil: number,
   ): OperationAcceptedResponse {
     this.assertNotShuttingDown();
+    if (settleDeadlineAt < deadlineAt) {
+      throw new DkCloudOperationError(
+        'VALIDATION_ERROR',
+        'settleDeadlineAt must be >= deadlineAt.',
+        { command: 'transmit' },
+      );
+    }
+    if (grantUntil < settleDeadlineAt) {
+      throw new DkCloudOperationError(
+        'VALIDATION_ERROR',
+        'grantUntil must be >= settleDeadlineAt.',
+        { command: 'transmit' },
+      );
+    }
     const op = this.requireOperation(operationId);
     const normalizedBinding = normalizeBinding(binding);
     this.assertMatchingBinding(op, normalizedBinding);
@@ -434,6 +575,9 @@ export class OperationManager<TSession = DoorKingSession> {
     if (repeat !== null) {
       return repeat;
     }
+    if (op.work !== null) {
+      throw new DkCloudBusyError(`Operation ${operationId} is busy running another command.`);
+    }
     if (op.phase !== 'applied') {
       throw new DkCloudOperationError(
         'INVALID_PHASE',
@@ -441,16 +585,21 @@ export class OperationManager<TSession = DoorKingSession> {
       );
     }
 
-    this.clearWaitingTimer(op);
+    op.cardNotes = null;
     op.commands.transmit = hash;
-    op.phaseDeadlineAt = deadlineAt;
+    this.grantLease(op, grantUntil);
     op.phase = 'transmitting';
     op.progress = { completed: 0, total: 1, skipped: 0 };
     op.error = null;
     this.launchWork(op, () =>
       this.executeTransmit(op, normalizedBinding, transferMode, deadlineAt, settleDeadlineAt),
     );
-    return { operationId, phase: op.phase };
+    return {
+      operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+    };
   }
 
   /**
@@ -464,6 +613,7 @@ export class OperationManager<TSession = DoorKingSession> {
       return {
         operationId,
         phase: 'cancelled',
+        applyCompleted: op.applyCompleted,
         appliedSteps: [...op.appliedSteps],
       };
     }
@@ -481,7 +631,7 @@ export class OperationManager<TSession = DoorKingSession> {
     }
 
     this.requestStop(op, 'cancel');
-    this.clearWaitingTimer(op);
+    this.clearGrantTimer(op);
     if (op.work !== null) {
       await op.work;
     }
@@ -502,6 +652,7 @@ export class OperationManager<TSession = DoorKingSession> {
     return {
       operationId,
       phase: 'cancelled',
+      applyCompleted: op.applyCompleted,
       appliedSteps: [...op.appliedSteps],
     };
   }
@@ -512,6 +663,7 @@ export class OperationManager<TSession = DoorKingSession> {
     return {
       operationId: op.operationId,
       phase: op.phase,
+      applyCompleted: op.applyCompleted,
       progress: {
         completed: op.progress.completed,
         total: op.progress.total,
@@ -523,6 +675,7 @@ export class OperationManager<TSession = DoorKingSession> {
       sendTriggered: op.sendTriggered,
       activeSendSlots: [...op.activeSendSlots],
       terminalStatus: op.terminalStatus,
+      grantUntil: op.terminalStatus === null ? op.grantUntil : null,
       error: op.error !== null ? { ...op.error } : null,
     };
   }
@@ -542,6 +695,96 @@ export class OperationManager<TSession = DoorKingSession> {
       phase,
       fetchedAt: stored.fetchedAt,
       projection: stored.projection,
+    };
+  }
+
+  /**
+   * Starts (or idempotently repeats) an async card-notes read under the operation's
+   * active lease. `grantUntil` is granted by `api` and never extended by the sidecar itself.
+   * Never changes `phase`, `appliedSteps`, or dispatch evidence.
+   */
+  startCardNotes(
+    operationId: string,
+    owners: CardNotesOwnerRequest[],
+    ownerTimeoutMs: number,
+    grantUntil: number,
+  ): OperationAcceptedResponse {
+    this.assertNotShuttingDown();
+    const op = this.requireOperation(operationId);
+    if (op.phase !== 'preflight_ready' && op.phase !== 'applied') {
+      throw new DkCloudOperationError(
+        'INVALID_PHASE',
+        `Cannot read card notes for operation ${operationId} from phase ${op.phase}.`,
+      );
+    }
+    const hash = hashCommandPayload({
+      command: 'card-notes',
+      operationId,
+      phase: op.phase,
+      owners,
+    });
+    const sameRequest = op.cardNotes !== null && hashesEqual(op.cardNotes.hash, hash);
+    if (sameRequest) {
+      return {
+        operationId,
+        phase: op.phase,
+        applyCompleted: op.applyCompleted,
+        appliedSteps: [...op.appliedSteps],
+      };
+    }
+    if (op.work !== null) {
+      throw new DkCloudBusyError(`Operation ${operationId} is busy running another command.`);
+    }
+    const requiredMs = Math.max(op.gridReadTimeoutMs, ownerTimeoutMs);
+    if (grantUntil - this.now() < requiredMs) {
+      throw new DkCloudOperationError(
+        'VALIDATION_ERROR',
+        `grantUntil must leave at least max(gridReadTimeoutMs, ownerTimeoutMs) (${requiredMs}ms).`,
+        { command: 'card-notes', min: requiredMs },
+      );
+    }
+    const session = this.requireLeaseSession(op);
+
+    this.grantLease(op, grantUntil);
+    const job: CardNotesJobState = {
+      hash,
+      status: 'running',
+      completed: 0,
+      total: owners.length,
+      owners: null,
+      error: null,
+    };
+    op.cardNotes = job;
+    this.launchWork(op, () => this.executeCardNotes(op, job, session, owners, ownerTimeoutMs));
+    return {
+      operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+    };
+  }
+
+  /** Returns the current async card-notes job status and owners (only when `done`). */
+  getCardNotes(operationId: string): OperationCardNotesResponse {
+    const op = this.requireOperation(operationId);
+    const job = op.cardNotes;
+    if (job === null || (op.terminalStatus !== null && job.status === 'done')) {
+      throw new DkCloudOperationError(
+        'PROJECTION_NOT_READY',
+        `Card notes are not available for operation ${operationId}.`,
+      );
+    }
+    return {
+      operationId: op.operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+      status: job.status,
+      completed: job.completed,
+      total: job.total,
+      grantUntil: op.terminalStatus === null ? op.grantUntil : null,
+      ...(job.status === 'done' && job.owners !== null ? { owners: job.owners } : {}),
+      ...(job.status === 'failed' && job.error !== null ? { error: job.error } : {}),
     };
   }
 
@@ -565,7 +808,7 @@ export class OperationManager<TSession = DoorKingSession> {
     this.shuttingDown = true;
     const ops = [...this.operations.values()];
     for (const op of ops) {
-      this.clearWaitingTimer(op);
+      this.clearGrantTimer(op);
       this.clearEvictionTimer(op);
       this.requestStop(op, 'shutdown');
     }
@@ -613,6 +856,23 @@ export class OperationManager<TSession = DoorKingSession> {
       op.stopReason = reason;
       op.stopController.abort(reason);
     }
+    const waiter = op.grantWaiter;
+    if (waiter !== null) {
+      op.grantWaiter = null;
+      waiter.resolve();
+    }
+  }
+
+  private throwIfStopped(op: OperationRecord<TSession>): void {
+    if (op.stopReason === 'cancel') {
+      throw new DkCloudBusyError('Operation cancelled.');
+    }
+    if (op.stopReason === 'shutdown') {
+      throw new DkCloudBusyError('Sidecar is shutting down.');
+    }
+    if (op.stopReason === 'grant_expired') {
+      throw new DkCloudTimeoutError('Operation grant expired.');
+    }
   }
 
   private isCancelRequested(op: OperationRecord<TSession>): boolean {
@@ -635,14 +895,62 @@ export class OperationManager<TSession = DoorKingSession> {
     op.admitted.reject(error);
   }
 
+  private grantLease(op: OperationRecord<TSession>, targetGrantUntil: number): void {
+    if (targetGrantUntil > op.grantUntil) {
+      op.grantUntil = targetGrantUntil;
+      const waiter = op.grantWaiter;
+      if (waiter !== null) {
+        op.grantWaiter = null;
+        waiter.resolve();
+      }
+      if (op.terminalStatus === null) {
+        this.armGrantTimer(op);
+      }
+    }
+  }
+
+  private async waitForGrantFit(
+    op: OperationRecord<TSession>,
+    limitMs: number,
+    label: string,
+  ): Promise<number> {
+    while (true) {
+      this.throwIfStopped(op);
+      const now = this.now();
+      if (now >= op.grantUntil) {
+        this.requestStop(op, 'grant_expired');
+        throw new DkCloudTimeoutError(`Grant expired before ${label}.`);
+      }
+      const candidate = now + limitMs;
+      if (candidate <= op.grantUntil) {
+        return candidate;
+      }
+      const waiter = Promise.withResolvers<void>();
+      op.grantWaiter = waiter;
+      const onAbort = (): void => {
+        if (op.grantWaiter === waiter) {
+          op.grantWaiter = null;
+        }
+        waiter.resolve();
+      };
+      op.stopController.signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        await waiter.promise;
+      } finally {
+        op.stopController.signal.removeEventListener('abort', onAbort);
+        if (op.grantWaiter === waiter) {
+          op.grantWaiter = null;
+        }
+      }
+    }
+  }
+
   private checkHash(op: OperationRecord<TSession>, command: OperationCommand, hash: string): void {
     const recorded = op.commands[command];
     if (recorded === undefined) {
       return;
     }
-    const expectedBuf = Buffer.from(recorded, 'utf8');
-    const actualBuf = Buffer.from(hash, 'utf8');
-    if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+    if (!hashesEqual(recorded, hash)) {
       throw new DkCloudOperationError(
         'OPERATION_PAYLOAD_MISMATCH',
         `Payload for (${op.operationId}, ${command}) does not match the initial request.`,
@@ -660,7 +968,12 @@ export class OperationManager<TSession = DoorKingSession> {
       return null;
     }
     this.checkHash(op, command, hash);
-    return { operationId: op.operationId, phase: op.phase };
+    return {
+      operationId: op.operationId,
+      phase: op.phase,
+      applyCompleted: op.applyCompleted,
+      appliedSteps: [...op.appliedSteps],
+    };
   }
 
   private launchWork(op: OperationRecord<TSession>, run: () => Promise<void>): void {
@@ -669,13 +982,8 @@ export class OperationManager<TSession = DoorKingSession> {
         return;
       }
       op.work = null;
-      if (
-        !this.shuttingDown &&
-        !this.isCancelRequested(op) &&
-        op.terminalStatus === null &&
-        (op.phase === 'preflight_ready' || op.phase === 'applied')
-      ) {
-        this.armWaitingTimer(op);
+      if (!this.settleIfStopped(op) && op.terminalStatus === null) {
+        this.armGrantTimer(op);
       }
     });
     op.work = work;
@@ -690,12 +998,15 @@ export class OperationManager<TSession = DoorKingSession> {
   private dropProjections(op: OperationRecord<TSession>): void {
     op.preflightProjection = null;
     op.appliedProjection = null;
+    if (op.cardNotes !== null) {
+      op.cardNotes.owners = null;
+    }
   }
 
-  private clearWaitingTimer(op: OperationRecord<TSession>): void {
-    if (op.waitingTimer !== null) {
-      clearTimeout(op.waitingTimer);
-      op.waitingTimer = null;
+  private clearGrantTimer(op: OperationRecord<TSession>): void {
+    if (op.grantTimer !== null) {
+      clearTimeout(op.grantTimer);
+      op.grantTimer = null;
     }
   }
 
@@ -706,24 +1017,37 @@ export class OperationManager<TSession = DoorKingSession> {
     }
   }
 
-  private armWaitingTimer(op: OperationRecord<TSession>): void {
-    this.clearWaitingTimer(op);
+  private armGrantTimer(op: OperationRecord<TSession>): void {
+    this.clearGrantTimer(op);
     if (this.shuttingDown || op.terminalStatus !== null) {
       return;
     }
-    const remainingMs = op.phaseDeadlineAt - this.now();
+    const remainingMs = op.grantUntil - this.now();
     if (remainingMs <= 0) {
-      this.settleIfExpired(op);
+      if (op.work === null) {
+        this.settleIfExpired(op);
+      } else {
+        this.requestStop(op, 'grant_expired');
+      }
       return;
     }
     const delayMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
-    op.waitingTimer = setTimeout(() => {
-      op.waitingTimer = null;
-      if (!this.settleIfExpired(op)) {
-        this.armWaitingTimer(op);
+    op.grantTimer = setTimeout(() => {
+      op.grantTimer = null;
+      if (op.terminalStatus !== null) {
+        return;
+      }
+      if (this.now() < op.grantUntil) {
+        this.armGrantTimer(op);
+        return;
+      }
+      if (op.work === null) {
+        this.settleIfExpired(op);
+      } else {
+        this.requestStop(op, 'grant_expired');
       }
     }, delayMs);
-    op.waitingTimer.unref();
+    op.grantTimer.unref();
   }
 
   private armEvictionTimer(op: OperationRecord<TSession>): void {
@@ -751,7 +1075,12 @@ export class OperationManager<TSession = DoorKingSession> {
     if (op.terminalStatus !== null) {
       return;
     }
-    this.clearWaitingTimer(op);
+    this.clearGrantTimer(op);
+    const waiter = op.grantWaiter;
+    if (waiter !== null) {
+      op.grantWaiter = null;
+      waiter.resolve();
+    }
     if (outcome.kind === 'completed') {
       op.phase = 'transmit_complete';
       op.terminalStatus = 'completed';
@@ -771,7 +1100,7 @@ export class OperationManager<TSession = DoorKingSession> {
 
     const lease = op.lease;
     op.lease = null;
-    lease?.release(disposition);
+    lease?.release(op.sessionFailed ? 'discard' : disposition);
 
     this.armEvictionTimer(op);
   }
@@ -784,7 +1113,7 @@ export class OperationManager<TSession = DoorKingSession> {
     ) {
       return false;
     }
-    if (this.now() < op.phaseDeadlineAt) {
+    if (this.now() < op.grantUntil) {
       return false;
     }
     const error =
@@ -819,6 +1148,18 @@ export class OperationManager<TSession = DoorKingSession> {
       );
       return true;
     }
+    if (op.stopReason === 'grant_expired') {
+      const error =
+        op.appliedSteps.length > 0
+          ? new DkCloudOperationError(
+              'CLOUD_PARTIAL_APPLY',
+              'Operation grant expired with partial portal writes.',
+              { appliedStepCount: op.appliedSteps.length },
+            )
+          : new DkCloudTimeoutError('Operation grant expired.');
+      this.settle(op, { kind: 'failed', error }, 'discard');
+      return true;
+    }
     return false;
   }
 
@@ -831,7 +1172,11 @@ export class OperationManager<TSession = DoorKingSession> {
       this.settle(op, { kind: 'cancelled' }, disposition);
       return;
     }
-    this.settle(op, { kind: 'failed', error }, disposition);
+    const settledError =
+      op.stopReason === 'grant_expired' && error instanceof DkCloudBusyError
+        ? new DkCloudTimeoutError('Operation grant expired.')
+        : error;
+    this.settle(op, { kind: 'failed', error: settledError }, disposition);
   }
 
   private requireLeaseSession(op: OperationRecord<TSession>): TSession {
@@ -844,19 +1189,91 @@ export class OperationManager<TSession = DoorKingSession> {
     return session;
   }
 
+  private async executeCardNotes(
+    op: OperationRecord<TSession>,
+    job: CardNotesJobState,
+    session: TSession,
+    owners: CardNotesOwnerRequest[],
+    ownerTimeoutMs: number,
+  ): Promise<void> {
+    try {
+      const stored = op.phase === 'applied' ? op.appliedProjection : op.preflightProjection;
+      if (stored === null) {
+        throw new DkCloudOperationError(
+          'PROJECTION_NOT_READY',
+          `Projection for phase ${op.phase} is not available yet for operation ${op.operationId}.`,
+        );
+      }
+      const result = await this.backend.readCardNotes(
+        session,
+        op.binding.entrySystemId,
+        owners,
+        stored.directoryIndex,
+        {
+          deadlineAt: op.grantUntil,
+          signal: op.stopController.signal,
+          onGridReadStart: async (label?: string) => {
+            const stage = label ?? 'directory';
+            const deadlineAt = await this.waitForGrantFit(
+              op,
+              op.gridReadTimeoutMs,
+              `card-notes ${stage} grid read`,
+            );
+            op.progress.currentStep = `card_notes:${stage}`;
+            return deadlineAt;
+          },
+          onGridReadComplete: () => {
+            delete op.progress.currentStep;
+          },
+          onOwnerStart: (owner) =>
+            this.waitForGrantFit(op, ownerTimeoutMs, `card-notes owner ${owner.directoryCode}`),
+          onProgress: (completed) => {
+            job.completed = completed;
+          },
+        },
+      );
+      if (this.settleIfStopped(op)) {
+        job.status = 'failed';
+        job.owners = null;
+        job.error = toSafeOperationError(
+          op.stopReason === 'grant_expired'
+            ? new DkCloudTimeoutError('Operation grant expired.')
+            : new DkCloudBusyError('Card notes read stopped.'),
+        );
+        return;
+      }
+      job.status = 'done';
+      job.completed = result.length;
+      job.owners = result;
+      job.error = null;
+    } catch (error) {
+      if (!this.isCancelRequested(op) && !this.shuttingDown) {
+        op.sessionFailed = true;
+      }
+      const reportedError =
+        op.stopReason === 'grant_expired' && error instanceof DkCloudBusyError
+          ? new DkCloudTimeoutError('Operation grant expired.')
+          : error;
+      this.settleIfStopped(op);
+      job.status = 'failed';
+      job.owners = null;
+      job.error = toSafeOperationError(reportedError);
+    }
+  }
+
   private async executePreflight(
     op: OperationRecord<TSession>,
     credentials: DkCloudCredentials,
     binding: GateBinding,
-    deadlineAt: number,
   ): Promise<void> {
     let lease: SessionLease<TSession>;
     try {
       lease = await this.leaseProvider.admit(credentials, {
-        deadlineAt,
+        deadlineAt: op.grantUntil,
         signal: op.stopController.signal,
       });
     } catch (error) {
+      this.clearGrantTimer(op);
       if (this.isCancelRequested(op)) {
         this.settle(op, { kind: 'cancelled' }, 'reuse');
         this.resolveAdmitted(op);
@@ -869,6 +1286,7 @@ export class OperationManager<TSession = DoorKingSession> {
 
     op.lease = lease;
     if (this.shuttingDown) {
+      this.clearGrantTimer(op);
       this.operations.delete(op.operationId);
       const shutdownError = new DkCloudBusyError('Sidecar is shutting down.');
       this.settle(op, { kind: 'failed', error: shutdownError }, 'reuse');
@@ -883,22 +1301,48 @@ export class OperationManager<TSession = DoorKingSession> {
     this.resolveAdmitted(op);
 
     try {
-      this.assertBeforeDeadline(deadlineAt, 'Preflight deadline expired before opening session.');
-      const session = await lease.open();
+      this.assertBeforeDeadline(op.grantUntil, 'Preflight grant expired before opening session.');
+      const session = await lease.open(op.stopController.signal);
       if (this.settleIfStopped(op)) {
         return;
       }
-      this.assertBeforeDeadline(deadlineAt, 'Preflight deadline expired before portal read.');
-      const result = await this.backend.readProjection(session, binding, deadlineAt);
+      const firstDeadlineAt = await this.waitForGrantFit(
+        op,
+        op.gridReadTimeoutMs,
+        'preflight read',
+      );
+      const result = await this.backend.readProjection(session, binding, firstDeadlineAt, {
+        signal: op.stopController.signal,
+        onItemStart: async (itemName) => {
+          const itemDeadlineAt = await this.waitForGrantFit(
+            op,
+            op.gridReadTimeoutMs,
+            `preflight ${itemName}`,
+          );
+          op.progress.currentStep = itemName;
+          return itemDeadlineAt;
+        },
+        onItemComplete: (_itemName, completed) => {
+          op.progress.completed = completed;
+          if (completed > op.progress.total) {
+            op.progress.total = completed;
+          }
+        },
+      });
       if (this.settleIfStopped(op)) {
         return;
       }
+      delete op.progress.currentStep;
       op.preflightProjection = {
         fetchedAt: result.projection.fetchedAt,
         projection: result.projection,
+        directoryIndex: result.directoryIndex,
       };
       op.activeSendSlots = [...result.activeSendSlots];
-      op.progress.completed = 1;
+      if (op.progress.completed < 1) {
+        op.progress.completed = 1;
+      }
+      op.progress.total = op.progress.completed;
       op.phase = 'preflight_ready';
     } catch (error) {
       this.settleFailure(op, error, 'discard');
@@ -934,68 +1378,117 @@ export class OperationManager<TSession = DoorKingSession> {
   private async executeApply(
     op: OperationRecord<TSession>,
     binding: GateBinding,
+    owners: PlannedOwnerBefore[],
     steps: CloudStep[],
-    deadlineAt: number,
+    stepTimeoutMs: number,
   ): Promise<void> {
     try {
       const session = this.requireLeaseSession(op);
-      await this.runPreWriteChecks(op, session, binding, deadlineAt);
+      const checkDeadlineAt = await this.waitForGrantFit(
+        op,
+        stepTimeoutMs,
+        'apply pre-write checks',
+      );
+      await this.runPreWriteChecks(op, session, binding, checkDeadlineAt);
       if (this.settleIfStopped(op)) {
         return;
       }
 
-      for (const step of steps) {
-        if (this.settleIfStopped(op)) {
-          return;
-        }
-        this.assertBeforeDeadline(deadlineAt, `Apply deadline expired before step ${step.stepId}.`);
-        op.progress.currentStep = step.stepId;
-
-        const tracker: { record: AppliedStepRecord | null } = { record: null };
-
-        const status = await this.backend.runApplyStep(session, binding.entrySystemId, step, {
-          deadlineAt,
-          onDispatch: () => {
-            if (tracker.record === null) {
-              tracker.record = {
-                stepId: step.stepId,
-                kind: step.kind,
-                status: 'indeterminate',
-                at: new Date(this.now()).toISOString(),
-              };
-              op.appliedSteps.push(tracker.record);
-            }
-          },
-        });
-
-        if (status === 'skipped_idempotent') {
-          op.progress.skipped += 1;
-        } else if (tracker.record !== null) {
-          tracker.record.status = 'applied';
-          tracker.record.at = new Date(this.now()).toISOString();
-        } else {
-          op.appliedSteps.push({
-            stepId: step.stepId,
-            kind: step.kind,
-            status: 'applied',
-            at: new Date(this.now()).toISOString(),
-          });
-        }
-        op.progress.completed += 1;
+      if (op.preflightProjection === null) {
+        throw new DkCloudOperationError(
+          'PROJECTION_NOT_READY',
+          `Preflight projection is not available yet for operation ${op.operationId}.`,
+        );
       }
+      const activeStepIndices = new Map<string, number>();
+      await this.backend.runApplyPlan(session, binding.entrySystemId, owners, steps, {
+        deadlineAt: op.grantUntil,
+        stepTimeoutMs,
+        expectedDirectory: op.preflightProjection.directoryIndex,
+        signal: op.stopController.signal,
+        onGridReadStart: async (label?: string) => {
+          const stage = label ?? 'read_directory';
+          const gridDeadlineAt = await this.waitForGrantFit(
+            op,
+            op.gridReadTimeoutMs,
+            `apply ${stage}`,
+          );
+          op.progress.currentStep = stage;
+          return gridDeadlineAt;
+        },
+        onGridReadComplete: () => {
+          delete op.progress.currentStep;
+        },
+        onStepStart: async (step) => {
+          op.progress.currentStep = step.stepId;
+          return this.waitForGrantFit(op, stepTimeoutMs, `step ${step.stepId}`);
+        },
+        onDispatch: (step) => {
+          if (!activeStepIndices.has(step.stepId)) {
+            const record: AppliedStepRecord = {
+              stepId: step.stepId,
+              kind: step.kind,
+              status: 'indeterminate',
+              at: new Date(this.now()).toISOString(),
+            };
+            activeStepIndices.set(step.stepId, op.appliedSteps.length);
+            op.appliedSteps.push(record);
+          }
+        },
+        onStepComplete: (step, status) => {
+          const idx = activeStepIndices.get(step.stepId);
+          const existing = idx !== undefined ? op.appliedSteps[idx] : undefined;
+          if (status === 'skipped_idempotent') {
+            op.progress.skipped += 1;
+          } else if (idx !== undefined && existing !== undefined) {
+            op.appliedSteps[idx] = {
+              stepId: existing.stepId,
+              kind: existing.kind,
+              status: 'applied',
+              at: new Date(this.now()).toISOString(),
+            };
+          } else {
+            op.appliedSteps.push({
+              stepId: step.stepId,
+              kind: step.kind,
+              status: 'applied',
+              at: new Date(this.now()).toISOString(),
+            });
+          }
+          op.progress.completed += 1;
+        },
+      });
 
+      op.applyCompleted = true;
       delete op.progress.currentStep;
       if (this.settleIfStopped(op)) {
         return;
       }
-      this.assertBeforeDeadline(deadlineAt, 'Apply deadline expired before post-apply read.');
-      const postRead = await this.backend.readProjection(session, binding, deadlineAt);
+      const postReadDeadlineAt = await this.waitForGrantFit(
+        op,
+        op.gridReadTimeoutMs,
+        'post-apply read',
+      );
+      const postRead = await this.backend.readProjection(session, binding, postReadDeadlineAt, {
+        signal: op.stopController.signal,
+        onItemStart: async (itemName) => {
+          const itemDeadlineAt = await this.waitForGrantFit(
+            op,
+            op.gridReadTimeoutMs,
+            `post-apply ${itemName}`,
+          );
+          op.progress.currentStep = `post_apply:${itemName}`;
+          return itemDeadlineAt;
+        },
+      });
       if (this.settleIfStopped(op)) {
         return;
       }
+      delete op.progress.currentStep;
       op.appliedProjection = {
         fetchedAt: postRead.projection.fetchedAt,
         projection: postRead.projection,
+        directoryIndex: postRead.directoryIndex,
       };
       op.activeSendSlots = [...postRead.activeSendSlots];
       op.phase = 'applied';

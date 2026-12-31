@@ -41,6 +41,7 @@ import {
   updateHolidaySchedule,
   updateHoldOpen,
   updatePreferences,
+  updateRelayElevator,
   updateRelays,
   updateScheduledTransfers,
   updateSecurityLevel,
@@ -57,7 +58,11 @@ import {
 } from '../src/sdk/errors.ts';
 import { PRODUCTION_PORTAL_CONTRACT, type PortalContract } from '../src/sdk/portal-contract.ts';
 import type { DoorKingSession } from '../src/sdk/session.ts';
-import type { ScheduledTransfersData, SystemMessageUpdate } from '../src/sdk/types.ts';
+import type {
+  ScheduledTransfersData,
+  SystemMessageConfig,
+  SystemMessageUpdate,
+} from '../src/sdk/types.ts';
 import {
   launchTestBrowser,
   openMockSession,
@@ -1793,6 +1798,40 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       assert.deepEqual(portal.state.eightLineMessages, savedEight);
       assert.deepEqual(portal.state.eightLineInstructions, savedEightInstr);
 
+      // Active text changing on the return postback is re-read so verifyBefore catches drift and never saves.
+      await session.getContext().route('**/SysMsg.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          "mode === '8 Line' ? __sysMsgEightHtml : __sysMsgSingleHtml;",
+          "mode === '8 Line' ? __sysMsgEightHtml : __sysMsgSingleHtml.replace('NEW SINGLE', 'CONCURRENT EDIT');",
+        );
+        await route.fulfill({ response: res, body });
+      });
+      portal.state.sysMsgMode = 'Single Line';
+      portal.state.sysMsgModeSwitches = [];
+      portal.state.sysMsgSaveClicked = false;
+      let driftSeen: SystemMessageConfig | undefined;
+      await assert.rejects(
+        () =>
+          updateSystemMessage(
+            session,
+            '10001',
+            { mode: 'Single Line', singleLineMessage: 'OVERWRITE ATTEMPT' },
+            {
+              verifyBefore: (actual) => {
+                driftSeen = actual;
+                if (actual.singleLineMessage !== 'NEW SINGLE') {
+                  throw new Error(`active drift: ${actual.singleLineMessage}`);
+                }
+              },
+            },
+          ),
+        /active drift: CONCURRENT EDIT/,
+      );
+      assert.equal(portal.state.sysMsgSaveClicked, false);
+      assert.equal(driftSeen?.singleLineMessage, 'CONCURRENT EDIT');
+      await session.getContext().unroute('**/SysMsg.aspx*');
+
       // Portal failing to restore active radio fails closed with DkCloudIncompleteReadError.
       await session.getContext().route('**/SysMsg.aspx*', async (route) => {
         const res = await route.fetch();
@@ -1867,6 +1906,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
 
   test('Y-8: HolidaySchedule toggle accepts confirm dialog when contracted and toggles without dialog for none', async () => {
     try {
+      portal.state.holidaysForSecurityLevels = false;
       portal.state.holidayToggleDialog = true;
       const dialogSession = await openMockSession(
         browser,
@@ -1891,6 +1931,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         await dialogSession.close();
       }
 
+      portal.state.holidaysForSecurityLevels = false;
       portal.state.holidayToggleDialog = false;
       const noDialogSession = await openMockSession(browser, portal.baseUrl, 5000, {
         ...SYNTHETIC_PORTAL_CONTRACT,
@@ -1913,11 +1954,12 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         await noDialogSession.close();
       }
     } finally {
+      portal.state.holidaysForSecurityLevels = false;
       portal.state.holidayToggleDialog = true;
     }
   });
 
-  test('Z-1: popup save clicked before deadlineAt succeeds when portal answers after deadlineAt', async () => {
+  test('CC-1: popup save clicked before deadlineAt times out at deadlineAt when portal answers late', async () => {
     const session = await openMockSession(browser, portal.baseUrl, 5_000);
     const context = session.getContext();
     try {
@@ -1925,26 +1967,30 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         const res = await route.fetch();
         const body = (await res.text()).replace(
           /window\.__fireEndRequest\(null\);/g,
-          'window.__fireEndRequest(null, 450);',
+          'window.__fireEndRequest(null, 600);',
         );
         await route.fulfill({ response: res, body });
       });
 
       let dispatched = 0;
-      await updateSystemMessage(
-        session,
-        '10001',
-        {
-          mode: 'Single Line',
-          singleLineMessage: 'HELLO',
-          singleLineInstructions: 'DIAL',
-        },
-        {
-          deadlineAt: Date.now() + 250,
-          onDispatch: () => {
-            dispatched += 1;
-          },
-        },
+      await assert.rejects(
+        () =>
+          updateSystemMessage(
+            session,
+            '10001',
+            {
+              mode: 'Single Line',
+              singleLineMessage: 'HELLO',
+              singleLineInstructions: 'DIAL',
+            },
+            {
+              deadlineAt: Date.now() + 250,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            },
+          ),
+        DkCloudTimeoutError,
       );
       assert.equal(dispatched, 1);
     } finally {
@@ -2100,6 +2146,598 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         DkCloudValidationError,
       );
       assert.equal(dispatched, 0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('CC-7: updateRelays refuses values for ranges being switched off and settles all Tracker switches before filling relay fields', async () => {
+    const prevTracker = portal.state.trackerEnabled;
+    const prevT1 = portal.state.tracker1Enabled;
+    const prevT2 = portal.state.tracker2Enabled;
+    portal.state.trackerEnabled = true;
+    portal.state.tracker1Enabled = true;
+    portal.state.tracker2Enabled = true;
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      await assert.rejects(
+        () =>
+          updateRelays(session, '10001', [{ index: 11, time: '05' }], {
+            tracker1Enabled: false,
+          }),
+        DkCloudValidationError,
+      );
+      await assert.rejects(
+        () =>
+          updateRelays(session, '10001', [{ index: 3, description: 'Extra' }], {
+            tracker2Enabled: false,
+          }),
+        DkCloudValidationError,
+      );
+
+      let recordedOrder: string[] = [];
+      await session.getContext().route('**/__action*name=relayOrder*', async (route) => {
+        const parsed = new URL(route.request().url());
+        recordedOrder = JSON.parse(parsed.searchParams.get('order') ?? '[]') as string[];
+        await route.fulfill({ status: 200, body: 'ok' });
+      });
+      await session.getContext().route('**/Relays.aspx*', async (route) => {
+        const res = await route.fetch();
+        const original = await res.text();
+        const patched = original.replace(
+          '</body>',
+          `<script>
+            (function () {
+              window.__relayEventOrder = [];
+              document.addEventListener('click', function (ev) {
+                var id = ev.target && ev.target.id;
+                if (id === 'chkAddlRelaysTracker_1' || id === 'chkAddlRelaysTracker_2') {
+                  window.__relayEventOrder.push('toggle:' + id);
+                }
+              }, true);
+              document.addEventListener('input', function (ev) {
+                var id = ev.target && ev.target.id;
+                if (id === 'txtRelayTime_1' || id === 'txtRelayTime_2') {
+                  window.__relayEventOrder.push('fill:' + id);
+                }
+              }, true);
+              var origSave = window.__saveRelays;
+              window.__saveRelays = async function () {
+                await fetch('/__action?name=relayOrder&order=' + encodeURIComponent(JSON.stringify(window.__relayEventOrder)));
+                return origSave();
+              };
+            })();
+          </script></body>`,
+        );
+        await route.fulfill({ response: res, body: patched });
+      });
+
+      await updateRelays(
+        session,
+        '10001',
+        [
+          { index: 1, time: '05' },
+          { index: 2, time: '08' },
+        ],
+        { tracker1Enabled: false, tracker2Enabled: false },
+      );
+
+      const lastToggle = Math.max(
+        recordedOrder.indexOf('toggle:chkAddlRelaysTracker_1'),
+        recordedOrder.indexOf('toggle:chkAddlRelaysTracker_2'),
+      );
+      const firstFill = Math.min(
+        recordedOrder.indexOf('fill:txtRelayTime_1'),
+        recordedOrder.indexOf('fill:txtRelayTime_2'),
+      );
+      assert.ok(
+        lastToggle >= 0 && firstFill > lastToggle,
+        `Unexpected order: ${JSON.stringify(recordedOrder)}`,
+      );
+    } finally {
+      portal.state.trackerEnabled = prevTracker;
+      portal.state.tracker1Enabled = prevT1;
+      portal.state.tracker2Enabled = prevT2;
+      await session.close();
+    }
+  });
+
+  test('EE-3: every settings mutator gives up at the step deadline on a stalled page', async () => {
+    const cases: Array<{
+      name: string;
+      isPopup: boolean;
+      run: (session: DoorKingSession, deadlineAt: number) => Promise<void>;
+    }> = [
+      {
+        name: 'updateSystemInfo',
+        isPopup: false,
+        run: (s, deadlineAt) => updateSystemInfo(s, '10001', { talkTime: '10' }, { deadlineAt }),
+      },
+      {
+        name: 'updateHoldOpen',
+        isPopup: false,
+        run: (s, deadlineAt) =>
+          updateHoldOpen(
+            s,
+            '10001',
+            [
+              {
+                slot: 1,
+                beginTime: '08:00',
+                endTime: '17:00',
+                days: {
+                  sun: false,
+                  mon: true,
+                  tue: false,
+                  wed: false,
+                  thu: false,
+                  fri: false,
+                  sat: false,
+                },
+                relays: { 0: true },
+              },
+            ],
+            { deadlineAt },
+          ),
+      },
+      {
+        name: 'updateSecurityLevel',
+        isPopup: false,
+        run: (s, deadlineAt) =>
+          updateSecurityLevel(
+            s,
+            '10001',
+            {
+              level: '02',
+              timeZone: 1,
+              description: 'Stalled',
+              beginTime: '08:00',
+              endTime: '17:00',
+              days: {
+                sun: false,
+                mon: true,
+                tue: false,
+                wed: false,
+                thu: false,
+                fri: false,
+                sat: false,
+              },
+              relays: { 0: true },
+              floors: {},
+            },
+            { deadlineAt },
+          ),
+      },
+      {
+        name: 'updateAntiPassBack',
+        isPopup: false,
+        run: (s, deadlineAt) => updateAntiPassBack(s, '10001', { mode: 'Off' }, { deadlineAt }),
+      },
+      {
+        name: 'updateRelays',
+        isPopup: true,
+        run: (s, deadlineAt) =>
+          updateRelays(s, '10001', [{ index: 0, time: '05' }], {
+            deadlineAt,
+            verifyBefore: () => {},
+          }),
+      },
+      {
+        name: 'updateFacilityCodes',
+        isPopup: true,
+        run: (s, deadlineAt) => updateFacilityCodes(s, '10001', { enabled: false }, { deadlineAt }),
+      },
+      {
+        name: 'updateHolidaySchedule',
+        isPopup: true,
+        run: (s, deadlineAt) => updateHolidaySchedule(s, '10001', { holidays: [] }, { deadlineAt }),
+      },
+      {
+        name: 'updateSystemMessage',
+        isPopup: true,
+        run: (s, deadlineAt) =>
+          updateSystemMessage(
+            s,
+            '10001',
+            { mode: 'Single Line', singleLineMessage: 'Hi', singleLineInstructions: '' },
+            { deadlineAt },
+          ),
+      },
+      {
+        name: 'updateRelayElevator',
+        isPopup: true,
+        run: (s, deadlineAt) =>
+          updateRelayElevator(
+            s,
+            '10001',
+            { matrix: { 0: { 1: true } } },
+            {
+              deadlineAt,
+              verifyBefore: () => {},
+            },
+          ),
+      },
+      {
+        name: 'updateElevatorReferences',
+        isPopup: true,
+        run: (s, deadlineAt) =>
+          updateElevatorReferences(s, '10001', [{ index: 1, text: 'A', elevators: { 1: true } }], {
+            deadlineAt,
+            verifyBefore: () => {},
+          }),
+      },
+    ];
+
+    for (const c of cases) {
+      const session = await openMockSession(browser, portal.baseUrl, 30_000);
+      const originalGetPage = session.getPage.bind(session);
+      const ctx = session.getContext();
+      const originalNewPage = ctx.newPage.bind(ctx);
+      try {
+        let stallNow = !c.isPopup;
+        let readerReached = false;
+        const stallPage = (realPage: Page): Page => {
+          const realEvaluate = realPage.evaluate.bind(realPage);
+          return new Proxy(realPage, {
+            get(target, prop, receiver) {
+              if (prop === 'evaluate') {
+                return async (fn: unknown, arg?: unknown): Promise<unknown> => {
+                  if (!stallNow) {
+                    return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+                  }
+                  readerReached = true;
+                  return new Promise<never>(() => {});
+                };
+              }
+              const value: unknown = Reflect.get(target, prop, receiver);
+              if (typeof value === 'function') {
+                return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+              }
+              return value;
+            },
+          });
+        };
+        if (c.isPopup) {
+          ctx.newPage = async () => {
+            const popup = await originalNewPage();
+            const originalGoto = popup.goto.bind(popup);
+            const originalWait = popup.waitForSelector.bind(popup);
+            const proxy = stallPage(popup);
+            proxy.goto = originalGoto;
+            const wrappedWait = async (
+              ...args: Parameters<Page['waitForSelector']>
+            ): Promise<Awaited<ReturnType<Page['waitForSelector']>>> => {
+              const res = await originalWait(...args);
+              // Stall only after popup readiness completes so the reader itself (not the login probe) is exercised.
+              stallNow = true;
+              return res;
+            };
+            proxy.waitForSelector = wrappedWait as Page['waitForSelector'];
+            return proxy;
+          };
+        } else {
+          const patched = stallPage(originalGetPage());
+          session.getPage = () => patched;
+        }
+        const startedAt = Date.now();
+        await assert.rejects(() => c.run(session, startedAt + 250), DkCloudTimeoutError, c.name);
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(readerReached, true, `${c.name} must reach stalled reader evaluate`);
+        assert.ok(
+          elapsedMs < 2_500,
+          `${c.name} should fail at ~250ms step deadline (not 30s session), took ${elapsedMs}ms`,
+        );
+      } finally {
+        ctx.newPage = originalNewPage;
+        session.getPage = originalGetPage;
+        await session.close();
+      }
+    }
+  });
+
+  test('FF-3: Tracker toggles and settings mutators reach the click for step limits 1s, 60s, 120s, and 1800s', async () => {
+    const prevTracker = portal.state.trackerEnabled;
+    const prevT1 = portal.state.tracker1Enabled;
+    const prevT2 = portal.state.tracker2Enabled;
+    const stepLimitsMs = [1_000, 60_000, 120_000, 1_800_000] as const;
+
+    try {
+      for (const stepTimeoutMs of stepLimitsMs) {
+        portal.state.trackerEnabled = true;
+        portal.state.tracker1Enabled = false;
+        portal.state.tracker2Enabled = false;
+        const session = await openMockSession(browser, portal.baseUrl, 30_000);
+        try {
+          const answerReserveMs = Math.min(session.timeoutMs, Math.floor(stepTimeoutMs / 4));
+          const opts = () => ({
+            deadlineAt: Date.now() + stepTimeoutMs,
+            answerReserveMs,
+          });
+          let relayDispatches = 0;
+          await updateRelays(session, '10001', [{ index: 0, time: '05' }], {
+            tracker1Enabled: true,
+            tracker2Enabled: true,
+            ...opts(),
+            onDispatch: () => {
+              relayDispatches += 1;
+            },
+          });
+          // Two Tracker toggle clicks + Save click.
+          assert.equal(relayDispatches, 3, `updateRelays stepTimeoutMs=${stepTimeoutMs}`);
+
+          const checkSingleClick = async (
+            name: string,
+            run: (o: {
+              deadlineAt: number;
+              answerReserveMs: number;
+              onDispatch: () => void;
+            }) => Promise<void>,
+          ) => {
+            let dispatched = 0;
+            await run({
+              ...opts(),
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            });
+            assert.ok(dispatched >= 1, `${name} stepTimeoutMs=${stepTimeoutMs} must dispatch`);
+          };
+
+          await checkSingleClick('updateSystemInfo', (o) =>
+            updateSystemInfo(session, '10001', { talkTime: '10' }, o),
+          );
+          await checkSingleClick('updateHoldOpen', (o) =>
+            updateHoldOpen(
+              session,
+              '10001',
+              [
+                {
+                  slot: 1,
+                  beginTime: '08:00',
+                  endTime: '17:00',
+                  days: {
+                    sun: false,
+                    mon: true,
+                    tue: false,
+                    wed: false,
+                    thu: false,
+                    fri: false,
+                    sat: false,
+                  },
+                  relays: { 0: true },
+                },
+              ],
+              o,
+            ),
+          );
+          await checkSingleClick('updateSecurityLevel', (o) =>
+            updateSecurityLevel(
+              session,
+              '10001',
+              {
+                level: '02',
+                timeZone: 1,
+                description: 'FF3',
+                beginTime: '08:00',
+                endTime: '17:00',
+                days: {
+                  sun: false,
+                  mon: true,
+                  tue: false,
+                  wed: false,
+                  thu: false,
+                  fri: false,
+                  sat: false,
+                },
+                relays: { 0: true },
+                floors: {},
+              },
+              o,
+            ),
+          );
+          await checkSingleClick('updateAntiPassBack', (o) =>
+            updateAntiPassBack(session, '10001', { facilityCounter: '0' }, o),
+          );
+          await checkSingleClick('updateFacilityCodes', (o) =>
+            updateFacilityCodes(session, '10001', { enabled: false }, o),
+          );
+          await checkSingleClick('updateHolidaySchedule', (o) =>
+            updateHolidaySchedule(session, '10001', { holidays: [] }, o),
+          );
+          await checkSingleClick('updateSystemMessage', (o) =>
+            updateSystemMessage(
+              session,
+              '10001',
+              { mode: 'Single Line', singleLineMessage: 'FF3', singleLineInstructions: '' },
+              o,
+            ),
+          );
+          await checkSingleClick('updateRelayElevator', (o) =>
+            updateRelayElevator(session, '10001', { matrix: { 0: { 1: true } } }, o),
+          );
+          await checkSingleClick('updateElevatorReferences', (o) =>
+            updateElevatorReferences(
+              session,
+              '10001',
+              [{ index: 1, text: 'A', elevators: { 1: true } }],
+              o,
+            ),
+          );
+        } finally {
+          await session.close();
+        }
+      }
+    } finally {
+      portal.state.trackerEnabled = prevTracker;
+      portal.state.tracker1Enabled = prevT1;
+      portal.state.tracker2Enabled = prevT2;
+    }
+  });
+
+  test('GG-2: updateRelays with both Trackers succeeds with 3 dispatches when total answer time exceeds popup deadline', async () => {
+    const prevTracker = portal.state.trackerEnabled;
+    const prevT1 = portal.state.tracker1Enabled;
+    const prevT2 = portal.state.tracker2Enabled;
+    portal.state.trackerEnabled = true;
+    portal.state.tracker1Enabled = false;
+    portal.state.tracker2Enabled = false;
+    const session = await openMockSession(browser, portal.baseUrl, 400);
+    try {
+      await session.getContext().route('**/Relays.aspx*', async (route) => {
+        const res = await route.fetch();
+        const original = await res.text();
+        // Force each of the 3 postbacks (Tracker 1, Tracker 2, Save) to take 250ms:
+        // total 750ms > 400ms popup deadline, while each stays inside its own 400ms budget.
+        const patched = original.replace(
+          '</body>',
+          `<script>
+            (function () {
+              var origFire = window.__fireEndRequest;
+              window.__fireEndRequest = function (err, _delayMs, sourceEl) {
+                return origFire(err, 250, sourceEl);
+              };
+            })();
+          </script></body>`,
+        );
+        await route.fulfill({ response: res, body: patched });
+      });
+
+      let dispatches = 0;
+      const startedAt = Date.now();
+      await updateRelays(session, '10001', [{ index: 0, time: '07' }], {
+        tracker1Enabled: true,
+        tracker2Enabled: true,
+        deadlineAt: startedAt + 5_000,
+        answerReserveMs: 50,
+        onDispatch: () => {
+          dispatches += 1;
+        },
+      });
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(dispatches, 3);
+      assert.ok(
+        elapsedMs >= 700,
+        `expected total relay + tracker time to exceed 400ms popup deadline, got ${elapsedMs}ms`,
+      );
+    } finally {
+      await session.getContext().unroute('**/Relays.aspx*');
+      portal.state.trackerEnabled = prevTracker;
+      portal.state.tracker1Enabled = prevT1;
+      portal.state.tracker2Enabled = prevT2;
+      await session.close();
+    }
+  });
+
+  test('HH-6: readDeviceAssociationsFromPage and readScheduledTransfersFromPage enforce deadlineAt on row reads', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 2_000);
+    try {
+      const realPage = session.getPage();
+      await realPage.evaluate(() => {
+        const dev = document.createElement('input');
+        dev.id = 'txtDevice_0';
+        dev.value = '100';
+        const from = document.createElement('input');
+        from.id = 'txtFrom_0';
+        from.value = '1';
+        const to = document.createElement('input');
+        to.id = 'txtTo_0';
+        to.value = '2';
+        const sched = document.createElement('div');
+        sched.id = 'grdDataTransferSched';
+        document.body.append(dev, from, to, sched);
+
+        const origFind = window.$find;
+        window.$find = (id: string) =>
+          id === 'grdDataTransferSched'
+            ? {
+                get_columns: () => ({
+                  get_length: () => 10,
+                  get_column: (i: number) => ({
+                    get_key: () =>
+                      [
+                        'EntrySystemID',
+                        'Enabled',
+                        'Name',
+                        'Sched_A',
+                        'Sched_B',
+                        'Sched_C',
+                        'Sched_D',
+                        'LastActivity',
+                        'ModifiedSince',
+                        'LastReceived',
+                      ][i] ?? '',
+                    get_headerText: () => '',
+                    get_hidden: () => false,
+                  }),
+                }),
+                get_rows: () => ({
+                  get_length: () => 0,
+                  get_row: () => ({
+                    get_dataKey: () => [],
+                    get_element: () => document.body,
+                    get_cellByColumnKey: () => null,
+                  }),
+                }),
+                get_behaviors: () => ({ get_paging: () => null }),
+              }
+            : (origFind?.(id) ?? null);
+      });
+
+      const stallOnControl = (targetId: string) => {
+        let reached = false;
+        const realEvaluate = realPage.evaluate.bind(realPage);
+        const page = new Proxy(realPage, {
+          get(target, prop, receiver) {
+            if (prop === 'evaluate') {
+              return async (fn: unknown, arg?: unknown) => {
+                if (
+                  Array.isArray(arg) &&
+                  arg.some(
+                    (item: unknown) =>
+                      typeof item === 'object' &&
+                      item !== null &&
+                      'id' in item &&
+                      item.id === targetId,
+                  )
+                ) {
+                  reached = true;
+                  await new Promise<void>((resolve) => setTimeout(resolve, 900));
+                }
+                return Reflect.apply(realEvaluate, target, [fn, arg]) as unknown;
+              };
+            }
+            const value: unknown = Reflect.get(target, prop, receiver);
+            if (typeof value === 'function') {
+              return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+            }
+            return value;
+          },
+        });
+        return { page, wasReached: () => reached };
+      };
+
+      const assoc = stallOnControl('txtDevice_0');
+      const assocStart = Date.now();
+      await assert.rejects(
+        () =>
+          readDeviceAssociationsFromPage(assoc.page, {
+            deadlineAt: assocStart + 200,
+            timeoutMs: 2_000,
+            action: 'reading DeviceAssociation.aspx',
+          }),
+        DkCloudTimeoutError,
+      );
+      assert.equal(assoc.wasReached(), true);
+      assert.ok(Date.now() - assocStart < 750);
+
+      const sched = stallOnControl('chkDataTransferSched_A_Sun');
+      const schedStart = Date.now();
+      await assert.rejects(
+        () => readScheduledTransfersFromPage(sched.page, 2_000, schedStart + 200),
+        DkCloudTimeoutError,
+      );
+      assert.equal(sched.wasReached(), true);
+      assert.ok(Date.now() - schedStart < 750);
     } finally {
       await session.close();
     }

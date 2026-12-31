@@ -77,6 +77,13 @@ export interface ParsedGridCards {
   all: string[];
 }
 
+/** Card code paired with its per-device note (`null` when it could not be read reliably). */
+export interface PortalCard {
+  device: string;
+  /** Per-device note (up to 80 chars), or `null` when unknown/unreadable. */
+  notes: string | null;
+}
+
 /** Resident row from the DK Cloud Residents directory tab. */
 export interface Resident {
   id: string;
@@ -94,8 +101,8 @@ export interface Resident {
   elevatorRefno: string | number;
   notes: string;
   extraDevices: string;
-  /** Parsed card codes from primary + extra device columns. */
-  cards: string[];
+  /** Parsed card entries (`notes` is `null` from summary grid reads until device grids are read). */
+  cards: PortalCard[];
 }
 
 /** Mutable fields accepted when creating or updating a Resident. */
@@ -118,7 +125,8 @@ export interface ResidentDevice {
   deviceId: string;
   deviceType: string;
   device: string;
-  notes: string;
+  /** Per-device note, or `null` when the portal cell was null/unreadable. */
+  notes: string | null;
 }
 
 /** Tab-neutral alias for {@link ResidentDevice}. */
@@ -165,8 +173,8 @@ export interface Vendor {
   elevatorRefno: string | number;
   notes: string;
   extraDevices: string;
-  /** Parsed card codes from primary + extra device columns. */
-  cards: string[];
+  /** Parsed card entries (`notes` is `null` from summary grid reads until device grids are read). */
+  cards: PortalCard[];
 }
 
 /** Mutable fields accepted when creating or updating a Vendor. */
@@ -357,16 +365,29 @@ export interface UpdateRelaysOptions {
   tracker2Enabled?: boolean;
 }
 
+/** Tracker expansion board ranges toggled during an apply (`tracker2` = relays `3..10`, `tracker1` = relays `11..18`). */
+export type TrackerRange = 'tracker1' | 'tracker2';
+
+/**
+ * Relay row expected before an `update_relays` step (omits derived `holdOpen`).
+ * When Tracker child switches were hidden before enabling, `time` on relays `1..2`
+ * may be omitted and is skipped during pre-write comparison.
+ */
+export type RelayExpectedBeforeRow = Omit<RelayConfig, 'holdOpen' | 'time'> & { time?: string };
+
 /**
  * Expected state before an `update_relays` step.
- * When either Tracker availability flag is omitted, comparison covers only
- * the listed rows and enabled flags (allowing rows revealed by Tracker).
+ * Relay `holdOpen` indicators are derived from Hold Open slots and omitted.
+ * When Tracker is off, `tracker1Enabled`/`tracker2Enabled` and availability flags
+ * may be omitted and are skipped during pre-write comparison.
  */
-export type RelaysExpectedBefore = Omit<
-  RelaysPageConfig,
-  'tracker1Available' | 'tracker2Available'
-> &
-  Partial<Pick<RelaysPageConfig, 'tracker1Available' | 'tracker2Available'>>;
+export interface RelaysExpectedBefore {
+  relays: RelayExpectedBeforeRow[];
+  tracker1Available?: boolean;
+  tracker1Enabled?: boolean;
+  tracker2Available?: boolean;
+  tracker2Enabled?: boolean;
+}
 
 /** Live relay control status item. */
 export interface RelayControlItem {
@@ -607,7 +628,7 @@ export interface ResidentBeforeState {
     elevatorRefno: string | number;
     notes: string;
   };
-  cards: string[];
+  cards: PortalCard[];
 }
 
 /** Full vendor form fields and card multiset expected before an update or delete step. */
@@ -621,13 +642,13 @@ export interface VendorBeforeState {
     elevatorRefno: string | number;
     notes: string;
   };
-  cards: string[];
+  cards: PortalCard[];
 }
 
-/** Owner card multiset expected before a device add or delete step. */
-export interface OwnerCardsBeforeState {
-  cards: string[];
-}
+/** Starting state of one existing directory owner touched by an `/apply` plan. */
+export type PlannedOwnerBefore =
+  | { tab: 'resident'; directoryCode: string; before: ResidentBeforeState }
+  | { tab: 'vendor'; directoryCode: string; before: VendorBeforeState };
 
 /** Shared base fields present on every ordered {@link CloudStep}. */
 export interface CloudStepBase {
@@ -640,48 +661,40 @@ export type CloudStep =
   | (CloudStepBase & {
       kind: 'delete_resident';
       directoryCode: string;
-      expectedBefore: ResidentBeforeState;
     })
   | (CloudStepBase & {
       kind: 'delete_vendor';
       directoryCode: string;
-      expectedBefore: VendorBeforeState;
     })
   | (CloudStepBase & {
       kind: 'add_resident';
       data: StagedResidentInput;
-      expectedBefore: null;
     })
   | (CloudStepBase & {
       kind: 'add_vendor';
       data: StagedVendorInput;
-      expectedBefore: null;
     })
   | (CloudStepBase & {
       kind: 'update_resident';
       directoryCode: string;
       data: StagedResidentInput;
-      expectedBefore: ResidentBeforeState;
     })
   | (CloudStepBase & {
       kind: 'update_vendor';
       directoryCode: string;
       data: StagedVendorInput;
-      expectedBefore: VendorBeforeState;
     })
   | (CloudStepBase & {
       kind: 'delete_device';
       tab: DirectoryTab;
       directoryCode: string;
       device: string;
-      expectedBefore: OwnerCardsBeforeState;
     })
   | (CloudStepBase & {
       kind: 'add_device';
       tab: DirectoryTab;
       directoryCode: string;
       data: ResidentDeviceInput;
-      expectedBefore: OwnerCardsBeforeState;
     })
   | (CloudStepBase & {
       kind: 'update_system_info';
@@ -698,16 +711,19 @@ export type CloudStep =
       kind: 'update_hold_open';
       slot: HoldOpenSlot;
       expectedBefore: HoldOpenSlot[];
+      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_security_level';
       config: SecurityLevelConfig;
       expectedBefore: SecurityLevelConfig;
+      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_anti_pass_back';
       config: Omit<AntiPassBackConfig, 'modeOptions' | 'recordFacilityCounterEveryOptions'>;
       expectedBefore: AntiPassBackConfig;
+      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_facility_codes';
@@ -728,6 +744,7 @@ export type CloudStep =
       kind: 'update_relay_elevator';
       config: RelayElevatorMatrix;
       expectedBefore: RelayElevatorMatrix;
+      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_elevator_references';
@@ -769,6 +786,7 @@ export interface SidecarOperationError {
 export interface SidecarOperationState {
   operationId: string;
   phase: OperationPhase;
+  applyCompleted: boolean;
   progress: {
     completed: number;
     total: number;
@@ -780,7 +798,18 @@ export interface SidecarOperationState {
   sendTriggered: boolean;
   activeSendSlots: string[];
   terminalStatus: 'completed' | 'failed' | 'cancelled' | null;
+  /** Epoch-ms timestamp granted by `api` until which the sidecar may hold the account; `null` once released. */
+  grantUntil: number | null;
   error: SidecarOperationError | null;
+}
+
+/** Response returned by `POST /internal/v1/operations/:id/lease`. */
+export interface LeaseRenewalResponse {
+  operationId: string;
+  phase: OperationPhase;
+  applyCompleted: boolean;
+  appliedSteps: AppliedStepRecord[];
+  grantUntil: number;
 }
 
 /** Response returned by `GET /health` (unauthenticated). */
@@ -807,10 +836,12 @@ export interface DiscoverResponse {
   systems: DiscoverEntrySystem[];
 }
 
-/** Response returned by `202` async command endpoints (`/operations`, `/apply`, `/transmit`). */
+/** Response returned by `202` async command endpoints (`/operations`, `/apply`, `/transmit`, `/card-notes`). */
 export interface OperationAcceptedResponse {
   operationId: string;
   phase: OperationPhase;
+  applyCompleted: boolean;
+  appliedSteps: AppliedStepRecord[];
 }
 
 /** Response returned by `GET /internal/v1/operations/:id/projection?phase=preflight|applied`. */
@@ -821,9 +852,38 @@ export interface OperationProjectionResponse {
   projection: PortalProjection;
 }
 
+/** One owner requested on `POST /internal/v1/operations/:id/card-notes`. */
+export interface CardNotesOwnerRequest {
+  tab: DirectoryTab;
+  directoryCode: string;
+}
+
+/** Per-owner cards and device notes returned by `GET /internal/v1/operations/:id/card-notes`. */
+export interface CardNotesOwnerResult {
+  tab: DirectoryTab;
+  directoryCode: string;
+  cards: PortalCard[];
+}
+
+/** Response returned by `GET /internal/v1/operations/:id/card-notes`. */
+export interface OperationCardNotesResponse {
+  operationId: string;
+  phase: OperationPhase;
+  applyCompleted: boolean;
+  appliedSteps: AppliedStepRecord[];
+  status: 'running' | 'done' | 'failed';
+  completed: number;
+  total: number;
+  /** Epoch-ms timestamp granted by `api` until which the sidecar may hold the account; `null` once released. */
+  grantUntil: number | null;
+  owners?: CardNotesOwnerResult[];
+  error?: SidecarOperationError;
+}
+
 /** Response returned by synchronous `POST /internal/v1/operations/:id/cancel`. */
 export interface CancelOperationResponse {
   operationId: string;
   phase: 'cancelled';
+  applyCompleted: boolean;
   appliedSteps: AppliedStepRecord[];
 }

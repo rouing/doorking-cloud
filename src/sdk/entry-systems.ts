@@ -76,7 +76,7 @@ export async function getStatistics(
     session.getContext(),
     url,
     '#txtResidents',
-    async (popup) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       const raw = await readControls(
         popup,
         {
@@ -88,7 +88,11 @@ export async function getStatistics(
           massEnabled: { id: 'txtMassEnabled', kind: 'value' },
           areaCodes: { id: 'txtAreaCodes', kind: 'value' },
         },
-        { screen: 'EntrySystemStatistics.aspx' },
+        {
+          screen: 'EntrySystemStatistics.aspx',
+          deadlineAt: popupDeadlineAt,
+          timeoutMs: session.timeoutMs,
+        },
       );
       return {
         residents: Number(raw.residents),

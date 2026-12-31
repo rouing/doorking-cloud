@@ -925,9 +925,13 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
     const invalidPage = makeFakePage({
       evaluateImpl: async () => {
         validCall += 1;
-        return validCall === 1
-          ? { ok: true, isLogin: false }
-          : { error: null, validationErrors: ['Required field'] };
+        if (validCall === 1) {
+          return { ok: true, isLogin: false };
+        }
+        if (validCall === 2) {
+          return null;
+        }
+        return { error: null, validationErrors: ['Required field'] };
       },
     });
     dispatched = 0;
@@ -935,7 +939,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
       () =>
         dispatchWrite(
           invalidPage.page,
-          { kind: 'commit', gridId: 'grdTest', run: async () => undefined },
+          { kind: 'commit', gridId: 'grdTest' },
           {
             action: 'grid commit',
             startTimeoutMs: 5_000,
@@ -959,9 +963,12 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           return { ok: true, isLogin: false };
         }
         if (serverErrCall === 2) {
-          return { error: null };
+          return null;
         }
         if (serverErrCall === 3) {
+          return { error: null };
+        }
+        if (serverErrCall === 4) {
           return false;
         }
         return {
@@ -975,7 +982,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
       () =>
         dispatchWrite(
           serverErrPage.page,
-          { kind: 'commit', gridId: 'grdTest', run: async () => undefined },
+          { kind: 'commit', gridId: 'grdTest' },
           {
             action: 'server rejected commit',
             startTimeoutMs: 5_000,
@@ -995,7 +1002,13 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
     const noDialogPage = makeFakePage({
       evaluateImpl: async () => {
         noDialogCall += 1;
-        return noDialogCall === 1 ? { ok: true, isLogin: false } : { error: null };
+        if (noDialogCall === 1) {
+          return { ok: true, isLogin: false };
+        }
+        if (noDialogCall === 2) {
+          return null;
+        }
+        return { error: null };
       },
     });
     dispatched = 0;
@@ -1003,7 +1016,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
       () =>
         dispatchWrite(
           noDialogPage.page,
-          { kind: 'commit', gridId: 'grdTest', run: async () => undefined },
+          { kind: 'commit', gridId: 'grdTest' },
           {
             action: 'missing confirm delete',
             startTimeoutMs: 5_000,
@@ -1288,7 +1301,7 @@ describe('Y-4: postback in progress refusal', () => {
       () =>
         dispatchWrite(
           page,
-          { kind: 'commit', gridId: 'grdTest', run: async () => undefined },
+          { kind: 'commit', gridId: 'grdTest' },
           {
             action: 'blocked write',
             startTimeoutMs: 5_000,
@@ -1384,7 +1397,7 @@ describe('W-12, W-23: readControls, navigateTree, withPopupPage, and withCleanup
       evaluateImpl: async (fn: unknown) => {
         const src = String(fn);
         if (src.includes('hdnUpdateWarning')) {
-          return undefined;
+          return { ok: true, value: null };
         }
         if (src.includes('add_endRequest')) {
           return { ok: true, isLogin: false };

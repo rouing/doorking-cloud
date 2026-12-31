@@ -3,11 +3,18 @@ import { Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { DkCloudAuthError, DkCloudBusyError, DkCloudTimeoutError } from '../src/sdk/errors.ts';
 import { OperationManager, type OperationBackend } from '../src/sdk/operations.ts';
+import type { ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
 import type { EntrySystem, GateBinding } from '../src/sdk/types.ts';
 import { createSidecarApp, createSidecarLoggerOptions } from '../src/server/app.ts';
 import { assertValidSidecarToken } from '../src/server/auth.ts';
+import { MAX_APPLY_BODY_BYTES } from '../src/server/routes.ts';
 import { SessionPool, type ManagedSession, type PoolBrowser } from '../src/server/session-pool.ts';
 import { makeProjection } from './fixtures/projection.ts';
+
+const EMPTY_DIRECTORY_INDEX: ProjectionDirectoryIndex = {
+  resident: { byCode: new Map(), pageSize: 1 },
+  vendor: { byCode: new Map(), pageSize: 1 },
+};
 
 const VALID_TOKEN = 'a'.repeat(64);
 const WRONG_TOKEN = 'b'.repeat(64);
@@ -50,6 +57,7 @@ function createFakeTestServer(
     captureLogs?: string[];
     maxSessions?: number;
     acquireTimeoutMs?: number;
+    now?: () => number;
   } = {},
 ) {
   const session: ManagedSession = {
@@ -84,11 +92,28 @@ function createFakeTestServer(
     async readProjection() {
       readCount += 1;
       const label = readCount % 2 === 1 ? 'preflight' : 'applied';
-      return { projection: makeProjection(label), activeSendSlots: [] };
+      return {
+        projection: makeProjection(label),
+        activeSendSlots: [],
+        directoryIndex: EMPTY_DIRECTORY_INDEX,
+      };
     },
-    async runApplyStep(_s, _id, _step, opts) {
-      opts.onDispatch();
-      return 'applied';
+    async readCardNotes(_s, _id, owners, _index, opts) {
+      return owners.map((o, i) => {
+        opts.onProgress(i + 1);
+        return {
+          tab: o.tab,
+          directoryCode: o.directoryCode,
+          cards: [{ device: '12345', notes: 'Gate card' }],
+        };
+      });
+    },
+    async runApplyPlan(_s, _id, _owners, steps, opts) {
+      for (const step of steps) {
+        await opts.onStepStart?.(step);
+        opts.onDispatch?.(step);
+        opts.onStepComplete?.(step, 'applied');
+      }
     },
     async runTransmit(_s, _id, _mode, opts) {
       opts.onDispatch();
@@ -100,6 +125,7 @@ function createFakeTestServer(
   const operationManager = new OperationManager<ManagedSession>({
     leaseProvider: sessionPool,
     backend,
+    ...(options.now !== undefined ? { now: options.now } : {}),
   });
 
   const logger =
@@ -170,8 +196,9 @@ describe('sidecar auth and HTTP server', () => {
   it('runs discover and all 6 /operations* endpoints with idempotency, binding, and cancel checks', async () => {
     const { app, sessionPool, operationManager } = createFakeTestServer();
     const headers = { 'x-internal-token': VALID_TOKEN };
-    const deadlineAt = new Date(Date.now() + 30_000).toISOString();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
     const settleDeadlineAt = new Date(Date.now() + 900_000).toISOString();
+    const grantUntil = settleDeadlineAt;
 
     try {
       const discover = await app.inject({
@@ -194,14 +221,67 @@ describe('sidecar auth and HTTP server', () => {
         ],
       });
 
+      // BB-1: old deadlineAt field and missing gridReadTimeoutMs on POST /operations are rejected.
+      const legacyPreflight = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'http-op-legacy',
+          credentials: CREDS,
+          binding: BINDING,
+          deadlineAt,
+        },
+      });
+      assert.equal(legacyPreflight.statusCode, 400);
+
+      const missingGridTimeout = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'http-op-no-grid',
+          credentials: CREDS,
+          binding: BINDING,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(missingGridTimeout.statusCode, 400);
+
+      // BB-1/BB-2: command whose grantUntil leaves less room than gridReadTimeoutMs returns 400 immediately.
+      const shortPreflight = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'http-op-short',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 90_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(shortPreflight.statusCode, 400);
+
       const preflight = await app.inject({
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'http-op-1', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'http-op-1',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       assert.equal(preflight.statusCode, 202);
-      assert.deepEqual(preflight.json(), { operationId: 'http-op-1', phase: 'preflight' });
+      assert.deepEqual(preflight.json(), {
+        operationId: 'http-op-1',
+        phase: 'preflight',
+        applyCompleted: false,
+        appliedSteps: [],
+      });
       await operationManager.waitForIdle();
 
       const statusAfterPreflight = await app.inject({
@@ -210,7 +290,48 @@ describe('sidecar auth and HTTP server', () => {
         headers,
       });
       assert.equal(statusAfterPreflight.statusCode, 200);
-      assert.equal(statusAfterPreflight.json<{ phase: string }>().phase, 'preflight_ready');
+      const statusBody = statusAfterPreflight.json<{ phase: string; grantUntil: number | null }>();
+      assert.equal(statusBody.phase, 'preflight_ready');
+      assert.equal(statusBody.grantUntil, Date.parse(deadlineAt));
+
+      // BB-1: POST /operations/:id/lease advances monotonically; earlier value returns current grantUntil.
+      const leaseEarlier = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/http-op-1/lease',
+        headers,
+        payload: { grantUntil: Date.parse(deadlineAt) - 5_000 },
+      });
+      assert.equal(leaseEarlier.statusCode, 200);
+      assert.deepEqual(leaseEarlier.json(), {
+        operationId: 'http-op-1',
+        phase: 'preflight_ready',
+        applyCompleted: false,
+        appliedSteps: [],
+        grantUntil: Date.parse(deadlineAt),
+      });
+
+      const leaseExtended = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/http-op-1/lease',
+        headers,
+        payload: { grantUntil },
+      });
+      assert.equal(leaseExtended.statusCode, 200);
+      assert.deepEqual(leaseExtended.json(), {
+        operationId: 'http-op-1',
+        phase: 'preflight_ready',
+        applyCompleted: false,
+        appliedSteps: [],
+        grantUntil: Date.parse(grantUntil),
+      });
+
+      const leaseMissing = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/http-op-missing/lease',
+        headers,
+        payload: { grantUntil },
+      });
+      assert.equal(leaseMissing.statusCode, 404);
 
       // W-3: different binding on apply returns 409 BINDING_MISMATCH before any phase change.
       const wrongBindingApply = await app.inject({
@@ -220,15 +341,16 @@ describe('sidecar auth and HTTP server', () => {
         payload: {
           credentials: CREDS,
           binding: SECOND_BINDING,
+          owners: [],
           steps: [
             {
               stepId: 's1',
               kind: 'add_resident',
               data: { name: 'Alice', directoryCode: '101' },
-              expectedBefore: null,
             },
           ],
-          deadlineAt,
+          stepTimeoutMs: 30_000,
+          grantUntil,
         },
       });
       assert.equal(wrongBindingApply.statusCode, 409);
@@ -250,7 +372,7 @@ describe('sidecar auth and HTTP server', () => {
       assert.equal(missingAppliedProj.statusCode, 409);
       assert.equal(missingAppliedProj.json<{ code: string }>().code, 'PROJECTION_NOT_READY');
 
-      // W-18: 8-Line update_system_message passes strict discriminated schema.
+      // W-18, AA-4, AA-6, AA-10: owners carried once; directory/device steps drop expectedBefore; relays omit holdOpen and hidden tracker flags.
       const apply = await app.inject({
         method: 'POST',
         url: '/internal/v1/operations/http-op-1/apply',
@@ -258,12 +380,35 @@ describe('sidecar auth and HTTP server', () => {
         payload: {
           credentials: CREDS,
           binding: BINDING,
+          owners: [
+            {
+              tab: 'resident',
+              directoryCode: '101',
+              before: {
+                fields: {
+                  name: 'Alice',
+                  hide: false,
+                  areaCode: '555',
+                  phone: '0101',
+                  directoryCode: '101',
+                  entryCode: '1234',
+                  securityLevel: '02',
+                  floor: '',
+                  elevatorRefno: '',
+                  notes: '',
+                },
+                cards: [
+                  { device: '12345', notes: 'Gate key' },
+                  { device: '23456', notes: null },
+                ],
+              },
+            },
+          ],
           steps: [
             {
               stepId: 's1',
               kind: 'add_resident',
-              data: { name: 'Alice', directoryCode: '101' },
-              expectedBefore: null,
+              data: { name: 'Bob', directoryCode: '102' },
             },
             {
               stepId: 's2',
@@ -281,8 +426,31 @@ describe('sidecar auth and HTTP server', () => {
                 eightLineInstructions: ['5', '6', '7', '8'],
               },
             },
+            {
+              stepId: 's3',
+              kind: 'delete_device',
+              tab: 'resident',
+              directoryCode: '101',
+              device: '12345',
+            },
+            {
+              stepId: 's4',
+              kind: 'update_relays',
+              relays: [{ index: 0, time: '07' }],
+              expectedBefore: {
+                relays: [{ index: 0, header: '0', description: 'Main Gate' }],
+              },
+            },
+            {
+              stepId: 's5',
+              kind: 'update_relay_elevator',
+              config: { matrix: { 0: { 1: true } } },
+              expectedBefore: { matrix: { 0: { 1: false } } },
+              toggledTrackerRanges: ['tracker1', 'tracker2'],
+            },
           ],
-          deadlineAt,
+          stepTimeoutMs: 30_000,
+          grantUntil,
         },
       });
       assert.equal(apply.statusCode, 202);
@@ -300,7 +468,13 @@ describe('sidecar auth and HTTP server', () => {
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'http-op-1', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'http-op-1',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       assert.equal(repeat.statusCode, 202);
       assert.equal(repeat.json<{ phase: string }>().phase, 'applied');
@@ -313,13 +487,14 @@ describe('sidecar auth and HTTP server', () => {
           operationId: 'http-op-1',
           credentials: CREDS,
           binding: SECOND_BINDING,
-          deadlineAt,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
         },
       });
       assert.equal(mismatch.statusCode, 409);
       assert.equal(mismatch.json<{ code: string }>().code, 'OPERATION_PAYLOAD_MISMATCH');
 
-      // W-8: transmit rejects settleDeadlineAt < deadlineAt.
+      // W-8: transmit rejects settleDeadlineAt < deadlineAt and BB-1 rejects grantUntil < settleDeadlineAt.
       const badSettle = await app.inject({
         method: 'POST',
         url: '/internal/v1/operations/http-op-1/transmit',
@@ -330,9 +505,25 @@ describe('sidecar auth and HTTP server', () => {
           transferMode: 'delta',
           deadlineAt: settleDeadlineAt,
           settleDeadlineAt: deadlineAt,
+          grantUntil: settleDeadlineAt,
         },
       });
       assert.equal(badSettle.statusCode, 400);
+
+      const badGrant = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/http-op-1/transmit',
+        headers,
+        payload: {
+          credentials: CREDS,
+          binding: BINDING,
+          transferMode: 'delta',
+          deadlineAt,
+          settleDeadlineAt,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(badGrant.statusCode, 400);
 
       const tx = await app.inject({
         method: 'POST',
@@ -344,10 +535,20 @@ describe('sidecar auth and HTTP server', () => {
           transferMode: 'delta',
           deadlineAt,
           settleDeadlineAt,
+          grantUntil,
         },
       });
       assert.equal(tx.statusCode, 202);
       await operationManager.waitForIdle();
+
+      const leaseTerminal = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/http-op-1/lease',
+        headers,
+        payload: { grantUntil },
+      });
+      assert.equal(leaseTerminal.statusCode, 409);
+      assert.equal(leaseTerminal.json<{ code: string }>().code, 'INVALID_PHASE');
 
       const cancelAfterTx = await app.inject({
         method: 'POST',
@@ -361,7 +562,13 @@ describe('sidecar auth and HTTP server', () => {
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'http-op-2', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'http-op-2',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       await operationManager.waitForIdle();
       const cancelOk = await app.inject({
@@ -373,6 +580,7 @@ describe('sidecar auth and HTTP server', () => {
       assert.deepEqual(cancelOk.json(), {
         operationId: 'http-op-2',
         phase: 'cancelled',
+        applyCompleted: false,
         appliedSteps: [],
       });
     } finally {
@@ -384,7 +592,7 @@ describe('sidecar auth and HTTP server', () => {
   it('W-2, W-6, W-18, W-20: rejects credentials.baseUrl, staged floor, portal IDs, missing expectedBefore, and mixed SysMsg mode', async () => {
     const { app, sessionPool, operationManager } = createFakeTestServer();
     const headers = { 'x-internal-token': VALID_TOKEN };
-    const deadlineAt = new Date(Date.now() + 30_000).toISOString();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
 
     try {
       const withBaseUrl = await app.inject({
@@ -399,7 +607,13 @@ describe('sidecar auth and HTTP server', () => {
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'op-schema', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'op-schema',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       await operationManager.waitForIdle();
 
@@ -409,13 +623,11 @@ describe('sidecar auth and HTTP server', () => {
           stepId: 's-floor-res',
           kind: 'add_resident',
           data: { name: 'Alice', directoryCode: '101', floor: '2' },
-          expectedBefore: null,
         },
         {
           stepId: 's-floor-ven',
           kind: 'add_vendor',
           data: { name: 'Plumber', directoryCode: '901', floor: '3' },
-          expectedBefore: null,
         },
         // Portal IDs rejected.
         {
@@ -423,27 +635,32 @@ describe('sidecar auth and HTTP server', () => {
           kind: 'delete_resident',
           directoryCode: '101',
           residentId: '999',
-          expectedBefore: {
-            fields: {
-              name: 'Alice',
-              hide: false,
-              areaCode: '',
-              phone: '',
-              directoryCode: '101',
-              entryCode: '',
-              securityLevel: '01',
-              floor: '',
-              elevatorRefno: '',
-              notes: '',
-            },
-            cards: [],
-          },
         },
-        // Missing expectedBefore rejected.
+        // Legacy expectedBefore rejected on directory/device steps (AA-4).
         {
-          stepId: 's-no-before',
+          stepId: 's-add-with-before',
           kind: 'add_resident',
           data: { name: 'Alice', directoryCode: '101' },
+          expectedBefore: null,
+        },
+        {
+          stepId: 's-del-with-before',
+          kind: 'delete_device',
+          tab: 'resident',
+          directoryCode: '101',
+          device: '12345',
+          expectedBefore: { cards: [{ device: '12345', notes: 'Gate card' }] },
+        },
+        // holdOpen rejected on RelaysExpectedBefore rows (AA-6).
+        {
+          stepId: 's-relay-holdopen',
+          kind: 'update_relays',
+          relays: [{ index: 0, time: '05' }],
+          expectedBefore: {
+            relays: [
+              { index: 0, header: '0', holdOpen: true, description: 'Main Gate', time: '05' },
+            ],
+          },
         },
         // Mixed single-line field in 8-Line update_system_message rejected.
         {
@@ -494,9 +711,66 @@ describe('sidecar auth and HTTP server', () => {
           method: 'POST',
           url: '/internal/v1/operations/op-schema/apply',
           headers,
-          payload: { credentials: CREDS, binding: BINDING, steps: [badStep], deadlineAt },
+          payload: {
+            credentials: CREDS,
+            binding: BINDING,
+            owners: [],
+            steps: [badStep],
+            stepTimeoutMs: 30_000,
+            grantUntil: deadlineAt,
+          },
         });
         assert.equal(res.statusCode, 400, `Expected 400 for ${JSON.stringify(badStep)}`);
+      }
+
+      // Duplicate normalized owners and malformed owner cards rejected (AA-4, AA-5, Y-2).
+      const validFields = {
+        name: 'Alice',
+        hide: false,
+        areaCode: '',
+        phone: '',
+        directoryCode: '101',
+        entryCode: '',
+        securityLevel: '01',
+        floor: '',
+        elevatorRefno: '',
+        notes: '',
+      };
+      const badOwnersPayloads: unknown[] = [
+        [
+          { tab: 'resident', directoryCode: '001', before: { fields: validFields, cards: [] } },
+          { tab: 'resident', directoryCode: '1', before: { fields: validFields, cards: [] } },
+        ],
+        [
+          {
+            tab: 'resident',
+            directoryCode: '101',
+            before: { fields: validFields, cards: ['12345'] },
+          },
+        ],
+        [
+          {
+            tab: 'resident',
+            directoryCode: '101',
+            before: { fields: validFields, cards: [{ device: '12345' }] },
+          },
+        ],
+      ];
+      for (const owners of badOwnersPayloads) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/internal/v1/operations/op-schema/apply',
+          headers,
+          payload: {
+            credentials: CREDS,
+            binding: BINDING,
+            owners,
+            steps: [],
+            stepTimeoutMs: 30_000,
+            grantUntil: deadlineAt,
+          },
+        });
+        assert.equal(res.statusCode, 400);
       }
     } finally {
       await operationManager.shutdown();
@@ -511,14 +785,20 @@ describe('sidecar auth and HTTP server', () => {
       acquireTimeoutMs: 50,
     });
     const headers = { 'x-internal-token': VALID_TOKEN };
-    const deadlineAt = new Date(Date.now() + 30_000).toISOString();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
 
     try {
       const first = await app.inject({
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'op-hold-1', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'op-hold-1',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       assert.equal(first.statusCode, 202);
       await operationManager.waitForIdle();
@@ -531,7 +811,8 @@ describe('sidecar auth and HTTP server', () => {
           operationId: 'op-busy-2',
           credentials: { username: 'second-user', password: SYNTH_PASSWORD },
           binding: SECOND_BINDING,
-          deadlineAt,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
         },
       });
       assert.equal(busy.statusCode, 503);
@@ -653,14 +934,20 @@ describe('sidecar auth and HTTP server', () => {
       },
     });
     const headers = { 'x-internal-token': VALID_TOKEN };
-    const deadlineAt = new Date(Date.now() + 30_000).toISOString();
+    const deadlineAt = new Date(Date.now() + 60_000).toISOString();
 
     try {
       await app.inject({
         method: 'POST',
         url: '/internal/v1/operations',
         headers,
-        payload: { operationId: 'op-secret-err', credentials: CREDS, binding: BINDING, deadlineAt },
+        payload: {
+          operationId: 'op-secret-err',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
       });
       await operationManager.waitForIdle();
 
@@ -678,6 +965,602 @@ describe('sidecar auth and HTTP server', () => {
       assert.equal(body.error.message, 'DK Cloud authentication failed.');
       assert.deepEqual(body.error.details, { entrySystemId: BINDING.entrySystemId });
     } finally {
+      await app.close();
+      await sessionPool.shutdown();
+    }
+  });
+
+  it('Z-1: POST/GET /internal/v1/operations/:id/card-notes run async under auth, schema, phase, idempotency, and busy guards', async () => {
+    const readStarted = Promise.withResolvers<void>();
+    const readRelease = Promise.withResolvers<void>();
+    let holdOnce = false;
+    const { app, sessionPool, operationManager } = createFakeTestServer({
+      backendOverrides: {
+        async readCardNotes(_s, _id, owners, _index, opts) {
+          if (holdOnce) {
+            holdOnce = false;
+            readStarted.resolve();
+            await readRelease.promise;
+          }
+          return owners.map((o, i) => {
+            opts.onProgress(i + 1);
+            return {
+              tab: o.tab,
+              directoryCode: o.directoryCode,
+              cards: [{ device: '12345', notes: 'Gate card' }],
+            };
+          });
+        },
+      },
+    });
+    const headers = { 'x-internal-token': VALID_TOKEN };
+    const preflightGrant = new Date(Date.now() + 60_000).toISOString();
+    const deadlineAt = new Date(Date.now() + 120_000).toISOString();
+
+    try {
+      const noAuth = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        payload: {
+          owners: [{ tab: 'resident', directoryCode: '101' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(noAuth.statusCode, 401);
+
+      await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'op-http-cn',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: preflightGrant,
+        },
+      });
+      await operationManager.waitForIdle();
+
+      // BB-1/BB-2: card-notes and apply refuse grantUntil smaller than max(gridReadTimeoutMs, itemTimeoutMs) with 400.
+      const shortCardNotes = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'resident', directoryCode: '101' }],
+          ownerTimeoutMs: 1_000,
+          grantUntil: new Date(Date.now() + 10_000).toISOString(),
+        },
+      });
+      assert.equal(shortCardNotes.statusCode, 400);
+
+      const shortApply = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/apply',
+        headers,
+        payload: {
+          credentials: CREDS,
+          binding: BINDING,
+          owners: [],
+          steps: [],
+          stepTimeoutMs: 1_000,
+          grantUntil: new Date(Date.now() + 10_000).toISOString(),
+        },
+      });
+      assert.equal(shortApply.statusCode, 400);
+
+      const empty = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: { owners: [], ownerTimeoutMs: 30_000, grantUntil: deadlineAt },
+      });
+      assert.equal(empty.statusCode, 400);
+
+      const missingTimeout = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: { owners: [{ tab: 'resident', directoryCode: '101' }], grantUntil: deadlineAt },
+      });
+      assert.equal(missingTimeout.statusCode, 400);
+
+      // Duplicate normalized codes rejected (AA-5).
+      const dup = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [
+            { tab: 'resident', directoryCode: '0101' },
+            { tab: 'resident', directoryCode: '101' },
+          ],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(dup.statusCode, 400);
+
+      // Same directoryCode across different tabs is allowed and returns 202 -> GET done.
+      const startPre = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [
+            { tab: 'resident', directoryCode: '101' },
+            { tab: 'vendor', directoryCode: '101' },
+          ],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(startPre.statusCode, 202);
+      assert.deepEqual(startPre.json(), {
+        operationId: 'op-http-cn',
+        phase: 'preflight_ready',
+        applyCompleted: false,
+        appliedSteps: [],
+      });
+      await operationManager.waitForIdle();
+
+      const okPre = await app.inject({
+        method: 'GET',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+      });
+      assert.equal(okPre.statusCode, 200);
+      const okPreBody = okPre.json<{
+        operationId: string;
+        phase: string;
+        status: string;
+        completed: number;
+        total: number;
+        grantUntil: number | null;
+        owners: unknown[];
+      }>();
+      assert.equal(typeof okPreBody.grantUntil, 'number');
+      assert.deepEqual(
+        {
+          operationId: okPreBody.operationId,
+          phase: okPreBody.phase,
+          status: okPreBody.status,
+          completed: okPreBody.completed,
+          total: okPreBody.total,
+          owners: okPreBody.owners,
+        },
+        {
+          operationId: 'op-http-cn',
+          phase: 'preflight_ready',
+          status: 'done',
+          completed: 2,
+          total: 2,
+          owners: [
+            {
+              tab: 'resident',
+              directoryCode: '101',
+              cards: [{ device: '12345', notes: 'Gate card' }],
+            },
+            {
+              tab: 'vendor',
+              directoryCode: '101',
+              cards: [{ device: '12345', notes: 'Gate card' }],
+            },
+          ],
+        },
+      );
+
+      // Concurrent different request receives 503 SIDECAR_BUSY; same request is idempotent 202.
+      holdOnce = true;
+      const firstReq = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'resident', directoryCode: '101' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(firstReq.statusCode, 202);
+      await readStarted.promise;
+
+      const sameReq = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'resident', directoryCode: '101' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(sameReq.statusCode, 202);
+
+      const secondReq = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'vendor', directoryCode: '900' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(secondReq.statusCode, 503);
+      assert.equal(secondReq.json<{ code: string }>().code, 'SIDECAR_BUSY');
+
+      readRelease.resolve();
+      await operationManager.waitForIdle();
+
+      // Works in applied phase as well.
+      await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/apply',
+        headers,
+        payload: {
+          credentials: CREDS,
+          binding: BINDING,
+          owners: [],
+          steps: [],
+          stepTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      await operationManager.waitForIdle();
+      const startApplied = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'vendor', directoryCode: '900' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(startApplied.statusCode, 202);
+      await operationManager.waitForIdle();
+      const okApplied = await app.inject({
+        method: 'GET',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+      });
+      assert.equal(okApplied.statusCode, 200);
+      assert.equal(okApplied.json<{ phase: string; status: string }>().phase, 'applied');
+      assert.equal(okApplied.json<{ status: string }>().status, 'done');
+
+      // Wrong phase after cancel returns 409 INVALID_PHASE.
+      await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/cancel',
+        headers,
+      });
+      const wrongPhase = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-http-cn/card-notes',
+        headers,
+        payload: {
+          owners: [{ tab: 'resident', directoryCode: '101' }],
+          ownerTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      assert.equal(wrongPhase.statusCode, 409);
+      assert.equal(wrongPhase.json<{ code: string }>().code, 'INVALID_PHASE');
+    } finally {
+      await operationManager.shutdown();
+      await app.close();
+      await sessionPool.shutdown();
+    }
+  });
+
+  it('AA-4: apply bodyLimit covers a 3,000-entry x 25-card legal rotation while other routes keep 4 MiB', async () => {
+    const { app, sessionPool, operationManager } = createFakeTestServer();
+    const headers = { 'x-internal-token': VALID_TOKEN };
+    const deadlineAt = new Date(Date.now() + 120_000).toISOString();
+
+    const maxNote = 'N'.repeat(80);
+    const maxName = 'A'.repeat(15);
+    const owners = Array.from({ length: 3000 }, (_, i) => ({
+      tab: 'resident' as const,
+      directoryCode: String(i + 1).padStart(4, '0'),
+      before: {
+        fields: {
+          name: maxName,
+          hide: false,
+          areaCode: '555#',
+          phone: '555-0100',
+          directoryCode: String(i + 1).padStart(4, '0'),
+          entryCode: '9999',
+          securityLevel: '30',
+          floor: 'F'.repeat(50),
+          elevatorRefno: '8',
+          notes: maxNote,
+        },
+        cards: Array.from({ length: 25 }, (_, c) => ({
+          device: String(c + 1).padStart(5, '0'),
+          notes: maxNote,
+        })),
+      },
+    }));
+    const steps = owners.flatMap((owner, i) => [
+      ...owner.before.cards.map((card, c) => ({
+        stepId: `d-${i}-${c}`,
+        kind: 'delete_device' as const,
+        tab: 'resident' as const,
+        directoryCode: owner.directoryCode,
+        device: card.device,
+      })),
+      ...owner.before.cards.map((card, c) => ({
+        stepId: `a-${i}-${c}`,
+        kind: 'add_device' as const,
+        tab: 'resident' as const,
+        directoryCode: owner.directoryCode,
+        data: { device: card.device, notes: maxNote },
+      })),
+      {
+        stepId: `u-${i}`,
+        kind: 'update_resident' as const,
+        directoryCode: owner.directoryCode,
+        data: { name: 'B'.repeat(15), notes: maxNote },
+      },
+    ]);
+    const maxPayloadBytes = Buffer.byteLength(
+      JSON.stringify({
+        credentials: CREDS,
+        binding: BINDING,
+        owners,
+        steps,
+        stepTimeoutMs: 30_000,
+        grantUntil: deadlineAt,
+      }),
+      'utf8',
+    );
+    console.log(
+      `[AA-4] max legal 3,000x25 apply payload=${maxPayloadBytes} bytes (limit=${MAX_APPLY_BODY_BYTES})`,
+    );
+    assert.ok(
+      maxPayloadBytes < MAX_APPLY_BODY_BYTES,
+      `MAX_APPLY_BODY_BYTES=${MAX_APPLY_BODY_BYTES} must exceed max legal payload=${maxPayloadBytes}`,
+    );
+
+    try {
+      // Other routes keep the 4 MiB default limit.
+      const tooBigDiscover = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/discover',
+        headers: { ...headers, 'content-type': 'application/json' },
+        payload: JSON.stringify({
+          credentials: { username: 'u', password: 'p'.repeat(4 * 1024 * 1024 + 1024) },
+        }),
+      });
+      assert.equal(tooBigDiscover.statusCode, 413);
+
+      // /apply accepts a payload larger than 4 MiB.
+      await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'op-big-apply',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil: deadlineAt,
+        },
+      });
+      await operationManager.waitForIdle();
+
+      const bigOwners = owners.slice(0, 1000);
+      const bigSteps = bigOwners.flatMap((owner, i) =>
+        owner.before.cards.map((card, c) => ({
+          stepId: `d-${i}-${c}`,
+          kind: 'delete_device' as const,
+          tab: 'resident' as const,
+          directoryCode: owner.directoryCode,
+          device: card.device,
+        })),
+      );
+      const bigJson = JSON.stringify({
+        credentials: CREDS,
+        binding: BINDING,
+        owners: bigOwners,
+        steps: bigSteps,
+        stepTimeoutMs: 30_000,
+        grantUntil: deadlineAt,
+      });
+      assert.ok(Buffer.byteLength(bigJson, 'utf8') > 4 * 1024 * 1024);
+
+      const bigApply = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-big-apply/apply',
+        headers: { ...headers, 'content-type': 'application/json' },
+        payload: bigJson,
+      });
+      assert.equal(bigApply.statusCode, 202);
+      await operationManager.waitForIdle();
+    } finally {
+      await operationManager.shutdown();
+      await app.close();
+      await sessionPool.shutdown();
+    }
+  });
+
+  it('replays accepted preflight, card-notes, and apply with 202 after grant room shrinks and /lease renews', async () => {
+    let clock = Date.parse('2026-12-30T00:00:00.000Z');
+    const gridMs = 180_000;
+    const ownerMs = 30_000;
+    const stepMs = 60_000;
+    const initialGrant = clock + 200_000;
+    const renewedGrant = clock + 600_000;
+    const headers = { 'x-internal-token': VALID_TOKEN };
+    const { app, sessionPool, operationManager } = createFakeTestServer({ now: () => clock });
+
+    try {
+      const preflightPayload = {
+        operationId: 'op-delayed-replay',
+        credentials: CREDS,
+        binding: BINDING,
+        gridReadTimeoutMs: gridMs,
+        grantUntil: initialGrant,
+      };
+      const pre = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: preflightPayload,
+      });
+      assert.equal(pre.statusCode, 202);
+      await operationManager.waitForIdle();
+
+      const cardPayload = {
+        owners: [{ tab: 'resident', directoryCode: '101' }],
+        ownerTimeoutMs: ownerMs,
+        grantUntil: initialGrant,
+      };
+      const cardStart = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/card-notes',
+        headers,
+        payload: cardPayload,
+      });
+      assert.equal(cardStart.statusCode, 202);
+      await operationManager.waitForIdle();
+
+      // Advance clock so initialGrant has < gridMs remaining (50s left), and renew lease.
+      clock += 150_000;
+      const renew = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/lease',
+        headers,
+        payload: { grantUntil: renewedGrant },
+      });
+      assert.equal(renew.statusCode, 200);
+
+      // Replaying accepted preflight & card-notes with the original grantUntil still returns 202.
+      const preReplay = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: preflightPayload,
+      });
+      assert.equal(preReplay.statusCode, 202);
+
+      const cardReplay = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/card-notes',
+        headers,
+        payload: cardPayload,
+      });
+      assert.equal(cardReplay.statusCode, 202);
+
+      // A *new* card-notes payload with the shrunk initialGrant still returns 400 VALIDATION_ERROR.
+      const cardNewShort = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/card-notes',
+        headers,
+        payload: { ...cardPayload, owners: [{ tab: 'vendor', directoryCode: '900' }] },
+      });
+      assert.equal(cardNewShort.statusCode, 400);
+      assert.equal(cardNewShort.json<{ code: string }>().code, 'VALIDATION_ERROR');
+
+      // Accept apply with a fresh grant, then advance clock past its 1*gridMs room and renew.
+      const applyGrant = clock + 200_000;
+      const applyPayload = {
+        credentials: CREDS,
+        binding: BINDING,
+        owners: [],
+        steps: [
+          {
+            stepId: 's-replay',
+            kind: 'add_resident',
+            data: { name: 'Replay', directoryCode: '109', securityLevel: '02' },
+          },
+        ],
+        stepTimeoutMs: stepMs,
+        grantUntil: applyGrant,
+      };
+      const applyStart = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/apply',
+        headers,
+        payload: applyPayload,
+      });
+      assert.equal(applyStart.statusCode, 202);
+      await operationManager.waitForIdle();
+
+      clock += 150_000;
+      const applyRenew = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/lease',
+        headers,
+        payload: { grantUntil: clock + 600_000 },
+      });
+      assert.equal(applyRenew.statusCode, 200);
+
+      const applyReplay = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations/op-delayed-replay/apply',
+        headers,
+        payload: applyPayload,
+      });
+      assert.equal(applyReplay.statusCode, 202);
+    } finally {
+      await operationManager.shutdown();
+      await app.close();
+      await sessionPool.shutdown();
+    }
+  });
+
+  it('II-3: rejects update_resident/update_vendor changing directoryCode with 400 VALIDATION_ERROR', async () => {
+    const { app, operationManager, sessionPool } = createFakeTestServer();
+    try {
+      const headers = { 'x-internal-token': VALID_TOKEN };
+      const now = Date.now();
+      const grantUntil = new Date(now + 120_000).toISOString();
+      const preflight = await app.inject({
+        method: 'POST',
+        url: '/internal/v1/operations',
+        headers,
+        payload: {
+          operationId: 'op-ii3-dir-change',
+          credentials: CREDS,
+          binding: BINDING,
+          gridReadTimeoutMs: 30_000,
+          grantUntil,
+        },
+      });
+      assert.equal(preflight.statusCode, 202);
+      await operationManager.waitForIdle();
+
+      for (const kind of ['update_resident', 'update_vendor'] as const) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/internal/v1/operations/op-ii3-dir-change/apply',
+          headers,
+          payload: {
+            credentials: CREDS,
+            binding: BINDING,
+            owners: [],
+            steps: [
+              {
+                stepId: `bad-${kind}`,
+                kind,
+                directoryCode: '101',
+                data: { name: 'Bad', directoryCode: '102' },
+              },
+            ],
+            stepTimeoutMs: 30_000,
+            grantUntil,
+          },
+        });
+        assert.equal(res.statusCode, 400);
+        assert.equal(res.json<{ code: string }>().code, 'VALIDATION_ERROR');
+      }
+    } finally {
+      await operationManager.shutdown();
       await app.close();
       await sessionPool.shutdown();
     }

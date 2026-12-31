@@ -19,6 +19,7 @@ import {
   readControls,
   readOnclickConfirmText,
   readWebDataGrid,
+  readWebDataGridWithPages,
   selectGridRowByKey,
   setCheckboxValue,
   setGridCheckboxCell,
@@ -27,6 +28,7 @@ import {
   waitForAsyncPostBack,
   withCleanup,
   withPopupPage,
+  writeFormControl,
   type ControlDescriptor,
   type FormFieldExpectation,
   type GridRowKey,
@@ -79,12 +81,30 @@ export interface OwnerDevicesSnapshot {
   devices: DirectoryDevice[];
 }
 
+/** Full snapshot read from a loaded owner form; `devices` is `null` only if the device grid read failed. */
+export interface OwnerFullSnapshot {
+  fields: Required<ResidentInput> | Required<VendorInput>;
+  devices: DirectoryDevice[] | null;
+}
+
 /** Options controlling directory listing reads. */
 export interface DirectoryReadOptions {
-  /** When `true`, force a TreeView server postback even if the directory is already loaded. */
-  refresh?: boolean;
   /** Optional absolute epoch-ms deadline bounding grid traversal and navigation. */
   deadlineAt?: number;
+}
+
+/** Options extending {@link MutatorOptions} with a cached grid page hint for direct lookup. */
+export interface DirectoryMutatorOptions<TBefore> extends MutatorOptions<TBefore> {
+  hintPageIndex?: number;
+  /** When `true`, search only the hinted page and its two immediate neighbors (`±1`). */
+  hintOnly?: boolean;
+  onRowPageResolved?: (pageIndex: number) => void;
+}
+
+/** Directory listing paired with each row's observed 0-based grid page and slot index. */
+export interface DirectoryRowsWithPages<TRow> {
+  rows: Array<{ row: TRow; pageIndex: number; rowIndex: number }>;
+  pageSize: number;
 }
 
 type OwnerFieldDef = readonly [
@@ -359,7 +379,10 @@ function mapResidentRow(r: Record<string, unknown>): Resident {
       typeof r.ElevatorRefno === 'number' ? r.ElevatorRefno : cellString(r.ElevatorRefno),
     notes: cellString(r.Notes),
     extraDevices,
-    cards: parseGridExtraDevices(device, extraDevices, multiDevice).all,
+    cards: parseGridExtraDevices(device, extraDevices, multiDevice).all.map((code) => ({
+      device: code,
+      notes: null,
+    })),
   };
 }
 
@@ -381,7 +404,10 @@ function mapVendorRow(r: Record<string, unknown>): Vendor {
       typeof r.ElevatorRefno === 'number' ? r.ElevatorRefno : cellString(r.ElevatorRefno),
     notes: cellString(r.Notes),
     extraDevices,
-    cards: parseGridExtraDevices(device, extraDevices, multiDevice).all,
+    cards: parseGridExtraDevices(device, extraDevices, multiDevice).all.map((code) => ({
+      device: code,
+      notes: null,
+    })),
   };
 }
 
@@ -394,8 +420,13 @@ export async function verifyOnclickConfirmContract(
   locator: Locator,
   expected: ConfirmDialogContract,
   selector: string,
+  budgetOptions?: { deadlineAt?: number; timeoutMs?: number },
 ): Promise<string | undefined> {
-  const budget: PageBudget = { timeoutMs: 30_000, action: `reading onclick on "${selector}"` };
+  const budget: PageBudget = {
+    deadlineAt: budgetOptions?.deadlineAt,
+    timeoutMs: budgetOptions?.timeoutMs ?? 30_000,
+    action: `reading onclick on "${selector}"`,
+  };
   if (expected.kind === 'none') {
     const onclick = await locatorGetAttribute(locator, 'onclick', budget);
     if (onclick !== null && /\bconfirm\s*\(/i.test(onclick)) {
@@ -539,12 +570,14 @@ async function readFormFields(
   page: Page,
   fields: readonly OwnerFieldDef[],
   screen: string,
+  deadlineAt?: number,
+  timeoutMs?: number,
 ): Promise<Record<string, string | boolean>> {
   const spec: Record<string, ControlDescriptor<'value' | 'checked'>> = {};
   for (const [key, id, kind] of fields) {
     spec[key] = { id, kind };
   }
-  return readControls(page, spec, { screen });
+  return readControls(page, spec, { screen, deadlineAt, timeoutMs });
 }
 
 function formString(values: Record<string, string | boolean>, key: string): string {
@@ -603,7 +636,7 @@ async function readDirectoryDevicesFromPage(
     deviceId: cellString(r.DeviceID),
     deviceType: cellString(r.DeviceType),
     device: cellString(r.Device),
-    notes: cellString(r.Notes),
+    notes: typeof r.Notes === 'string' ? r.Notes : null,
   }));
 }
 
@@ -617,15 +650,19 @@ async function readOwnerDevicesSnapshotFromPage(
   const { directoryCode } = await readControls(
     page,
     { directoryCode: { id: sel.directoryCodeId, kind: 'value' } },
-    { screen: sel.screen },
+    { screen: sel.screen, deadlineAt, timeoutMs },
   );
   const devices = await readDirectoryDevicesFromPage(page, tab, timeoutMs, deadlineAt);
   return { directoryCode, devices };
 }
 
 /** Reads all fields from an already loaded resident edit form, failing on any missing control. */
-export async function readResidentFormFromPage(page: Page): Promise<Required<ResidentInput>> {
-  const v = await readFormFields(page, RESIDENT_FIELDS, 'ResidentForm');
+export async function readResidentFormFromPage(
+  page: Page,
+  deadlineAt?: number,
+  timeoutMs?: number,
+): Promise<Required<ResidentInput>> {
+  const v = await readFormFields(page, RESIDENT_FIELDS, 'ResidentForm', deadlineAt, timeoutMs);
   return {
     name: formString(v, 'name'),
     hide: v.hide === true,
@@ -641,8 +678,12 @@ export async function readResidentFormFromPage(page: Page): Promise<Required<Res
 }
 
 /** Reads all fields from an already loaded vendor edit form, failing on any missing control. */
-export async function readVendorFormFromPage(page: Page): Promise<Required<VendorInput>> {
-  const v = await readFormFields(page, VENDOR_FIELDS, 'VendorForm');
+export async function readVendorFormFromPage(
+  page: Page,
+  deadlineAt?: number,
+  timeoutMs?: number,
+): Promise<Required<VendorInput>> {
+  const v = await readFormFields(page, VENDOR_FIELDS, 'VendorForm', deadlineAt, timeoutMs);
   return {
     name: formString(v, 'name'),
     directoryCode: formString(v, 'directoryCode'),
@@ -655,14 +696,18 @@ export async function readVendorFormFromPage(page: Page): Promise<Required<Vendo
 }
 
 /** Reads custom column headers from an already loaded Resident Settings panel. */
-export async function readResidentSettingsFromPage(page: Page): Promise<ResidentSettings> {
+export async function readResidentSettingsFromPage(
+  page: Page,
+  deadlineAt?: number,
+  timeoutMs?: number,
+): Promise<ResidentSettings> {
   return readControls(
     page,
     {
       residentHeader: { id: 'txtResidentHeader', kind: 'value' },
       vendorHeader: { id: 'txtVendorHeader', kind: 'value' },
     },
-    { screen: 'ResidentSettings' },
+    { screen: 'ResidentSettings', deadlineAt, timeoutMs },
   );
 }
 
@@ -671,7 +716,7 @@ async function readResidentSnapshotFromPage(
   timeoutMs: number,
   deadlineAt?: number,
 ): Promise<ResidentFormSnapshot> {
-  const fields = await readResidentFormFromPage(page);
+  const fields = await readResidentFormFromPage(page, deadlineAt, timeoutMs);
   const devices = await readDirectoryDevicesFromPage(page, 'resident', timeoutMs, deadlineAt);
   return { fields, devices };
 }
@@ -681,7 +726,7 @@ async function readVendorSnapshotFromPage(
   timeoutMs: number,
   deadlineAt?: number,
 ): Promise<VendorFormSnapshot> {
-  const fields = await readVendorFormFromPage(page);
+  const fields = await readVendorFormFromPage(page, deadlineAt, timeoutMs);
   const devices = await readDirectoryDevicesFromPage(page, 'vendor', timeoutMs, deadlineAt);
   return { fields, devices };
 }
@@ -741,6 +786,7 @@ async function addOwner<TRow>(
   const page = session.getPage();
   await navigateTree(page, 'Resident', entrySystemId, {
     timeoutMs: session.timeoutMs,
+    ...(options?.verifyBefore !== undefined ? { refresh: true } : {}),
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
@@ -789,7 +835,7 @@ async function updateOwner<TSnapshot>(
   ownerId: string,
   patch: ResidentInput,
   readSnapshot: (page: Page, deadlineAt?: number) => Promise<TSnapshot>,
-  options?: MutatorOptions<TSnapshot>,
+  options?: DirectoryMutatorOptions<TSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
   validateOwnerInput(tab, patch);
@@ -800,14 +846,17 @@ async function updateOwner<TSnapshot>(
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  await selectGridRowByKey(
+  const resolvedPage = await selectGridRowByKey(
     page,
     sel.gridId,
     OWNER_KEY,
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
+  options?.onRowPageResolved?.(resolvedPage);
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(await readSnapshot(page, options.deadlineAt));
   }
@@ -840,7 +889,7 @@ async function deleteDirectoryOwner<TSnapshot>(
   entrySystemId: string,
   ownerId: string,
   readSnapshot: (page: Page, deadlineAt?: number) => Promise<TSnapshot>,
-  options?: MutatorOptions<TSnapshot>,
+  options?: DirectoryMutatorOptions<TSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
   const expectedConfirm = assertPortalContractVerified(session.contract).deleteConfirmTexts[tab];
@@ -850,14 +899,17 @@ async function deleteDirectoryOwner<TSnapshot>(
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  await selectGridRowByKey(
+  const resolvedPage = await selectGridRowByKey(
     page,
     sel.gridId,
     OWNER_KEY,
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
+  options?.onRowPageResolved?.(resolvedPage);
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(await readSnapshot(page, options.deadlineAt));
   }
@@ -866,6 +918,7 @@ async function deleteDirectoryOwner<TSnapshot>(
     deleteBtn,
     { kind: 'dialog', text: expectedConfirm },
     `#${sel.deleteBtnId}`,
+    { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
   );
   await dispatchWrite(
     page,
@@ -879,6 +932,37 @@ async function deleteDirectoryOwner<TSnapshot>(
   );
 }
 
+/** Reads all residents along with each row's observed grid page and slot index. */
+export async function getResidentsWithPages(
+  session: DoorKingSession,
+  entrySystemId: string,
+  options?: DirectoryReadOptions,
+): Promise<DirectoryRowsWithPages<Resident>> {
+  const page = session.getPage();
+  const sel = TAB_SELECTORS.resident;
+  await navigateTree(page, 'Resident', entrySystemId, {
+    timeoutMs: session.timeoutMs,
+    refresh: true,
+    deadlineAt: options?.deadlineAt,
+  });
+  await ensureDirectoryTab(session, 'resident', options?.deadlineAt);
+  const result = await readWebDataGridWithPages(page, sel.gridId, {
+    columns: sel.gridColumns,
+    nonNullColumns: sel.gridNonNullColumns,
+    allPages: true,
+    timeoutMs: session.timeoutMs,
+    deadlineAt: options?.deadlineAt,
+  });
+  return {
+    rows: result.rows.map((entry) => ({
+      row: mapResidentRow(entry.row),
+      pageIndex: entry.pageIndex,
+      rowIndex: entry.rowIndex,
+    })),
+    pageSize: result.pageSize,
+  };
+}
+
 /** Reads all residents for an entry system including parsed card multisets from `extraDevices`. */
 export async function getResidents(
   session: DoorKingSession,
@@ -888,11 +972,42 @@ export async function getResidents(
   const page = session.getPage();
   await navigateTree(page, 'Resident', entrySystemId, {
     timeoutMs: session.timeoutMs,
-    refresh: options?.refresh,
+    refresh: true,
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, 'resident', options?.deadlineAt);
   return readResidentsFromPage(page, session.timeoutMs, options?.deadlineAt);
+}
+
+/** Reads all vendors along with each row's observed grid page and slot index. */
+export async function getVendorsWithPages(
+  session: DoorKingSession,
+  entrySystemId: string,
+  options?: DirectoryReadOptions,
+): Promise<DirectoryRowsWithPages<Vendor>> {
+  const page = session.getPage();
+  const sel = TAB_SELECTORS.vendor;
+  await navigateTree(page, 'Resident', entrySystemId, {
+    timeoutMs: session.timeoutMs,
+    refresh: true,
+    deadlineAt: options?.deadlineAt,
+  });
+  await ensureDirectoryTab(session, 'vendor', options?.deadlineAt);
+  const result = await readWebDataGridWithPages(page, sel.gridId, {
+    columns: sel.gridColumns,
+    nonNullColumns: sel.gridNonNullColumns,
+    allPages: true,
+    timeoutMs: session.timeoutMs,
+    deadlineAt: options?.deadlineAt,
+  });
+  return {
+    rows: result.rows.map((entry) => ({
+      row: mapVendorRow(entry.row),
+      pageIndex: entry.pageIndex,
+      rowIndex: entry.rowIndex,
+    })),
+    pageSize: result.pageSize,
+  };
 }
 
 /** Reads all vendors for an entry system including parsed card multisets from `extraDevices`. */
@@ -904,21 +1019,28 @@ export async function getVendors(
   const page = session.getPage();
   await navigateTree(page, 'Resident', entrySystemId, {
     timeoutMs: session.timeoutMs,
-    refresh: options?.refresh,
+    refresh: true,
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, 'vendor', options?.deadlineAt);
   return readVendorsFromPage(page, session.timeoutMs, options?.deadlineAt);
 }
 
-/** Reads all card/device entries attached to a resident or vendor via the modal device grid. */
-export async function getDirectoryDevices(
+async function withOwnerDevicePanel<T>(
   session: DoorKingSession,
   tab: DirectoryTab,
   entrySystemId: string,
   ownerId: string,
-  options?: { deadlineAt?: number },
-): Promise<DirectoryDevice[]> {
+  options:
+    | {
+        deadlineAt?: number;
+        hintPageIndex?: number;
+        hintOnly?: boolean;
+        onRowPageResolved?: (pageIndex: number) => void;
+      }
+    | undefined,
+  read: (page: Page) => Promise<T>,
+): Promise<T> {
   const page = session.getPage();
   const sel = TAB_SELECTORS[tab];
   await navigateTree(page, 'Resident', entrySystemId, {
@@ -926,17 +1048,20 @@ export async function getDirectoryDevices(
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  await selectGridRowByKey(
+  const resolvedPage = await selectGridRowByKey(
     page,
     sel.gridId,
     OWNER_KEY,
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
+  options?.onRowPageResolved?.(resolvedPage);
 
   return withCleanup(
-    () => readDirectoryDevicesFromPage(page, tab, session.timeoutMs, options?.deadlineAt),
+    () => read(page),
     async () => {
       if (
         page.isClosed() ||
@@ -965,6 +1090,81 @@ export async function getDirectoryDevices(
   );
 }
 
+/** Reads an owner's `directoryCode` and attached device grid, optionally jumping directly to `hintPageIndex`. */
+export async function getDirectoryDevicesSnapshot(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  entrySystemId: string,
+  ownerId: string,
+  options?: {
+    deadlineAt?: number;
+    hintPageIndex?: number;
+    hintOnly?: boolean;
+    onRowPageResolved?: (pageIndex: number) => void;
+  },
+): Promise<OwnerDevicesSnapshot> {
+  return withOwnerDevicePanel(session, tab, entrySystemId, ownerId, options, (page) =>
+    readOwnerDevicesSnapshotFromPage(page, tab, session.timeoutMs, options?.deadlineAt),
+  );
+}
+
+/**
+ * Reads an owner's full form fields and attached device grid without forcing a tab reload.
+ * Returns `devices: null` only when the owner panel opened and its form read succeeded,
+ * but reading the attached device grid threw {@link DkCloudIncompleteReadError}.
+ */
+export async function getOwnerFullSnapshot(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  entrySystemId: string,
+  ownerId: string,
+  options?: {
+    deadlineAt?: number;
+    hintPageIndex?: number;
+    hintOnly?: boolean;
+    onRowPageResolved?: (pageIndex: number) => void;
+  },
+): Promise<OwnerFullSnapshot> {
+  return withOwnerDevicePanel(session, tab, entrySystemId, ownerId, options, async (page) => {
+    const fields =
+      tab === 'resident'
+        ? await readResidentFormFromPage(page, options?.deadlineAt, session.timeoutMs)
+        : await readVendorFormFromPage(page, options?.deadlineAt, session.timeoutMs);
+    let devices: DirectoryDevice[] | null;
+    try {
+      devices = await readDirectoryDevicesFromPage(
+        page,
+        tab,
+        session.timeoutMs,
+        options?.deadlineAt,
+      );
+    } catch (err) {
+      if (!(err instanceof DkCloudIncompleteReadError)) {
+        throw err;
+      }
+      devices = null;
+    }
+    return { fields, devices };
+  });
+}
+
+/** Reads all card/device entries attached to a resident or vendor via the modal device grid. */
+export async function getDirectoryDevices(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  entrySystemId: string,
+  ownerId: string,
+  options?: {
+    deadlineAt?: number;
+    hintPageIndex?: number;
+    onRowPageResolved?: (pageIndex: number) => void;
+  },
+): Promise<DirectoryDevice[]> {
+  return withOwnerDevicePanel(session, tab, entrySystemId, ownerId, options, (page) =>
+    readDirectoryDevicesFromPage(page, tab, session.timeoutMs, options?.deadlineAt),
+  );
+}
+
 /** Adds a card/device to a resident or vendor using the tab-parameterized device modal. */
 export async function addDirectoryDevice(
   session: DoorKingSession,
@@ -972,7 +1172,7 @@ export async function addDirectoryDevice(
   entrySystemId: string,
   ownerId: string,
   device: ResidentDeviceInput,
-  options?: MutatorOptions<OwnerDevicesSnapshot>,
+  options?: DirectoryMutatorOptions<OwnerDevicesSnapshot>,
 ): Promise<void> {
   const limits = FIELD_LIMITS[tab];
   assertMaxLength('device.device', device.device, limits.device);
@@ -985,14 +1185,17 @@ export async function addDirectoryDevice(
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  await selectGridRowByKey(
+  const resolvedPage = await selectGridRowByKey(
     page,
     sel.gridId,
     OWNER_KEY,
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
+  options?.onRowPageResolved?.(resolvedPage);
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(
       await readOwnerDevicesSnapshotFromPage(page, tab, session.timeoutMs, options.deadlineAt),
@@ -1084,7 +1287,7 @@ export async function deleteDirectoryDevice(
   entrySystemId: string,
   ownerId: string,
   deviceNumber: string,
-  options?: MutatorOptions<OwnerDevicesSnapshot>,
+  options?: DirectoryMutatorOptions<OwnerDevicesSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
   const { confirm, panel } = assertPortalContractVerified(session.contract).deviceDeletes[tab];
@@ -1094,14 +1297,17 @@ export async function deleteDirectoryDevice(
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  await selectGridRowByKey(
+  const resolvedPage = await selectGridRowByKey(
     page,
     sel.gridId,
     OWNER_KEY,
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
+  options?.onRowPageResolved?.(resolvedPage);
   const beforeSnapshot = await readOwnerDevicesSnapshotFromPage(
     page,
     tab,
@@ -1125,6 +1331,7 @@ export async function deleteDirectoryDevice(
     deleteBtn,
     confirm,
     `#${sel.deviceDeleteBtnId}`,
+    { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
   );
   await dispatchWrite(
     page,
@@ -1154,13 +1361,12 @@ export async function deleteDirectoryDevice(
       await dispatchWrite(
         page,
         { kind: 'click', locator: confirmYes },
-        {
-          action: `clicking #${panel.id}`,
-          startTimeoutMs: session.timeoutMs,
-          answerTimeoutMs: session.timeoutMs,
-          deadlineAt: options?.deadlineAt,
-          finalCheck: NO_FIELD_FINAL_CHECK,
-        },
+        toDispatchOptions(
+          `clicking #${panel.id}`,
+          { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
+          options,
+          { finalCheck: NO_FIELD_FINAL_CHECK },
+        ),
       );
     }
   }
@@ -1234,7 +1440,7 @@ export async function updateResident(
   entrySystemId: string,
   residentId: string,
   patch: ResidentInput,
-  options?: MutatorOptions<ResidentFormSnapshot>,
+  options?: DirectoryMutatorOptions<ResidentFormSnapshot>,
 ): Promise<void> {
   await updateOwner(
     session,
@@ -1252,7 +1458,7 @@ export async function deleteResident(
   session: DoorKingSession,
   entrySystemId: string,
   residentId: string,
-  options?: MutatorOptions<ResidentFormSnapshot>,
+  options?: DirectoryMutatorOptions<ResidentFormSnapshot>,
 ): Promise<void> {
   await deleteDirectoryOwner(
     session,
@@ -1265,19 +1471,9 @@ export async function deleteResident(
 }
 
 async function clearResidentSearchInputs(page: Page, budget: PageBudget): Promise<void> {
-  await pageEvaluate(
+  await writeFormControl(
     page,
-    (ids: string[]) => {
-      for (const id of ids) {
-        const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
-        if (el) {
-          el.value = '';
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }
-    },
-    SEARCH_FIELD_MAP.map(([, id]) => id),
+    { kind: 'clearInputs', ids: SEARCH_FIELD_MAP.map(([, id]) => id) },
     budget,
   );
 }
@@ -1391,7 +1587,7 @@ export async function getResidentSettings(
     },
   );
   return withCleanup(
-    () => readResidentSettingsFromPage(page),
+    () => readResidentSettingsFromPage(page, options?.deadlineAt, session.timeoutMs),
     async () => {
       if (
         page.isClosed() ||
@@ -1494,7 +1690,7 @@ export async function updateVendor(
   entrySystemId: string,
   vendorId: string,
   patch: VendorInput,
-  options?: MutatorOptions<VendorFormSnapshot>,
+  options?: DirectoryMutatorOptions<VendorFormSnapshot>,
 ): Promise<void> {
   await updateOwner(
     session,
@@ -1512,7 +1708,7 @@ export async function deleteVendor(
   session: DoorKingSession,
   entrySystemId: string,
   vendorId: string,
-  options?: MutatorOptions<VendorFormSnapshot>,
+  options?: DirectoryMutatorOptions<VendorFormSnapshot>,
 ): Promise<void> {
   await deleteDirectoryOwner(
     session,

@@ -9,6 +9,7 @@
 
 import {
   errors,
+  type Dialog,
   type Download,
   type ElementHandle,
   type Locator,
@@ -440,4 +441,14 @@ export async function elementHandleDispose(
     deadlineAt,
     url: page.isClosed() ? '' : safeUrlPath(page.url()),
   });
+}
+
+/** Accepts a portal dialog under a required {@link PageBudget}, retiring the page on timeout. */
+export function dialogAccept(page: Page, dialog: Dialog, budget: PageBudget): Promise<void> {
+  return runBoundedPageOp(page, budget, () => dialog.accept());
+}
+
+/** Dismisses a portal dialog under a required {@link PageBudget}, retiring the page on timeout. */
+export function dialogDismiss(page: Page, dialog: Dialog, budget: PageBudget): Promise<void> {
+  return runBoundedPageOp(page, budget, () => dialog.dismiss());
 }

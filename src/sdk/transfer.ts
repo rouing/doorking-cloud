@@ -39,12 +39,14 @@ import {
   deleteDirectoryDevice,
   deleteResident,
   deleteVendor,
-  getDirectoryDevices,
-  getResidents,
+  getDirectoryDevicesSnapshot,
+  getOwnerFullSnapshot,
+  getResidentsWithPages,
   getResidentSettings,
-  getVendors,
+  getVendorsWithPages,
   updateResident,
   updateVendor,
+  type DirectoryRowsWithPages,
   type OwnerDevicesSnapshot,
 } from './directory.ts';
 import {
@@ -69,14 +71,19 @@ import {
   DkCloudSessionExpiredError,
   DkCloudTimeoutError,
   DkCloudTransportError,
+  DkCloudValidationError,
 } from './errors.ts';
 import { assertPortalContractVerified } from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
+  CardNotesOwnerRequest,
+  CardNotesOwnerResult,
   CloudStep,
   DirectoryDevice,
   DirectoryTab,
   GateBinding,
+  PlannedOwnerBefore,
+  PortalCard,
   PortalProjection,
   ReceiveTransactionsResult,
   RelaysExpectedBefore,
@@ -85,6 +92,9 @@ import type {
   SendDataOptions,
   SendDataResult,
   SessionLogEntry,
+  StagedResidentInput,
+  StagedVendorInput,
+  TrackerRange,
   TransmitExecutionOptions,
   WaitForIdleOptions,
 } from './types.ts';
@@ -92,10 +102,42 @@ import type {
 /** Unified classification of a `SessionLog` entry (unknown words default to `'running'`). */
 export type SessionLogStatus = 'running' | 'succeeded' | 'failed';
 
-/** Options controlling {@link executeCloudStep}. */
-export interface ExecuteCloudStepOptions extends WriteDispatchOptions {
-  /** Absolute epoch-ms deadline; no portal write may start once reached. */
+/** Options controlling {@link executeApplyPlan}. */
+export interface ExecuteApplyPlanOptions {
+  /** Absolute epoch-ms fallback deadline when start hooks are not supplied. */
   deadlineAt?: number;
+  /**
+   * Configured per-step timeout in milliseconds used to derive the click answer reserve
+   * `min(session.timeoutMs, floor(stepTimeoutMs / 4))`.
+   */
+  stepTimeoutMs?: number;
+  /**
+   * Preflight directory index captured during the same read as the operation's projection.
+   * Every person on both tabs (touched and untouched) is compared against it before any write
+   * and after every reload.
+   */
+  expectedDirectory: ProjectionDirectoryIndex;
+  /** Optional abort signal checked before the directory read and each step. */
+  signal?: AbortSignal;
+  /** Called before any directory grid read or reload; may wait for grant fit and return its deadline. */
+  onGridReadStart?: (label?: string) => Promise<number> | number;
+  /** Called after a directory grid read or reload finishes. */
+  onGridReadComplete?: () => void;
+  /** Called right before each step starts; may wait for grant fit and return the step deadline. */
+  onStepStart?: (step: CloudStep) => Promise<number> | number;
+  /** Called immediately before the step's mutating portal action is dispatched. */
+  onDispatch?: (step: CloudStep) => void;
+  /** Called after each step finishes (`'applied'` or `'skipped_idempotent'`). */
+  onStepComplete?: (step: CloudStep, status: 'applied' | 'skipped_idempotent') => void;
+}
+
+/**
+ * Normalizes a directory code for width-independent equality matching, aligned with
+ * `api`'s `normalizeDirectoryCode`: trims whitespace and strips leading zeros on numeric codes.
+ */
+export function normalizeDirectoryCodeKey(raw: string): string {
+  const trimmed = raw.trim();
+  return /^\d+$/.test(trimmed) ? trimmed.replace(/^0+(?=\d)/, '') : trimmed;
 }
 
 const TERMINAL_ERROR_PATTERN =
@@ -165,13 +207,205 @@ function byNumericKey(key: string): FieldNormalizer {
   };
 }
 
-function sameStringMultiset(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) {
+/**
+ * Compares live cards against `expected`. Entries where `expected.notes === null`
+ * match any live note (used for cards a step does not delete); non-null expected
+ * notes must match strictly.
+ */
+function cardsMatchExpected(
+  actual: readonly PortalCard[],
+  expected: readonly PortalCard[],
+): boolean {
+  if (actual.length !== expected.length) {
     return false;
   }
-  const sortedA = [...a].sort();
-  const sortedB = [...b].sort();
-  return sortedA.every((value, idx) => value === sortedB[idx]);
+  const actualByDevice = new Map<string, Array<string | null>>();
+  for (const c of actual) {
+    const list = actualByDevice.get(c.device) ?? [];
+    list.push(c.notes);
+    actualByDevice.set(c.device, list);
+  }
+  const expectedByDevice = new Map<string, Array<string | null>>();
+  for (const c of expected) {
+    const list = expectedByDevice.get(c.device) ?? [];
+    list.push(c.notes);
+    expectedByDevice.set(c.device, list);
+  }
+  if (actualByDevice.size !== expectedByDevice.size) {
+    return false;
+  }
+  for (const [device, expNotes] of expectedByDevice) {
+    const actNotes = actualByDevice.get(device);
+    if (!actNotes || actNotes.length !== expNotes.length) {
+      return false;
+    }
+    const remaining = [...actNotes];
+    for (const exp of expNotes) {
+      if (exp === null) {
+        continue;
+      }
+      const matchIdx = remaining.indexOf(exp);
+      if (matchIdx < 0) {
+        return false;
+      }
+      remaining.splice(matchIdx, 1);
+    }
+  }
+  return true;
+}
+
+/**
+ * Reads per-device notes for the specified owners directly from the stored phase projection's
+ * directory index (making no grid read of its own unless an owner moved out of its hint window).
+ * Opens each owner by ID, compares all scalar fields and the card multiset against the projection
+ * row (throwing `CLOUD_STATE_CONFLICT` on any drift, missing row, or duplicate row), and returns
+ * the panel's devices with notes (`notes: null` only if reading the device grid itself failed).
+ */
+export async function readCardNotes(
+  session: DoorKingSession,
+  entrySystemId: string,
+  owners: readonly CardNotesOwnerRequest[],
+  directoryIndex: ProjectionDirectoryIndex,
+  options: {
+    deadlineAt?: number;
+    signal?: AbortSignal;
+    onGridReadStart?: (label?: string) => Promise<number> | number;
+    onGridReadComplete?: () => void;
+    onOwnerStart?: (owner: CardNotesOwnerRequest, index: number) => Promise<number> | number;
+    onProgress?: (completed: number) => void;
+  } = {},
+): Promise<CardNotesOwnerResult[]> {
+  const throwIfAborted = (): void => {
+    if (options.signal?.aborted) {
+      throw new DkCloudBusyError('Card notes read aborted.');
+    }
+  };
+  const workingIndex: ProjectionDirectoryIndex = {
+    resident: cloneLiveTabIndex(directoryIndex.resident),
+    vendor: cloneLiveTabIndex(directoryIndex.vendor),
+  };
+  const expectedByTab: Record<DirectoryTab, Map<string, ExpectedGridOwner>> = {
+    resident: expectedMapFromIndex('readCardNotes', 'resident', directoryIndex.resident),
+    vendor: expectedMapFromIndex('readCardNotes', 'vendor', directoryIndex.vendor),
+  };
+  const reloadedTabs = new Set<DirectoryTab>();
+
+  const reindexTab = async (tab: DirectoryTab): Promise<void> => {
+    throwIfAborted();
+    const reloadDeadlineAt = options.onGridReadStart
+      ? await options.onGridReadStart(tab)
+      : options.deadlineAt;
+    let refreshed: LiveTabIndex;
+    try {
+      assertWithinDeadline(reloadDeadlineAt, `readCardNotes:reload_${tab}`);
+      const grid =
+        tab === 'resident'
+          ? await getResidentsWithPages(session, entrySystemId, { deadlineAt: reloadDeadlineAt })
+          : await getVendorsWithPages(session, entrySystemId, { deadlineAt: reloadDeadlineAt });
+      refreshed = buildLiveTabIndex(grid);
+    } finally {
+      options.onGridReadComplete?.();
+    }
+    assertTabMatchesExpected('readCardNotes', tab, refreshed, expectedByTab[tab]);
+    workingIndex[tab] = refreshed;
+  };
+
+  const results: CardNotesOwnerResult[] = [];
+  for (let i = 0; i < owners.length; i++) {
+    const owner = owners[i];
+    if (owner === undefined) {
+      continue;
+    }
+    throwIfAborted();
+    const ownerDeadlineAt = options.onOwnerStart
+      ? await options.onOwnerStart(owner, i)
+      : options.deadlineAt;
+    assertWithinDeadline(ownerDeadlineAt, `readCardNotes:${owner.tab}:${owner.directoryCode}`);
+    const normCode = normalizeDirectoryCodeKey(owner.directoryCode);
+    const lookupUnique = (): LiveOwnerEntry => {
+      const matches = workingIndex[owner.tab].byCode.get(normCode) ?? [];
+      const first = matches[0];
+      if (normCode === '' || matches.length !== 1 || first === undefined) {
+        throwConflict('readCardNotes', owner.tab, ['directoryCode'], owner.directoryCode);
+      }
+      return first;
+    };
+
+    let match = lookupUnique();
+    const openAndRead = (entry: LiveOwnerEntry, deadlineAt: number | undefined) =>
+      getOwnerFullSnapshot(session, owner.tab, entrySystemId, entry.id, {
+        ...(deadlineAt !== undefined ? { deadlineAt } : {}),
+        hintPageIndex: entry.pageIndex >= 0 ? entry.pageIndex : undefined,
+        hintOnly: entry.pageIndex >= 0,
+        onRowPageResolved: (pageIndex) => {
+          entry.pageIndex = pageIndex;
+        },
+      });
+
+    const isRowLookupConflict = (err: unknown): boolean =>
+      err instanceof DkCloudIncompleteReadError &&
+      (err.details?.reason === 'missing_row' ||
+        err.details?.reason === 'duplicate_row' ||
+        isReloadableIndexError(err));
+
+    let snapshot;
+    try {
+      snapshot = await openAndRead(match, ownerDeadlineAt);
+    } catch (err) {
+      if (!isReloadableIndexError(err) || reloadedTabs.has(owner.tab)) {
+        if (isRowLookupConflict(err)) {
+          throwConflict('readCardNotes', owner.tab, ['directoryCode'], owner.directoryCode);
+        }
+        throw err;
+      }
+      reloadedTabs.add(owner.tab);
+      await reindexTab(owner.tab);
+      match = lookupUnique();
+      // Grant a fresh owner deadline after a tab reload, matching executeApplyPlan retries.
+      const retryDeadlineAt = options.onOwnerStart
+        ? await options.onOwnerStart(owner, i)
+        : options.deadlineAt;
+      assertWithinDeadline(
+        retryDeadlineAt,
+        `readCardNotes:${owner.tab}:${owner.directoryCode}:retry`,
+      );
+      try {
+        snapshot = await openAndRead(match, retryDeadlineAt);
+      } catch (retryErr) {
+        if (isRowLookupConflict(retryErr)) {
+          throwConflict('readCardNotes', owner.tab, ['directoryCode'], owner.directoryCode);
+        }
+        throw retryErr;
+      }
+    }
+
+    const fieldDiffs = diffRecords(snapshot.fields, match.fields, {
+      normalize: { elevatorRefno: trimScalar, directoryCode: normalizeCodeField },
+    });
+    if (fieldDiffs.length > 0) {
+      throwConflict('readCardNotes', owner.tab, fieldDiffs, owner.directoryCode);
+    }
+    if (snapshot.devices === null) {
+      results.push({
+        tab: owner.tab,
+        directoryCode: owner.directoryCode,
+        cards: match.cardDevices.map((device) => ({ device, notes: null })),
+      });
+    } else {
+      const panelDevices = snapshot.devices.map((d) => d.device).sort();
+      const expectedDevices = [...match.cardDevices].sort();
+      if (canonicalJson(panelDevices) !== canonicalJson(expectedDevices)) {
+        throwConflict('readCardNotes', owner.tab, ['cards'], owner.directoryCode);
+      }
+      results.push({
+        tab: owner.tab,
+        directoryCode: owner.directoryCode,
+        cards: snapshot.devices.map((d) => ({ device: d.device, notes: d.notes })),
+      });
+    }
+    options.onProgress?.(results.length);
+  }
+  return results;
 }
 
 function diffRecords<T extends object>(
@@ -179,14 +413,19 @@ function diffRecords<T extends object>(
   expected: T,
   options: {
     ignoreUndefinedExpected?: readonly string[];
+    omitKeys?: readonly string[];
     normalize?: Record<string, FieldNormalizer>;
   } = {},
 ): string[] {
   const act = actual as Record<string, unknown>;
   const exp = expected as Record<string, unknown>;
   const optional = new Set(options.ignoreUndefinedExpected ?? []);
+  const omitted = new Set(options.omitKeys ?? []);
   const fields: string[] = [];
   for (const key of new Set([...Object.keys(act), ...Object.keys(exp)])) {
+    if (omitted.has(key)) {
+      continue;
+    }
     if (optional.has(key) && exp[key] === undefined) {
       continue;
     }
@@ -195,6 +434,63 @@ function diffRecords<T extends object>(
     const eVal = norm ? norm(exp[key]) : exp[key];
     if (canonicalJson(aVal) !== canonicalJson(eVal)) {
       fields.push(key);
+    }
+  }
+  return fields;
+}
+
+function isInToggledTrackerRange(
+  relayIndex: number,
+  ranges: readonly TrackerRange[] | undefined,
+): boolean {
+  if (ranges === undefined || ranges.length === 0) {
+    return false;
+  }
+  if (relayIndex >= 3 && relayIndex <= 10 && ranges.includes('tracker2')) {
+    return true;
+  }
+  if (relayIndex >= 11 && relayIndex <= 18 && ranges.includes('tracker1')) {
+    return true;
+  }
+  return false;
+}
+
+function diffRelayBoolMap(
+  actual: Record<number, boolean>,
+  expected: Record<number, boolean>,
+  toggledRanges: readonly TrackerRange[] | undefined,
+  prefix: string,
+): string[] {
+  const fields: string[] = [];
+  for (const key of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
+    const idx = Number(key);
+    const hasActual = Object.hasOwn(actual, key);
+    const hasExpected = Object.hasOwn(expected, key);
+    if (hasActual !== hasExpected && isInToggledTrackerRange(idx, toggledRanges)) {
+      continue;
+    }
+    if (actual[idx] !== expected[idx]) {
+      fields.push(`${prefix}:${key}`);
+    }
+  }
+  return fields;
+}
+
+function diffRelayElevatorMatrix(
+  actual: Record<number, Record<number, boolean>>,
+  expected: Record<number, Record<number, boolean>>,
+  toggledRanges: readonly TrackerRange[] | undefined,
+): string[] {
+  const fields: string[] = [];
+  for (const key of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
+    const idx = Number(key);
+    const hasActual = Object.hasOwn(actual, key);
+    const hasExpected = Object.hasOwn(expected, key);
+    if (hasActual !== hasExpected && isInToggledTrackerRange(idx, toggledRanges)) {
+      continue;
+    }
+    if (canonicalJson(actual[idx]) !== canonicalJson(expected[idx])) {
+      fields.push(`relay:${key}`);
     }
   }
   return fields;
@@ -218,8 +514,11 @@ function diffKeyedList<T>(
 }
 
 function diffRelaysBefore(actual: RelaysPageConfig, expected: RelaysExpectedBefore): string[] {
-  const omitAvailability =
-    expected.tracker1Available === undefined || expected.tracker2Available === undefined;
+  const omitHidden =
+    expected.tracker1Available === undefined ||
+    expected.tracker2Available === undefined ||
+    expected.tracker1Enabled === undefined ||
+    expected.tracker2Enabled === undefined;
   const fields: string[] = [];
   if (
     expected.tracker1Available !== undefined &&
@@ -227,7 +526,10 @@ function diffRelaysBefore(actual: RelaysPageConfig, expected: RelaysExpectedBefo
   ) {
     fields.push('tracker1Available');
   }
-  if (actual.tracker1Enabled !== expected.tracker1Enabled) {
+  if (
+    expected.tracker1Enabled !== undefined &&
+    actual.tracker1Enabled !== expected.tracker1Enabled
+  ) {
     fields.push('tracker1Enabled');
   }
   if (
@@ -236,32 +538,55 @@ function diffRelaysBefore(actual: RelaysPageConfig, expected: RelaysExpectedBefo
   ) {
     fields.push('tracker2Available');
   }
-  if (actual.tracker2Enabled !== expected.tracker2Enabled) {
+  if (
+    expected.tracker2Enabled !== undefined &&
+    actual.tracker2Enabled !== expected.tracker2Enabled
+  ) {
     fields.push('tracker2Enabled');
   }
-  if (omitAvailability) {
-    const actByIndex = new Map(actual.relays.map((row) => [row.index, row]));
-    for (const expRow of expected.relays) {
-      if (canonicalJson(actByIndex.get(expRow.index)) !== canonicalJson(expRow)) {
-        fields.push(`relay:${expRow.index}`);
-      }
+  // holdOpen indicators on Relays.aspx are derived from Hold Open slots.
+  const actualRows = actual.relays.map(({ index, header, description, time }) => ({
+    index,
+    header,
+    description,
+    time,
+  }));
+  const actByIndex = new Map(actualRows.map((row) => [row.index, row]));
+  const expByIndex = new Map(expected.relays.map((row) => [row.index, row]));
+  const keys = omitHidden
+    ? new Set(expByIndex.keys())
+    : new Set([...actByIndex.keys(), ...expByIndex.keys()]);
+  for (const index of keys) {
+    const actRow = actByIndex.get(index);
+    const expRow = expByIndex.get(index);
+    if (actRow === undefined || expRow === undefined) {
+      fields.push(`relay:${index}`);
+      continue;
     }
-  } else {
-    fields.push(...diffKeyedList(actual.relays, expected.relays, (r) => r.index, 'relay'));
+    // Omitted `time` skips pre-write time check when hidden Tracker child state is unknown.
+    const rowDiff = diffRecords(actRow, expRow, { ignoreUndefinedExpected: ['time'] });
+    if (rowDiff.length > 0) {
+      fields.push(`relay:${index}`);
+    }
   }
   return fields;
 }
 
+const normalizeCodeField: FieldNormalizer = (value) =>
+  typeof value === 'string' || typeof value === 'number'
+    ? normalizeDirectoryCodeKey(String(value))
+    : '';
+
 function diffDirectorySnapshot(
   actual: { fields: object; devices: DirectoryDevice[] },
-  expected: { fields: object; cards: string[] },
+  expected: { fields: object; cards: PortalCard[] },
 ): string[] {
   const fields = diffRecords(actual.fields, expected.fields, {
-    normalize: { elevatorRefno: trimScalar },
+    normalize: { elevatorRefno: trimScalar, directoryCode: normalizeCodeField },
   });
   if (
-    !sameStringMultiset(
-      actual.devices.map((d) => d.device),
+    !cardsMatchExpected(
+      actual.devices.map((d) => ({ device: d.device, notes: d.notes })),
       expected.cards,
     )
   ) {
@@ -293,20 +618,44 @@ function assertSettingMatches(action: string, fields: string[]): void {
   }
 }
 
+function assertCardNotesReadableForDelete(
+  action: string,
+  actual: readonly DirectoryDevice[],
+  expected: readonly PortalCard[],
+  targetDevice?: string,
+): void {
+  const targetActual =
+    targetDevice !== undefined ? actual.filter((d) => d.device === targetDevice) : actual;
+  const targetExpected =
+    targetDevice !== undefined ? expected.filter((c) => c.device === targetDevice) : expected;
+  if (targetActual.some((d) => d.notes === null) || targetExpected.some((c) => c.notes === null)) {
+    throw new DkCloudIncompleteReadError(
+      `Refusing ${action} because one or more card notes could not be read reliably.`,
+      {
+        reason: 'unreadable_card_note',
+        ...(targetDevice !== undefined ? { device: targetDevice } : {}),
+      },
+    );
+  }
+}
+
 function assertOwnerDevicesMatch(
   action: string,
   tab: DirectoryTab,
   expectedDirectoryCode: string,
   actual: OwnerDevicesSnapshot,
-  expectedCards: string[],
+  expectedCards: PortalCard[],
 ): void {
   const fields: string[] = [];
-  if (actual.directoryCode !== expectedDirectoryCode) {
+  if (
+    normalizeDirectoryCodeKey(actual.directoryCode) !==
+    normalizeDirectoryCodeKey(expectedDirectoryCode)
+  ) {
     fields.push('directoryCode');
   }
   if (
-    !sameStringMultiset(
-      actual.devices.map((d) => d.device),
+    !cardsMatchExpected(
+      actual.devices.map((d) => ({ device: d.device, notes: d.notes })),
       expectedCards,
     )
   ) {
@@ -452,21 +801,27 @@ export async function sendData(
     session.getContext(),
     url,
     '#grdSendData',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       const clearBtn = popup.locator('#btnClear');
-      const clearBudget = {
+      const clearCheckBudget = {
         deadlineAt: popupDeadlineAt,
-        action: 'clearing SendData.aspx selection',
+        action: 'checking #btnClear on SendData.aspx',
       };
-      if ((await locatorCount(clearBtn, clearBudget)) === 0) {
+      if ((await locatorCount(clearBtn, clearCheckBudget)) === 0) {
         throw new DkCloudIncompleteReadError(
           'Missing required control "#btnClear" on SendData.aspx.',
           { missingIds: ['btnClear'], screen: 'SendData.aspx' },
         );
       }
-      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, clearBudget), {
-        timeoutMs: remainingMs(),
-        deadlineAt: popupDeadlineAt,
+      // Subsequent SendData actions each get min(now + session timeout, transmit trigger deadline).
+      const clearClickBudget = {
+        deadlineAt: options.deadlineAt,
+        timeoutMs: session.timeoutMs,
+        action: 'clearing SendData.aspx selection',
+      };
+      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, clearClickBudget), {
+        timeoutMs: session.timeoutMs,
+        deadlineAt: options.deadlineAt,
       });
 
       for (const id of ids) {
@@ -474,7 +829,9 @@ export async function sendData(
           commit: true,
           timeoutMs: session.timeoutMs,
           answerTimeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options.deadlineAt,
+          answerDeadlineAt: options.settleDeadlineAt,
+          signal: options.signal,
         });
       }
 
@@ -485,7 +842,7 @@ export async function sendData(
           columns: [sendGridRowKey.name, 'SendNow'],
           allPages: true,
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options.deadlineAt,
         });
         tickedIds = rows
           .filter((row) => cellBoolean(row.SendNow, 'grdSendData', 'SendNow'))
@@ -497,7 +854,7 @@ export async function sendData(
           includeDataKey: true,
           allPages: true,
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
+          deadlineAt: options.deadlineAt,
         });
         tickedIds = rows
           .map(({ cells, dataKey }) => ({
@@ -519,7 +876,7 @@ export async function sendData(
         );
       }
 
-      // Blank #lblMsg so only new text produced by this click counts as a receipt (X-16).
+      // Blank #lblMsg so only new text produced by this click counts as a receipt.
       const preClickSessionId = await pageEvaluate(
         popup,
         () => {
@@ -530,7 +887,11 @@ export async function sendData(
           const idEl = document.getElementById('hdnDataCommSessionID') as HTMLInputElement | null;
           return idEl?.value.trim() ?? '';
         },
-        { deadlineAt: popupDeadlineAt, action: 'clearing SendData receipt before send' },
+        {
+          deadlineAt: options.deadlineAt,
+          timeoutMs: session.timeoutMs,
+          action: 'clearing SendData receipt before send',
+        },
       );
 
       await dispatchWrite(
@@ -538,17 +899,18 @@ export async function sendData(
         { kind: 'click', locator: popup.locator('#btnOK') },
         {
           action: 'clicking #btnOK on SendData.aspx',
-          startTimeoutMs: remainingMs(),
+          startTimeoutMs: session.timeoutMs,
           answerTimeoutMs: session.timeoutMs,
           answerDeadlineAt: options.settleDeadlineAt,
           deadlineAt: options.deadlineAt,
+          signal: options.signal,
           onDispatch: options.onDispatch,
           allowRedirect: true,
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
 
-      // Post-dispatch receipt read shares the answer deadline, capped by settleDeadlineAt (F-1).
+      // Post-dispatch receipt read uses its own budget capped by settleDeadlineAt and session timeout.
       const receipt = await pageEvaluate(
         popup,
         () => {
@@ -613,21 +975,24 @@ export async function receiveTransactions(
     session.getContext(),
     url,
     '#grdReceiveTransactions',
-    async (popup, remainingMs, popupDeadlineAt) => {
+    async (popup, _remainingMs, popupDeadlineAt) => {
       const clearBtn = popup.locator('#btnClear');
-      const clearBudget = {
+      const clearCheckBudget = {
         deadlineAt: popupDeadlineAt,
-        action: 'clearing ReceiveTransactions.aspx selection',
+        action: 'checking #btnClear on ReceiveTransactions.aspx',
       };
-      if ((await locatorCount(clearBtn, clearBudget)) === 0) {
+      if ((await locatorCount(clearBtn, clearCheckBudget)) === 0) {
         throw new DkCloudIncompleteReadError(
           'Missing required control "#btnClear" on ReceiveTransactions.aspx.',
           { missingIds: ['btnClear'], screen: 'ReceiveTransactions.aspx' },
         );
       }
-      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, clearBudget), {
-        timeoutMs: remainingMs(),
-        deadlineAt: popupDeadlineAt,
+      const clearClickBudget = {
+        timeoutMs: session.timeoutMs,
+        action: 'clearing ReceiveTransactions.aspx selection',
+      };
+      await waitForAsyncPostBack(popup, () => locatorClick(clearBtn, clearClickBudget), {
+        timeoutMs: session.timeoutMs,
       });
 
       for (const id of ids) {
@@ -642,7 +1007,6 @@ export async function receiveTransactions(
             commit: true,
             timeoutMs: session.timeoutMs,
             answerTimeoutMs: session.timeoutMs,
-            deadlineAt: popupDeadlineAt,
           },
         );
       }
@@ -652,7 +1016,7 @@ export async function receiveTransactions(
         { kind: 'click', locator: popup.locator('#btnOK') },
         {
           action: 'clicking #btnOK on ReceiveTransactions.aspx',
-          startTimeoutMs: remainingMs(),
+          startTimeoutMs: session.timeoutMs,
           answerTimeoutMs: session.timeoutMs,
           allowRedirect: true,
           finalCheck: NO_FIELD_FINAL_CHECK,
@@ -665,7 +1029,6 @@ export async function receiveTransactions(
         {
           screen: 'ReceiveTransactions.aspx',
           timeoutMs: session.timeoutMs,
-          deadlineAt: popupDeadlineAt,
           markOnPreExpiry: true,
         },
       );
@@ -866,6 +1229,7 @@ export async function transmitAndSettle(
     sendAll: mode === 'full',
     deadlineAt: options.deadlineAt,
     settleDeadlineAt: options.settleDeadlineAt,
+    signal: options.signal,
     onDispatch: options.onDispatch,
   });
 
@@ -887,62 +1251,99 @@ export async function transmitAndSettle(
 /**
  * Verifies the authoritative gate binding and reads a full read-only `PortalProjection`
  * plus any active `ScheduledTransfers` send slots for the bound entry system.
+ * When `onItemStart` is supplied, each grid/screen read requests its own deadline and
+ * reports completion via `onItemComplete` so large gates can span multiple grant renewals.
  */
 export async function readFullProjection(
   session: DoorKingSession,
   binding: GateBinding,
-  options: { deadlineAt?: number } = {},
-): Promise<{ projection: PortalProjection; activeSendSlots: string[] }> {
-  const readOpts =
-    options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : undefined;
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:entrySystems');
-  const systems = await getEntrySystems(session, readOpts);
+  options: {
+    deadlineAt?: number;
+    signal?: AbortSignal;
+    onItemStart?: (itemName: string) => Promise<number> | number;
+    onItemComplete?: (itemName: string, completed: number) => void;
+  } = {},
+): Promise<{
+  projection: PortalProjection;
+  activeSendSlots: string[];
+  directoryIndex: ProjectionDirectoryIndex;
+}> {
+  let completed = 0;
+  const readItem = async <T>(
+    itemName: string,
+    fn: (opts: { deadlineAt: number } | undefined) => Promise<T>,
+  ): Promise<T> => {
+    if (options.signal?.aborted) {
+      throw new DkCloudBusyError('Projection read aborted.');
+    }
+    const itemDeadlineAt = options.onItemStart
+      ? await options.onItemStart(itemName)
+      : options.deadlineAt;
+    assertWithinDeadline(itemDeadlineAt, `readFullProjection:${itemName}`);
+    const result = await fn(
+      itemDeadlineAt !== undefined ? { deadlineAt: itemDeadlineAt } : undefined,
+    );
+    completed += 1;
+    options.onItemComplete?.(itemName, completed);
+    return result;
+  };
+
+  const systems = await readItem('entrySystems', (opts) => getEntrySystems(session, opts));
   const entrySystem = verifyGateBinding(systems, binding, session.contract);
   const id = entrySystem.id;
 
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:residents');
-  const residents = await getResidents(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:vendors');
-  const vendors = await getVendors(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:residentSettings');
-  const residentSettings = await getResidentSettings(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:systemInfo');
-  const systemInfo = await getSystemInfo(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:holdOpen');
-  const holdOpen = await getHoldOpen(session, id, readOpts);
+  const residentGrid = await readItem('residents', (opts) =>
+    getResidentsWithPages(session, id, opts),
+  );
+  const vendorGrid = await readItem('vendors', (opts) => getVendorsWithPages(session, id, opts));
+  const residents = residentGrid.rows.map((entry) => entry.row);
+  const vendors = vendorGrid.rows.map((entry) => entry.row);
+  const directoryIndex: ProjectionDirectoryIndex = {
+    resident: buildLiveTabIndex(residentGrid),
+    vendor: buildLiveTabIndex(vendorGrid),
+  };
+  const residentSettings = await readItem('residentSettings', (opts) =>
+    getResidentSettings(session, id, opts),
+  );
+  const systemInfo = await readItem('systemInfo', (opts) => getSystemInfo(session, id, opts));
+  const holdOpen = await readItem('holdOpen', (opts) => getHoldOpen(session, id, opts));
 
   const securityLevels: Record<string, SecurityLevelConfig> = {};
-  const levelKeys = (await getAvailableSecurityLevels(session, id, readOpts)).flatMap((level) =>
+  const availableLevels = await readItem('securityLevelsList', (opts) =>
+    getAvailableSecurityLevels(session, id, opts),
+  );
+  const levelKeys = availableLevels.flatMap((level) =>
     ([1, 2, 3, 4] as const).map((timeZone) => ({ level, timeZone })),
   );
   for (const { level, timeZone } of levelKeys) {
-    assertWithinDeadline(
-      options.deadlineAt,
-      `readFullProjection:securityLevel:${level}:${timeZone}`,
-    );
     const padded = String(level).padStart(2, '0');
-    const cfg = await getSecurityLevel(session, id, padded, timeZone, readOpts);
+    const cfg = await readItem(`securityLevel:${padded}:${timeZone}`, (opts) =>
+      getSecurityLevel(session, id, padded, timeZone, opts),
+    );
     securityLevels[`${padded}:${timeZone}`] = cfg;
   }
 
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:antiPassBack');
-  const antiPassBack = await getAntiPassBack(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:scheduledTransfers');
-  const scheduledTransfers = await getScheduledTransfers(session, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:relays');
-  const relaysConfig = await getRelaysConfig(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:deviceAssociations');
-  const deviceAssociations = await getDeviceAssociations(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:facilityCodes');
-  const facilityCodes = await getFacilityCodes(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:holidays');
-  const holidays = await getHolidaySchedule(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:systemMessage');
-  const systemMessage = await getSystemMessage(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:relayElevator');
-  const relayElevator = await getRelayElevator(session, id, readOpts);
-  assertWithinDeadline(options.deadlineAt, 'readFullProjection:elevatorReferences');
-  const elevatorReferences = await getElevatorReferences(session, id, readOpts);
+  const antiPassBack = await readItem('antiPassBack', (opts) => getAntiPassBack(session, id, opts));
+  const scheduledTransfers = await readItem('scheduledTransfers', (opts) =>
+    getScheduledTransfers(session, opts),
+  );
+  const relaysConfig = await readItem('relays', (opts) => getRelaysConfig(session, id, opts));
+  const deviceAssociations = await readItem('deviceAssociations', (opts) =>
+    getDeviceAssociations(session, id, opts),
+  );
+  const facilityCodes = await readItem('facilityCodes', (opts) =>
+    getFacilityCodes(session, id, opts),
+  );
+  const holidays = await readItem('holidays', (opts) => getHolidaySchedule(session, id, opts));
+  const systemMessage = await readItem('systemMessage', (opts) =>
+    getSystemMessage(session, id, opts),
+  );
+  const relayElevator = await readItem('relayElevator', (opts) =>
+    getRelayElevator(session, id, opts),
+  );
+  const elevatorReferences = await readItem('elevatorReferences', (opts) =>
+    getElevatorReferences(session, id, opts),
+  );
 
   const activeSendSlots = getActiveSendSlots(scheduledTransfers, id);
   return {
@@ -964,370 +1365,1041 @@ export async function readFullProjection(
       fetchedAt: new Date().toISOString(),
     },
     activeSendSlots,
+    directoryIndex,
   };
 }
 
-async function resolveUniqueOwnerId(
-  session: DoorKingSession,
-  tab: DirectoryTab,
-  entrySystemId: string,
-  directoryCode: string,
-  action: string,
-  deadlineAt?: number,
-): Promise<string | null> {
-  if (directoryCode.trim() === '') {
-    throwConflict(action, tab, ['directoryCode'], '');
-  }
-  const readOptions = { refresh: true, deadlineAt };
-  const rows =
-    tab === 'resident'
-      ? await getResidents(session, entrySystemId, readOptions)
-      : await getVendors(session, entrySystemId, readOptions);
-  const matches = rows.filter((r) => r.directoryCode === directoryCode);
-  if (matches.length > 1) {
-    throwConflict(action, tab, ['directoryCode'], directoryCode);
-  }
-  return matches[0]?.id ?? null;
+interface TrackedOwnerState {
+  tab: DirectoryTab;
+  directoryCode: string;
+  fields: Record<string, unknown>;
+  cards: PortalCard[];
 }
 
-async function assertAbsentOnOtherTab(
-  session: DoorKingSession,
-  tab: DirectoryTab,
-  entrySystemId: string,
-  directoryCode: string,
-  action: string,
-  deadlineAt?: number,
-): Promise<void> {
-  if (directoryCode.trim() === '') {
-    throwConflict(action, tab, ['directoryCode'], '');
+function isDirectoryStep(step: CloudStep): boolean {
+  return (
+    step.kind === 'delete_resident' ||
+    step.kind === 'delete_vendor' ||
+    step.kind === 'add_resident' ||
+    step.kind === 'add_vendor' ||
+    step.kind === 'update_resident' ||
+    step.kind === 'update_vendor' ||
+    step.kind === 'delete_device' ||
+    step.kind === 'add_device'
+  );
+}
+
+function directoryStepTarget(step: CloudStep): { tab: DirectoryTab; code: string } | null {
+  switch (step.kind) {
+    case 'delete_resident':
+    case 'update_resident':
+      return { tab: 'resident', code: step.directoryCode };
+    case 'delete_vendor':
+    case 'update_vendor':
+      return { tab: 'vendor', code: step.directoryCode };
+    case 'add_resident':
+      return { tab: 'resident', code: step.data.directoryCode ?? '' };
+    case 'add_vendor':
+      return { tab: 'vendor', code: step.data.directoryCode ?? '' };
+    case 'delete_device':
+    case 'add_device':
+      return { tab: step.tab, code: step.directoryCode };
+    case 'update_system_info':
+    case 'update_relays':
+    case 'update_hold_open':
+    case 'update_security_level':
+    case 'update_anti_pass_back':
+    case 'update_facility_codes':
+    case 'update_holidays':
+    case 'update_system_message':
+    case 'update_relay_elevator':
+    case 'update_elevator_references':
+      return null;
   }
-  const readOptions = { refresh: true, deadlineAt };
-  const otherRows =
-    tab === 'resident'
-      ? await getVendors(session, entrySystemId, readOptions)
-      : await getResidents(session, entrySystemId, readOptions);
-  if (otherRows.some((r) => r.directoryCode === directoryCode)) {
-    throwConflict(action, tab, ['directoryCode'], directoryCode);
+}
+
+/** Internal per-owner row metadata retained alongside a stored operation projection. */
+export interface LiveOwnerEntry {
+  id: string;
+  directoryCode: string;
+  pageIndex: number;
+  rowIndex: number;
+  fields: Record<string, unknown>;
+  cardDevices: string[];
+}
+
+/** Normalized-code lookup index and page size captured from a single tab grid read. */
+export interface LiveTabIndex {
+  byCode: Map<string, LiveOwnerEntry[]>;
+  pageSize: number;
+}
+
+/** Sidecar-internal directory index captured from the same read as a `PortalProjection`. */
+export interface ProjectionDirectoryIndex {
+  resident: LiveTabIndex;
+  vendor: LiveTabIndex;
+}
+
+interface ExpectedGridOwner {
+  tab: DirectoryTab;
+  directoryCode: string;
+  fields: Record<string, unknown>;
+  cardDevices: string[];
+}
+
+function cloneLiveTabIndex(index: LiveTabIndex): LiveTabIndex {
+  const byCode = new Map<string, LiveOwnerEntry[]>();
+  for (const [normCode, list] of index.byCode) {
+    byCode.set(
+      normCode,
+      list.map((entry) => ({
+        ...entry,
+        fields: { ...entry.fields },
+        cardDevices: [...entry.cardDevices],
+      })),
+    );
+  }
+  return { byCode, pageSize: index.pageSize };
+}
+
+function expectedMapFromIndex(
+  action: string,
+  tab: DirectoryTab,
+  index: LiveTabIndex,
+): Map<string, ExpectedGridOwner> {
+  const out = new Map<string, ExpectedGridOwner>();
+  for (const [normCode, list] of index.byCode) {
+    const first = list[0];
+    if (normCode === '' || list.length !== 1 || first === undefined) {
+      throwConflict(action, tab, ['directoryCode'], first?.directoryCode ?? normCode);
+    }
+    out.set(normCode, {
+      tab,
+      directoryCode: first.directoryCode,
+      fields: { ...first.fields },
+      cardDevices: [...first.cardDevices],
+    });
+  }
+  return out;
+}
+
+function assertTabMatchesExpected(
+  action: string,
+  tab: DirectoryTab,
+  actual: LiveTabIndex,
+  expectedByCode: Map<string, ExpectedGridOwner>,
+): void {
+  for (const [normCode, list] of actual.byCode) {
+    const live = list[0];
+    if (normCode === '' || list.length !== 1 || live === undefined) {
+      throwConflict(action, tab, ['directoryCode'], live?.directoryCode ?? normCode);
+    }
+    const expected = expectedByCode.get(normCode);
+    if (expected === undefined) {
+      throwConflict(action, tab, ['directoryCode'], live.directoryCode);
+    }
+    const diffFields = diffRecords(live.fields, expected.fields, {
+      normalize: { elevatorRefno: trimScalar, directoryCode: normalizeCodeField },
+    });
+    const liveDevices = [...live.cardDevices].sort();
+    const expDevices = [...expected.cardDevices].sort();
+    if (canonicalJson(liveDevices) !== canonicalJson(expDevices)) {
+      diffFields.push('cards');
+    }
+    if (diffFields.length > 0) {
+      throwConflict(action, tab, diffFields, expected.directoryCode);
+    }
+  }
+  for (const [normCode, expected] of expectedByCode) {
+    if (!actual.byCode.has(normCode)) {
+      throwConflict(action, tab, ['directoryCode'], expected.directoryCode);
+    }
+  }
+}
+
+/** Builds a normalized-code {@link LiveTabIndex} from a single `get*WithPages` grid read. */
+export function buildLiveTabIndex<
+  TRow extends { id: string; directoryCode: string; cards: PortalCard[] },
+>(grid: DirectoryRowsWithPages<TRow>): LiveTabIndex {
+  const byCode = new Map<string, LiveOwnerEntry[]>();
+  for (const entry of grid.rows) {
+    const normCode = normalizeDirectoryCodeKey(entry.row.directoryCode);
+    const raw = entry.row as Record<string, unknown>;
+    const fields: Record<string, unknown> = {};
+    for (const key of Object.keys(raw)) {
+      if (
+        key !== 'id' &&
+        key !== 'cards' &&
+        key !== 'deviceType' &&
+        key !== 'device' &&
+        key !== 'multiDevice' &&
+        key !== 'extraDevices'
+      ) {
+        fields[key] = raw[key];
+      }
+    }
+    const item: LiveOwnerEntry = {
+      id: entry.row.id,
+      directoryCode: entry.row.directoryCode,
+      pageIndex: entry.pageIndex,
+      rowIndex: entry.rowIndex,
+      fields,
+      cardDevices: entry.row.cards.map((c) => c.device),
+    };
+    const list = byCode.get(normCode) ?? [];
+    list.push(item);
+    byCode.set(normCode, list);
+  }
+  return {
+    byCode,
+    pageSize: Math.max(1, grid.pageSize),
+  };
+}
+
+function removeEntryFromTabIndex(
+  index: LiveTabIndex,
+  normCode: string,
+  removed: LiveOwnerEntry,
+): void {
+  const hadLocation = removed.pageIndex >= 0 && removed.rowIndex >= 0;
+  const removedGlobal = hadLocation ? removed.pageIndex * index.pageSize + removed.rowIndex : -1;
+  index.byCode.delete(normCode);
+  if (!hadLocation) {
+    return;
+  }
+  for (const list of index.byCode.values()) {
+    for (const item of list) {
+      if (item.pageIndex < 0 || item.rowIndex < 0) {
+        continue;
+      }
+      const itemGlobal = item.pageIndex * index.pageSize + item.rowIndex;
+      if (itemGlobal > removedGlobal) {
+        const shifted = itemGlobal - 1;
+        item.pageIndex = Math.floor(shifted / index.pageSize);
+        item.rowIndex = shifted % index.pageSize;
+      }
+    }
+  }
+}
+
+function isReloadableIndexError(error: unknown): boolean {
+  return (
+    error instanceof DkCloudIncompleteReadError &&
+    (error.details?.reason === 'missing_row_in_hint_window' ||
+      error.details?.reason === 'page_count_changed')
+  );
+}
+
+function diffInitialGridOwner(
+  live: LiveOwnerEntry,
+  expected: { fields: object; cards: PortalCard[] },
+): string[] {
+  const fields = diffRecords(live.fields, expected.fields, {
+    normalize: { elevatorRefno: trimScalar, directoryCode: normalizeCodeField },
+  });
+  const liveDevices = [...live.cardDevices].sort();
+  const expDevices = expected.cards.map((c) => c.device).sort();
+  if (canonicalJson(liveDevices) !== canonicalJson(expDevices)) {
+    fields.push('cards');
+  }
+  return fields;
+}
+
+function removeOneExpectedCard(cards: readonly PortalCard[], device: string): PortalCard[] {
+  const idx = cards.findIndex((c) => c.device === device);
+  if (idx < 0) {
+    return [...cards];
+  }
+  return [...cards.slice(0, idx), ...cards.slice(idx + 1)];
+}
+
+function initialResidentFields(data: StagedResidentInput): Record<string, unknown> {
+  return {
+    name: data.name ?? '',
+    hide: data.hide ?? false,
+    areaCode: data.areaCode ?? '',
+    phone: data.phone ?? '',
+    directoryCode: data.directoryCode ?? '',
+    entryCode: data.entryCode ?? '',
+    securityLevel: data.securityLevel ?? '',
+    floor: '',
+    elevatorRefno: data.elevatorRefno ?? '',
+    notes: data.notes ?? '',
+  };
+}
+
+function initialVendorFields(data: StagedVendorInput): Record<string, unknown> {
+  return {
+    name: data.name ?? '',
+    directoryCode: data.directoryCode ?? '',
+    entryCode: data.entryCode ?? '',
+    securityLevel: data.securityLevel ?? '',
+    floor: '',
+    elevatorRefno: data.elevatorRefno ?? '',
+    notes: data.notes ?? '',
+  };
+}
+
+function patchOwnerFields(target: Record<string, unknown>, patch: object): void {
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      target[key] = value;
+    }
   }
 }
 
 /**
- * Executes a single ordered {@link CloudStep} against DK Cloud, enforcing
- * `options.deadlineAt`, forcing a server refresh on each directory step's first read,
- * resolving owners strictly by unique `directoryCode`, raising `CLOUD_STATE_CONFLICT`
- * when an owner required by update/add_device is missing, verifying typed
- * `expectedBefore` state on the loaded form/popup via `verifyBefore`, and forwarding
- * `onDispatch`.
+ * Executes an ordered `/apply` plan against DK Cloud.
+ * Reads both directory tabs at most once at the start (when directory/device steps
+ * or `owners` are present), checks every touched owner and required absence before
+ * the first write, maintains an in-memory normalized-code index across confirmed steps,
+ * and still verifies each step's loaded form and cards via `verifyBefore` right before saving.
  */
-export async function executeCloudStep(
+export async function executeApplyPlan(
   session: DoorKingSession,
   entrySystemId: string,
-  step: CloudStep,
-  options: ExecuteCloudStepOptions = {},
-): Promise<'applied' | 'skipped_idempotent'> {
-  const action = `executeCloudStep:${step.kind}:${step.stepId}`;
-  assertWithinDeadline(options.deadlineAt, action);
-
-  const dispatch: WriteDispatchOptions = {
-    deadlineAt: options.deadlineAt,
-    onDispatch: options.onDispatch,
+  owners: readonly PlannedOwnerBefore[],
+  steps: readonly CloudStep[],
+  options: ExecuteApplyPlanOptions,
+): Promise<void> {
+  const throwIfAborted = (): void => {
+    if (options.signal?.aborted) {
+      throw new DkCloudBusyError('Apply aborted.');
+    }
   };
 
-  switch (step.kind) {
-    case 'delete_resident': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        'resident',
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
-      );
-      if (ownerId === null) {
-        return 'skipped_idempotent';
-      }
-      await deleteResident(session, entrySystemId, ownerId, {
-        ...dispatch,
-        verifyBefore: (actual) => {
-          const fields = diffDirectorySnapshot(actual, step.expectedBefore);
-          if (fields.length > 0) {
-            throwConflict(action, 'resident', fields, step.directoryCode);
-          }
+  // Reject updates that would change an owner's directory code before any portal read or write.
+  for (const step of steps) {
+    if (
+      (step.kind === 'update_resident' || step.kind === 'update_vendor') &&
+      step.data.directoryCode !== undefined &&
+      normalizeDirectoryCodeKey(step.data.directoryCode) !==
+        normalizeDirectoryCodeKey(step.directoryCode)
+    ) {
+      throw new DkCloudValidationError(
+        `Step ${step.stepId} (${step.kind}) cannot change directoryCode from "${step.directoryCode}" to "${step.data.directoryCode}".`,
+        {
+          stepId: step.stepId,
+          directoryCode: step.directoryCode,
+          requestedDirectoryCode: step.data.directoryCode,
         },
-      });
-      return 'applied';
-    }
-    case 'delete_vendor': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        'vendor',
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
       );
-      if (ownerId === null) {
-        return 'skipped_idempotent';
+    }
+  }
+
+  const hasDirectoryWork = owners.length > 0 || steps.some(isDirectoryStep);
+  const liveByTab: Record<DirectoryTab, LiveTabIndex> = {
+    resident: { byCode: new Map(), pageSize: 1 },
+    vendor: { byCode: new Map(), pageSize: 1 },
+  };
+  const expectedByTab: Record<DirectoryTab, Map<string, ExpectedGridOwner>> = {
+    resident: new Map(),
+    vendor: new Map(),
+  };
+  const ownerState = new Map<string, TrackedOwnerState>();
+  const lastAddIdxByTab: Partial<Record<DirectoryTab, number>> = {};
+  const firstNewIdNeedByTab: Record<
+    DirectoryTab,
+    { idx: number; stepId: string; code: string } | null
+  > = {
+    resident: null,
+    vendor: null,
+  };
+
+  const reloadTabIndex = async (tab: DirectoryTab, label: string): Promise<void> => {
+    throwIfAborted();
+    const reloadDeadlineAt = options.onGridReadStart
+      ? await options.onGridReadStart(label)
+      : options.deadlineAt;
+    try {
+      assertWithinDeadline(reloadDeadlineAt, `executeApplyPlan:${label}`);
+      const refreshedGrid =
+        tab === 'resident'
+          ? await getResidentsWithPages(session, entrySystemId, { deadlineAt: reloadDeadlineAt })
+          : await getVendorsWithPages(session, entrySystemId, { deadlineAt: reloadDeadlineAt });
+      const refreshedIndex = buildLiveTabIndex(refreshedGrid);
+      assertTabMatchesExpected(
+        `executeApplyPlan:${label}`,
+        tab,
+        refreshedIndex,
+        expectedByTab[tab],
+      );
+      liveByTab[tab] = refreshedIndex;
+    } finally {
+      options.onGridReadComplete?.();
+    }
+  };
+
+  if (hasDirectoryWork) {
+    const precheckAction = 'executeApplyPlan:precheck';
+    expectedByTab.resident = expectedMapFromIndex(
+      precheckAction,
+      'resident',
+      options.expectedDirectory.resident,
+    );
+    expectedByTab.vendor = expectedMapFromIndex(
+      precheckAction,
+      'vendor',
+      options.expectedDirectory.vendor,
+    );
+
+    // Read each directory tab as its own grid item with its own grant check and deadline.
+    throwIfAborted();
+    const resDeadlineAt = options.onGridReadStart
+      ? await options.onGridReadStart('read_residents')
+      : options.deadlineAt;
+    let residentGrid: Awaited<ReturnType<typeof getResidentsWithPages>>;
+    try {
+      assertWithinDeadline(resDeadlineAt, 'executeApplyPlan:readResidents');
+      residentGrid = await getResidentsWithPages(session, entrySystemId, {
+        deadlineAt: resDeadlineAt,
+      });
+    } finally {
+      options.onGridReadComplete?.();
+    }
+    throwIfAborted();
+    const venDeadlineAt = options.onGridReadStart
+      ? await options.onGridReadStart('read_vendors')
+      : options.deadlineAt;
+    let vendorGrid: Awaited<ReturnType<typeof getVendorsWithPages>>;
+    try {
+      assertWithinDeadline(venDeadlineAt, 'executeApplyPlan:readVendors');
+      vendorGrid = await getVendorsWithPages(session, entrySystemId, {
+        deadlineAt: venDeadlineAt,
+      });
+    } finally {
+      options.onGridReadComplete?.();
+    }
+    liveByTab.resident = buildLiveTabIndex(residentGrid);
+    liveByTab.vendor = buildLiveTabIndex(vendorGrid);
+
+    assertTabMatchesExpected(
+      precheckAction,
+      'resident',
+      liveByTab.resident,
+      expectedByTab.resident,
+    );
+    assertTabMatchesExpected(precheckAction, 'vendor', liveByTab.vendor, expectedByTab.vendor);
+    for (const entry of owners) {
+      const normCode = normalizeDirectoryCodeKey(entry.directoryCode);
+      if (normCode === '') {
+        throwConflict(precheckAction, entry.tab, ['directoryCode'], '');
       }
-      await deleteVendor(session, entrySystemId, ownerId, {
-        ...dispatch,
-        verifyBefore: (actual) => {
-          const fields = diffDirectorySnapshot(actual, step.expectedBefore);
-          if (fields.length > 0) {
-            throwConflict(action, 'vendor', fields, step.directoryCode);
+      const key = `${entry.tab}:${normCode}`;
+      if (ownerState.has(key)) {
+        throwConflict(precheckAction, entry.tab, ['directoryCode'], entry.directoryCode);
+      }
+      const otherTab: DirectoryTab = entry.tab === 'resident' ? 'vendor' : 'resident';
+      const tabMatches = liveByTab[entry.tab].byCode.get(normCode) ?? [];
+      const otherMatches = liveByTab[otherTab].byCode.get(normCode) ?? [];
+      if (tabMatches.length > 1 || otherMatches.length > 0) {
+        throwConflict(precheckAction, entry.tab, ['directoryCode'], entry.directoryCode);
+      }
+      const liveEntry = tabMatches[0];
+      if (liveEntry !== undefined) {
+        const diffFields = diffInitialGridOwner(liveEntry, entry.before);
+        if (diffFields.length > 0) {
+          throwConflict(precheckAction, entry.tab, diffFields, entry.directoryCode);
+        }
+      }
+      ownerState.set(key, {
+        tab: entry.tab,
+        directoryCode: entry.directoryCode,
+        fields: structuredClone(entry.before.fields),
+        cards: entry.before.cards.map((c) => ({ device: c.device, notes: c.notes })),
+      });
+    }
+
+    const deletedBeforeAdd = new Set<string>();
+    const addedByPlan = new Map<string, number>();
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (step === undefined) {
+        continue;
+      }
+      const target = directoryStepTarget(step);
+      if (target === null) {
+        continue;
+      }
+      const normCode = normalizeDirectoryCodeKey(target.code);
+      if (normCode === '') {
+        throwConflict(
+          `executeApplyPlan:${step.kind}:${step.stepId}`,
+          target.tab,
+          ['directoryCode'],
+          '',
+        );
+      }
+      const key = `${target.tab}:${normCode}`;
+      const otherTab: DirectoryTab = target.tab === 'resident' ? 'vendor' : 'resident';
+      const otherKey = `${otherTab}:${normCode}`;
+      const liveMatches = liveByTab[target.tab].byCode.get(normCode) ?? [];
+      if (liveMatches.length > 1) {
+        throwConflict(
+          `executeApplyPlan:${step.kind}:${step.stepId}`,
+          target.tab,
+          ['directoryCode'],
+          target.code,
+        );
+      }
+
+      if (step.kind === 'delete_resident' || step.kind === 'delete_vendor') {
+        if (liveMatches.length === 1 && !ownerState.has(key) && !addedByPlan.has(key)) {
+          throwConflict(
+            `executeApplyPlan:${step.kind}:${step.stepId}`,
+            target.tab,
+            ['directoryCode'],
+            target.code,
+          );
+        }
+        const addIdx = addedByPlan.get(key);
+        if (addIdx !== undefined) {
+          firstNewIdNeedByTab[target.tab] ??= { idx: i, stepId: step.stepId, code: target.code };
+          addedByPlan.delete(key);
+        }
+        deletedBeforeAdd.add(key);
+      } else if (step.kind === 'add_resident' || step.kind === 'add_vendor') {
+        if (liveMatches.length > 0 && !deletedBeforeAdd.has(key)) {
+          throwConflict(
+            `executeApplyPlan:${step.kind}:${step.stepId}`,
+            target.tab,
+            ['directoryCode'],
+            target.code,
+          );
+        }
+        const otherMatches = liveByTab[otherTab].byCode.get(normCode) ?? [];
+        if (otherMatches.length > 0 && !deletedBeforeAdd.has(otherKey)) {
+          throwConflict(
+            `executeApplyPlan:${step.kind}:${step.stepId}`,
+            target.tab,
+            ['directoryCode'],
+            target.code,
+          );
+        }
+        addedByPlan.set(key, i);
+        lastAddIdxByTab[target.tab] = i;
+      } else if (
+        step.kind === 'update_resident' ||
+        step.kind === 'update_vendor' ||
+        step.kind === 'add_device' ||
+        step.kind === 'delete_device'
+      ) {
+        // Only delete_resident/delete_vendor may find nobody; delete_device requires its owner.
+        const addIdx = addedByPlan.get(key);
+        if (addIdx !== undefined) {
+          firstNewIdNeedByTab[target.tab] ??= { idx: i, stepId: step.stepId, code: target.code };
+        } else if (liveMatches.length !== 1 || !ownerState.has(key)) {
+          throwConflict(
+            `executeApplyPlan:${step.kind}:${step.stepId}`,
+            target.tab,
+            ['directoryCode'],
+            target.code,
+          );
+        }
+      }
+    }
+    for (const tab of ['resident', 'vendor'] as const) {
+      const firstNeed = firstNewIdNeedByTab[tab];
+      const lastAddIdx = lastAddIdxByTab[tab];
+      if (firstNeed !== null && lastAddIdx !== undefined && firstNeed.idx < lastAddIdx) {
+        throw new DkCloudOperationError(
+          'VALIDATION_ERROR',
+          `Step "${firstNeed.stepId}" needs newly added ${tab} "${firstNeed.code}" before the last ${tab} add in the plan.`,
+          { tab, stepId: firstNeed.stepId, directoryCode: firstNeed.code },
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (step === undefined) {
+      continue;
+    }
+    throwIfAborted();
+    const action = `executeApplyPlan:${step.kind}:${step.stepId}`;
+    const answerReserveMs =
+      options.stepTimeoutMs !== undefined
+        ? Math.min(session.timeoutMs, Math.floor(options.stepTimeoutMs / 4))
+        : undefined;
+    const stepDeadlineAt = options.onStepStart
+      ? await options.onStepStart(step)
+      : options.deadlineAt;
+    assertWithinDeadline(stepDeadlineAt, action);
+
+    let dispatched = false;
+    const dispatch: WriteDispatchOptions = {
+      deadlineAt: stepDeadlineAt,
+      answerReserveMs,
+      signal: options.signal,
+      onDispatch: () => {
+        dispatched = true;
+        options.onDispatch?.(step);
+      },
+    };
+
+    /**
+     * Runs a directory step using the hinted page window (`±1`) and rebuilds the tab
+     * index via a separately budgeted grid read once if the row moved before dispatch.
+     */
+    const runWithIndexReload = async (
+      tab: DirectoryTab,
+      normCode: string,
+      directoryCode: string,
+      run: (entry: LiveOwnerEntry, stepDispatch: WriteDispatchOptions) => Promise<void>,
+    ): Promise<void> => {
+      const initialMatches = liveByTab[tab].byCode.get(normCode) ?? [];
+      const currentEntry = initialMatches[0];
+      if (initialMatches.length !== 1 || currentEntry === undefined || currentEntry.id === '') {
+        throwConflict(action, tab, ['directoryCode'], directoryCode);
+      }
+      try {
+        await run(currentEntry, dispatch);
+      } catch (error) {
+        if (dispatched || !isReloadableIndexError(error)) {
+          throw error;
+        }
+        await reloadTabIndex(tab, `reload_${tab}`);
+        const reloadedMatches = liveByTab[tab].byCode.get(normCode) ?? [];
+        const retryEntry = reloadedMatches[0];
+        if (reloadedMatches.length !== 1 || retryEntry === undefined || retryEntry.id === '') {
+          throwConflict(action, tab, ['directoryCode'], directoryCode);
+        }
+        const retryDeadlineAt = options.onStepStart
+          ? await options.onStepStart(step)
+          : options.deadlineAt;
+        assertWithinDeadline(retryDeadlineAt, action);
+        const retryDispatch: WriteDispatchOptions = {
+          ...dispatch,
+          deadlineAt: retryDeadlineAt,
+        };
+        await run(retryEntry, retryDispatch);
+      }
+    };
+
+    let status: 'applied' | 'skipped_idempotent' = 'applied';
+
+    switch (step.kind) {
+      case 'delete_resident':
+      case 'delete_vendor': {
+        const tab: DirectoryTab = step.kind === 'delete_resident' ? 'resident' : 'vendor';
+        const normCode = normalizeDirectoryCodeKey(step.directoryCode);
+        const key = `${tab}:${normCode}`;
+        const initialEntry = liveByTab[tab].byCode.get(normCode)?.[0] ?? null;
+        if (initialEntry === null) {
+          status = 'skipped_idempotent';
+          break;
+        }
+        const expected = ownerState.get(key);
+        if (expected === undefined) {
+          throwConflict(action, tab, ['directoryCode'], step.directoryCode);
+        }
+        const deleteFn = tab === 'resident' ? deleteResident : deleteVendor;
+        let deletedEntry = initialEntry;
+        await runWithIndexReload(tab, normCode, step.directoryCode, async (entry, stepDispatch) => {
+          deletedEntry = entry;
+          await deleteFn(session, entrySystemId, entry.id, {
+            ...stepDispatch,
+            hintPageIndex: entry.pageIndex >= 0 ? entry.pageIndex : undefined,
+            hintOnly: entry.pageIndex >= 0,
+            onRowPageResolved: (pageIndex) => {
+              entry.pageIndex = pageIndex;
+            },
+            verifyBefore: (actual) => {
+              const fields = diffDirectorySnapshot(actual, expected);
+              if (fields.length > 0) {
+                throwConflict(action, tab, fields, step.directoryCode);
+              }
+              assertCardNotesReadableForDelete(action, actual.devices, expected.cards);
+            },
+          });
+        });
+        removeEntryFromTabIndex(liveByTab[tab], normCode, deletedEntry);
+        ownerState.delete(key);
+        expectedByTab[tab].delete(normCode);
+        break;
+      }
+      case 'add_resident':
+      case 'add_vendor': {
+        const tab: DirectoryTab = step.kind === 'add_resident' ? 'resident' : 'vendor';
+        const otherTab: DirectoryTab = tab === 'resident' ? 'vendor' : 'resident';
+        const code = step.data.directoryCode ?? '';
+        const normCode = normalizeDirectoryCodeKey(code);
+        const key = `${tab}:${normCode}`;
+        if (
+          (liveByTab[tab].byCode.get(normCode)?.length ?? 0) > 0 ||
+          (liveByTab[otherTab].byCode.get(normCode)?.length ?? 0) > 0
+        ) {
+          throwConflict(action, tab, ['directoryCode'], code);
+        }
+        if (step.kind === 'add_resident') {
+          await addResident(session, entrySystemId, step.data, undefined, dispatch);
+        } else {
+          await addVendor(session, entrySystemId, step.data, undefined, dispatch);
+        }
+        const fields =
+          step.kind === 'add_resident'
+            ? initialResidentFields(step.data)
+            : initialVendorFields(step.data);
+        // Track presence immediately without searching after each add.
+        liveByTab[tab].byCode.set(normCode, [
+          {
+            id: '',
+            directoryCode: code,
+            pageIndex: -1,
+            rowIndex: -1,
+            fields: structuredClone(fields),
+            cardDevices: [],
+          },
+        ]);
+        ownerState.set(key, {
+          tab,
+          directoryCode: code,
+          fields,
+          cards: [],
+        });
+        expectedByTab[tab].set(normCode, {
+          tab,
+          directoryCode: code,
+          fields: structuredClone(fields),
+          cardDevices: [],
+        });
+        // After the last add on this tab, reload once if later steps need new IDs;
+        // reloadTabIndex validates the full tab against expectedByTab.
+        if (lastAddIdxByTab[tab] === i && firstNewIdNeedByTab[tab] !== null) {
+          await reloadTabIndex(tab, `reload_${tab}`);
+        }
+        break;
+      }
+      case 'update_resident':
+      case 'update_vendor': {
+        const tab: DirectoryTab = step.kind === 'update_resident' ? 'resident' : 'vendor';
+        const normCode = normalizeDirectoryCodeKey(step.directoryCode);
+        const key = `${tab}:${normCode}`;
+        const expected = ownerState.get(key);
+        if (expected === undefined) {
+          throwConflict(action, tab, ['directoryCode'], step.directoryCode);
+        }
+        await runWithIndexReload(tab, normCode, step.directoryCode, async (entry, stepDispatch) => {
+          const hintPageIndex = entry.pageIndex >= 0 ? entry.pageIndex : undefined;
+          const hintOnly = entry.pageIndex >= 0;
+          const onRowPageResolved = (pageIndex: number): void => {
+            entry.pageIndex = pageIndex;
+          };
+          if (step.kind === 'update_resident') {
+            await updateResident(session, entrySystemId, entry.id, step.data, {
+              ...stepDispatch,
+              hintPageIndex,
+              hintOnly,
+              onRowPageResolved,
+              verifyBefore: (actual) => {
+                const fields = diffDirectorySnapshot(actual, expected);
+                if (fields.length > 0) {
+                  throwConflict(action, tab, fields, step.directoryCode);
+                }
+              },
+            });
+          } else {
+            await updateVendor(session, entrySystemId, entry.id, step.data, {
+              ...stepDispatch,
+              hintPageIndex,
+              hintOnly,
+              onRowPageResolved,
+              verifyBefore: (actual) => {
+                const fields = diffDirectorySnapshot(actual, expected);
+                if (fields.length > 0) {
+                  throwConflict(action, tab, fields, step.directoryCode);
+                }
+              },
+            });
           }
-        },
-      });
-      return 'applied';
-    }
-    case 'add_resident': {
-      const code = step.data.directoryCode ?? '';
-      await assertAbsentOnOtherTab(
-        session,
-        'resident',
-        entrySystemId,
-        code,
-        action,
-        options.deadlineAt,
-      );
-      await addResident(session, entrySystemId, step.data, undefined, {
-        ...dispatch,
-        verifyBefore: (existing) => {
-          if (existing.some((r) => r.directoryCode === code)) {
-            throwConflict(action, 'resident', ['directoryCode'], code);
-          }
-        },
-      });
-      return 'applied';
-    }
-    case 'add_vendor': {
-      const code = step.data.directoryCode ?? '';
-      await assertAbsentOnOtherTab(
-        session,
-        'vendor',
-        entrySystemId,
-        code,
-        action,
-        options.deadlineAt,
-      );
-      await addVendor(session, entrySystemId, step.data, undefined, {
-        ...dispatch,
-        verifyBefore: (existing) => {
-          if (existing.some((r) => r.directoryCode === code)) {
-            throwConflict(action, 'vendor', ['directoryCode'], code);
-          }
-        },
-      });
-      return 'applied';
-    }
-    case 'update_resident': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        'resident',
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
-      );
-      if (ownerId === null) {
-        throwConflict(action, 'resident', ['directoryCode'], step.directoryCode);
+        });
+        patchOwnerFields(expected.fields, step.data);
+        const expRow = expectedByTab[tab].get(normCode);
+        if (expRow !== undefined) {
+          patchOwnerFields(expRow.fields, step.data);
+        }
+        break;
       }
-      await updateResident(session, entrySystemId, ownerId, step.data, {
-        ...dispatch,
-        verifyBefore: (actual) => {
-          const fields = diffDirectorySnapshot(actual, step.expectedBefore);
-          if (fields.length > 0) {
-            throwConflict(action, 'resident', fields, step.directoryCode);
-          }
-        },
-      });
-      return 'applied';
-    }
-    case 'update_vendor': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        'vendor',
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
-      );
-      if (ownerId === null) {
-        throwConflict(action, 'vendor', ['directoryCode'], step.directoryCode);
+      case 'delete_device': {
+        const normCode = normalizeDirectoryCodeKey(step.directoryCode);
+        const key = `${step.tab}:${normCode}`;
+        const expected = ownerState.get(key);
+        if (expected === undefined) {
+          throwConflict(action, step.tab, ['directoryCode'], step.directoryCode);
+        }
+        await runWithIndexReload(
+          step.tab,
+          normCode,
+          step.directoryCode,
+          async (entry, stepDispatch) => {
+            const hintPageIndex = entry.pageIndex >= 0 ? entry.pageIndex : undefined;
+            const hintOnly = entry.pageIndex >= 0;
+            const onRowPageResolved = (pageIndex: number): void => {
+              entry.pageIndex = pageIndex;
+            };
+            const snapshot = await getDirectoryDevicesSnapshot(
+              session,
+              step.tab,
+              entrySystemId,
+              entry.id,
+              {
+                deadlineAt: stepDispatch.deadlineAt,
+                hintPageIndex,
+                hintOnly,
+                onRowPageResolved,
+              },
+            );
+            const expectedCount = expected.cards.filter((c) => c.device === step.device).length;
+            const actualCount = snapshot.devices.filter((d) => d.device === step.device).length;
+            if (actualCount === 0 && expectedCount === 0) {
+              assertOwnerDevicesMatch(
+                action,
+                step.tab,
+                step.directoryCode,
+                snapshot,
+                expected.cards,
+              );
+              status = 'skipped_idempotent';
+              return;
+            }
+            if (expectedCount > 0 && actualCount === expectedCount - 1) {
+              // Card already gone counts as deleted only when all remaining state matches.
+              const afterDeleteCards = removeOneExpectedCard(expected.cards, step.device);
+              assertOwnerDevicesMatch(
+                action,
+                step.tab,
+                step.directoryCode,
+                snapshot,
+                afterDeleteCards,
+              );
+              expected.cards = afterDeleteCards;
+              const expRow = expectedByTab[step.tab].get(normCode);
+              if (expRow !== undefined) {
+                expRow.cardDevices = afterDeleteCards.map((c) => c.device);
+              }
+              status = 'skipped_idempotent';
+              return;
+            }
+            await deleteDirectoryDevice(session, step.tab, entrySystemId, entry.id, step.device, {
+              ...stepDispatch,
+              hintPageIndex: entry.pageIndex >= 0 ? entry.pageIndex : undefined,
+              hintOnly: entry.pageIndex >= 0,
+              onRowPageResolved,
+              verifyBefore: (actual) => {
+                assertOwnerDevicesMatch(
+                  action,
+                  step.tab,
+                  step.directoryCode,
+                  actual,
+                  expected.cards,
+                );
+                assertCardNotesReadableForDelete(
+                  action,
+                  actual.devices,
+                  expected.cards,
+                  step.device,
+                );
+              },
+            });
+            expected.cards = removeOneExpectedCard(expected.cards, step.device);
+            const expRow = expectedByTab[step.tab].get(normCode);
+            if (expRow !== undefined) {
+              expRow.cardDevices = expected.cards.map((c) => c.device);
+            }
+          },
+        );
+        break;
       }
-      await updateVendor(session, entrySystemId, ownerId, step.data, {
-        ...dispatch,
-        verifyBefore: (actual) => {
-          const fields = diffDirectorySnapshot(actual, step.expectedBefore);
-          if (fields.length > 0) {
-            throwConflict(action, 'vendor', fields, step.directoryCode);
-          }
-        },
-      });
-      return 'applied';
-    }
-    case 'delete_device': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        step.tab,
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
-      );
-      if (ownerId === null) {
-        return 'skipped_idempotent';
+      case 'add_device': {
+        const normCode = normalizeDirectoryCodeKey(step.directoryCode);
+        const key = `${step.tab}:${normCode}`;
+        const expected = ownerState.get(key);
+        if (expected === undefined) {
+          throwConflict(action, step.tab, ['directoryCode'], step.directoryCode);
+        }
+        await runWithIndexReload(
+          step.tab,
+          normCode,
+          step.directoryCode,
+          async (entry, stepDispatch) => {
+            await addDirectoryDevice(session, step.tab, entrySystemId, entry.id, step.data, {
+              ...stepDispatch,
+              hintPageIndex: entry.pageIndex >= 0 ? entry.pageIndex : undefined,
+              hintOnly: entry.pageIndex >= 0,
+              onRowPageResolved: (pageIndex) => {
+                entry.pageIndex = pageIndex;
+              },
+              verifyBefore: (actual) =>
+                assertOwnerDevicesMatch(
+                  action,
+                  step.tab,
+                  step.directoryCode,
+                  actual,
+                  expected.cards,
+                ),
+            });
+          },
+        );
+        expected.cards.push({ device: step.data.device, notes: step.data.notes ?? '' });
+        const expRow = expectedByTab[step.tab].get(normCode);
+        if (expRow !== undefined) {
+          expRow.cardDevices = expected.cards.map((c) => c.device);
+        }
+        break;
       }
-      const devices = await getDirectoryDevices(session, step.tab, entrySystemId, ownerId, {
-        deadlineAt: options.deadlineAt,
-      });
-      if (!devices.some((d) => d.device === step.device)) {
-        return 'skipped_idempotent';
+      case 'update_system_info': {
+        await updateSystemInfo(session, entrySystemId, step.data, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(
+              action,
+              diffRecords(actual, step.expectedBefore, {
+                normalize: { relays: byNumericKey('relayIndex') },
+              }),
+            ),
+        });
+        break;
       }
-      await deleteDirectoryDevice(session, step.tab, entrySystemId, ownerId, step.device, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertOwnerDevicesMatch(
-            action,
-            step.tab,
-            step.directoryCode,
-            actual,
-            step.expectedBefore.cards,
-          ),
-      });
-      return 'applied';
-    }
-    case 'add_device': {
-      const ownerId = await resolveUniqueOwnerId(
-        session,
-        step.tab,
-        entrySystemId,
-        step.directoryCode,
-        action,
-        options.deadlineAt,
-      );
-      if (ownerId === null) {
-        throwConflict(action, step.tab, ['directoryCode'], step.directoryCode);
+      case 'update_relays': {
+        await updateRelays(session, entrySystemId, step.relays, {
+          ...step.options,
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(action, diffRelaysBefore(actual, step.expectedBefore)),
+        });
+        break;
       }
-      await addDirectoryDevice(session, step.tab, entrySystemId, ownerId, step.data, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertOwnerDevicesMatch(
-            action,
-            step.tab,
-            step.directoryCode,
-            actual,
-            step.expectedBefore.cards,
-          ),
-      });
-      return 'applied';
+      case 'update_hold_open': {
+        await updateHoldOpen(session, entrySystemId, [step.slot], {
+          ...dispatch,
+          verifyBefore: (actual) => {
+            const actBySlot = new Map(actual.map((s) => [s.slot, s]));
+            const expBySlot = new Map(step.expectedBefore.map((s) => [s.slot, s]));
+            const fields: string[] = [];
+            for (const slot of new Set([...actBySlot.keys(), ...expBySlot.keys()])) {
+              const a = actBySlot.get(slot);
+              const e = expBySlot.get(slot);
+              if (a === undefined || e === undefined) {
+                fields.push(`slot:${slot}`);
+                continue;
+              }
+              const slotFields = [
+                ...diffRecords(a, e, { omitKeys: ['relays'] }),
+                ...diffRelayBoolMap(a.relays, e.relays, step.toggledTrackerRanges, 'relay'),
+              ];
+              if (slotFields.length > 0) {
+                fields.push(`slot:${slot}`);
+              }
+            }
+            assertSettingMatches(action, fields);
+          },
+        });
+        break;
+      }
+      case 'update_security_level': {
+        await updateSecurityLevel(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(action, [
+              ...diffRecords(actual, step.expectedBefore, {
+                ignoreUndefinedExpected: ['timeZoneLabel', 'isHolidayMode'],
+                omitKeys: ['relays'],
+              }),
+              ...diffRelayBoolMap(
+                actual.relays,
+                step.expectedBefore.relays,
+                step.toggledTrackerRanges,
+                'relay',
+              ),
+            ]),
+        });
+        break;
+      }
+      case 'update_anti_pass_back': {
+        await updateAntiPassBack(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(action, [
+              ...diffRecords(actual, step.expectedBefore, { omitKeys: ['relaysIn', 'relaysOut'] }),
+              ...diffRelayBoolMap(
+                actual.relaysIn,
+                step.expectedBefore.relaysIn,
+                step.toggledTrackerRanges,
+                'relaysIn',
+              ),
+              ...diffRelayBoolMap(
+                actual.relaysOut,
+                step.expectedBefore.relaysOut,
+                step.toggledTrackerRanges,
+                'relaysOut',
+              ),
+            ]),
+        });
+        break;
+      }
+      case 'update_facility_codes': {
+        await updateFacilityCodes(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(
+              action,
+              diffRecords(actual, step.expectedBefore, {
+                normalize: { codes: byNumericKey('index') },
+              }),
+            ),
+        });
+        break;
+      }
+      case 'update_holidays': {
+        await updateHolidaySchedule(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(
+              action,
+              diffRecords(actual, step.expectedBefore, {
+                normalize: { holidays: byNumericKey('seq') },
+              }),
+            ),
+        });
+        break;
+      }
+      case 'update_system_message': {
+        await updateSystemMessage(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(action, diffRecords(actual, step.expectedBefore)),
+        });
+        break;
+      }
+      case 'update_relay_elevator': {
+        await updateRelayElevator(session, entrySystemId, step.config, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(
+              action,
+              diffRelayElevatorMatrix(
+                actual.matrix,
+                step.expectedBefore.matrix,
+                step.toggledTrackerRanges,
+              ),
+            ),
+        });
+        break;
+      }
+      case 'update_elevator_references': {
+        await updateElevatorReferences(session, entrySystemId, step.references, {
+          ...dispatch,
+          verifyBefore: (actual) =>
+            assertSettingMatches(
+              action,
+              diffKeyedList(actual, step.expectedBefore, (r) => r.index, 'ref'),
+            ),
+        });
+        break;
+      }
     }
-    case 'update_system_info': {
-      await updateSystemInfo(session, entrySystemId, step.data, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffRecords(actual, step.expectedBefore, {
-              normalize: { relays: byNumericKey('relayIndex') },
-            }),
-          ),
-      });
-      return 'applied';
-    }
-    case 'update_relays': {
-      await updateRelays(session, entrySystemId, step.relays, {
-        ...step.options,
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(action, diffRelaysBefore(actual, step.expectedBefore)),
-      });
-      return 'applied';
-    }
-    case 'update_hold_open': {
-      await updateHoldOpen(session, entrySystemId, [step.slot], {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffKeyedList(actual, step.expectedBefore, (s) => s.slot, 'slot'),
-          ),
-      });
-      return 'applied';
-    }
-    case 'update_security_level': {
-      await updateSecurityLevel(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffRecords(actual, step.expectedBefore, {
-              ignoreUndefinedExpected: ['timeZoneLabel', 'isHolidayMode'],
-            }),
-          ),
-      });
-      return 'applied';
-    }
-    case 'update_anti_pass_back': {
-      await updateAntiPassBack(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(action, diffRecords(actual, step.expectedBefore)),
-      });
-      return 'applied';
-    }
-    case 'update_facility_codes': {
-      await updateFacilityCodes(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffRecords(actual, step.expectedBefore, {
-              normalize: { codes: byNumericKey('index') },
-            }),
-          ),
-      });
-      return 'applied';
-    }
-    case 'update_holidays': {
-      await updateHolidaySchedule(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffRecords(actual, step.expectedBefore, {
-              normalize: { holidays: byNumericKey('seq') },
-            }),
-          ),
-      });
-      return 'applied';
-    }
-    case 'update_system_message': {
-      await updateSystemMessage(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(action, diffRecords(actual, step.expectedBefore)),
-      });
-      return 'applied';
-    }
-    case 'update_relay_elevator': {
-      await updateRelayElevator(session, entrySystemId, step.config, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(action, diffRecords(actual, step.expectedBefore)),
-      });
-      return 'applied';
-    }
-    case 'update_elevator_references': {
-      await updateElevatorReferences(session, entrySystemId, step.references, {
-        ...dispatch,
-        verifyBefore: (actual) =>
-          assertSettingMatches(
-            action,
-            diffKeyedList(actual, step.expectedBefore, (r) => r.index, 'ref'),
-          ),
-      });
-      return 'applied';
-    }
+
+    options.onStepComplete?.(step, status);
   }
 }

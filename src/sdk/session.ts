@@ -23,6 +23,7 @@ import {
 } from './dom-helpers.ts';
 import {
   DkCloudAuthError,
+  DkCloudBusyError,
   DkCloudError,
   DkCloudSessionExpiredError,
   DkCloudTimeoutError,
@@ -168,6 +169,8 @@ export interface LoginOnContextOptions {
   browser: Browser;
   /** Portal contract override (defaults to unset {@link PRODUCTION_PORTAL_CONTRACT}). */
   contract?: PortalContract;
+  /** Optional abort signal cancelling login and closing the context immediately. */
+  signal?: AbortSignal;
 }
 
 function normalizeBaseUrl(raw?: string): string {
@@ -205,6 +208,7 @@ function assertPageOrigin(url: string, expectedOrigin: string, phase: string): v
 function classifyLoginError(err: unknown, timeoutMs: number): DkCloudError {
   if (
     err instanceof DkCloudAuthError ||
+    err instanceof DkCloudBusyError ||
     err instanceof DkCloudTimeoutError ||
     err instanceof DkCloudTransportError
   ) {
@@ -342,25 +346,47 @@ export class DoorKingSession {
     context: BrowserContext,
     options: LoginOnContextOptions,
   ): Promise<DoorKingSession> {
+    const signal = options.signal;
+    const throwIfAborted = (): void => {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new DkCloudBusyError('Login aborted.');
+      }
+    };
+    throwIfAborted();
+
     const baseUrl = normalizeBaseUrl(options.baseUrl);
     const expectedOrigin = new URL(baseUrl).origin;
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const page = await context.newPage();
-    page.setDefaultTimeout(timeoutMs);
+    const onAbort = (): void => {
+      void context.close().catch(() => {
+        // Best-effort close on abort; caller owns disposal tracking.
+      });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    const loginDeadlineAt = Date.now() + timeoutMs;
-    const loginBudget = (action: string): PageBudget => ({ deadlineAt: loginDeadlineAt, action });
-
+    let page: Page | null = null;
     try {
+      page = await context.newPage();
+      throwIfAborted();
+      page.setDefaultTimeout(timeoutMs);
+
+      const loginDeadlineAt = Date.now() + timeoutMs;
+      const loginBudget = (action: string): PageBudget => ({ deadlineAt: loginDeadlineAt, action });
+
       await pageGoto(
         page,
         `${baseUrl}/`,
         { waitUntil: 'domcontentloaded' },
         loginBudget('loading the DK Cloud login page'),
       );
+      throwIfAborted();
       assertPageOrigin(page.url(), expectedOrigin, 'loading the DK Cloud login page');
       await pageFill(page, '#body_txtUserID', options.username, loginBudget('filling username'));
+      throwIfAborted();
       await pageFill(page, '#body_txtPassword', options.password, loginBudget('filling password'));
+      throwIfAborted();
 
       await Promise.all([
         pageWaitForFunction(
@@ -377,6 +403,7 @@ export class DoorKingSession {
         ),
         pageClick(page, '#body_btnLogin', loginBudget('clicking login button')),
       ]);
+      throwIfAborted();
 
       assertPageOrigin(page.url(), expectedOrigin, 'completing DK Cloud login');
       if (!page.url().toLowerCase().includes('entrysystemmanager.aspx')) {
@@ -405,6 +432,7 @@ export class DoorKingSession {
         undefined,
         loginBudget('waiting for EntrySystemManager initialization'),
       );
+      throwIfAborted();
 
       const session = new DoorKingSession({
         browser: options.browser,
@@ -416,9 +444,18 @@ export class DoorKingSession {
         ownsBrowser: options.ownsBrowser ?? false,
       });
       await session.getSessionContext(true);
+      throwIfAborted();
       return session;
     } catch (err) {
-      if (!page.isClosed()) {
+      if (signal?.aborted) {
+        if (page !== null) {
+          markPageUnusable(page);
+        }
+        throw signal.reason instanceof Error
+          ? signal.reason
+          : new DkCloudBusyError('Login aborted.');
+      }
+      if (page !== null && !page.isClosed()) {
         try {
           await raceWithDeadline(
             page.close(),
@@ -432,6 +469,8 @@ export class DoorKingSession {
         }
       }
       throw classifyLoginError(err, timeoutMs);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 
@@ -533,17 +572,48 @@ export class DoorKingSession {
    * Verifies that the portal session is still authenticated server-side by forcing an
    * `EntrySystems` tree refresh. Throws {@link DkCloudSessionExpiredError} when expired.
    */
-  async ensureAuthenticated(): Promise<void> {
+  async ensureAuthenticated(options?: { signal?: AbortSignal }): Promise<void> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DkCloudBusyError('Session authentication check aborted.');
+    }
     if (this.closed || this.page.isClosed()) {
       throw new DkCloudSessionExpiredError('DK Cloud session is closed.');
     }
     if (isLoginUrl(this.page.url())) {
       throw new DkCloudSessionExpiredError('DK Cloud redirected back to the login page.');
     }
-    await navigateTree(this.page, 'EntrySystems', undefined, {
+    const nav = navigateTree(this.page, 'EntrySystems', undefined, {
       timeoutMs: this.timeoutMs,
       refresh: true,
     });
+    if (signal === undefined) {
+      await nav;
+      return;
+    }
+    const aborted = Promise.withResolvers<never>();
+    const onAbort = (): void => {
+      markPageUnusable(this.page);
+      void this.context.close().catch(() => {
+        // Best-effort close on abort; pool disposal tracks completion.
+      });
+      aborted.reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DkCloudBusyError('Session authentication check aborted.'),
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      await Promise.race([nav, aborted.promise]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      nav.catch(() => {
+        // Suppress late rejection after abort won the race.
+      });
+    }
   }
 
   /** Builds a query-authenticated URL for a standalone DK Cloud popup `.aspx` page. */

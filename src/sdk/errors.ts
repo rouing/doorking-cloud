@@ -119,6 +119,7 @@ export class DkCloudBusyError extends DkCloudError {
 
 /** Error codes emitted by staged sidecar operation state transitions. */
 export type DkCloudOperationErrorCode =
+  | 'VALIDATION_ERROR'
   | 'OPERATION_NOT_FOUND'
   | 'OPERATION_PAYLOAD_MISMATCH'
   | 'INVALID_PHASE'
@@ -128,6 +129,7 @@ export type DkCloudOperationErrorCode =
   | 'CLOUD_PARTIAL_APPLY';
 
 const OPERATION_ERROR_STATUS: Record<DkCloudOperationErrorCode, number> = {
+  VALIDATION_ERROR: 400,
   OPERATION_NOT_FOUND: 404,
   OPERATION_PAYLOAD_MISMATCH: 409,
   INVALID_PHASE: 409,

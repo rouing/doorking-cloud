@@ -86,6 +86,7 @@ interface FakeInputConfig {
   checked?: boolean;
   maxLength?: number;
   onclick?: string | null;
+  onClick?: () => void;
 }
 
 class FakeInput {
@@ -95,6 +96,7 @@ class FakeInput {
   checked: boolean;
   maxLength: number;
   onclick: string | null;
+  private onClick?: () => void;
   className = '';
   textContent = '';
   id: string;
@@ -105,11 +107,14 @@ class FakeInput {
     this.checked = opts.checked ?? false;
     this.maxLength = opts.maxLength ?? -1;
     this.onclick = opts.onclick ?? null;
+    this.onClick = opts.onClick;
   }
   dispatchEvent(_ev: Event): boolean {
     return true;
   }
-  click(): void {}
+  click(): void {
+    this.onClick?.();
+  }
   getAttribute(name: string): string | null {
     if (name === 'onclick') {
       return this.onclick;
@@ -146,6 +151,7 @@ function createFakeDirectoryEnv(opts?: {
     hdnUpdateWarning: { value: 'n' },
     hdnEntrySystemID: { value: '10001' },
     tvw_SelectedNode: { value: 'tvw_2' },
+    tvw_2: { type: 'button', onClick: () => fireEndRequest(elements.get('tvw_2') ?? null) },
     __tab_tc_tpResidents: { type: 'button' },
     __tab_tc_tpVendors: { type: 'button' },
     btn_Resident_Add: { type: 'button' },
@@ -1132,7 +1138,7 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
 
     const devices = await getDirectoryDevices(nullTextEnv.session, 'resident', '10001', 'r1');
     assert.equal(devices[0]?.deviceType, '');
-    assert.equal(devices[0]?.notes, '');
+    assert.equal(devices[0]?.notes, null);
 
     const vendors = await getVendors(nullTextEnv.session, '10001');
     assert.equal(vendors[0]?.name, '');
@@ -1436,10 +1442,14 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
     try {
       const residents = await getResidents(session, '10001');
       assert.equal(residents.length, 2);
-      assert.deepEqual(residents[0]?.cards, ['12345', '23456', '34567']);
+      assert.deepEqual(residents[0]?.cards, [
+        { device: '12345', notes: null },
+        { device: '23456', notes: null },
+        { device: '34567', notes: null },
+      ]);
       const vendors = await getVendors(session, '10001');
       assert.equal(vendors.length, 1);
-      assert.deepEqual(vendors[0]?.cards, ['54321']);
+      assert.deepEqual(vendors[0]?.cards, [{ device: '54321', notes: null }]);
     } finally {
       await session.close();
     }
@@ -1495,7 +1505,11 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
                 dispatched += 1;
               },
             });
-            assert.equal(dispatched, 1, `${tab} ${mode.name} dispatched once`);
+            assert.equal(
+              dispatched,
+              mode.deviceDeletePanel ? 2 : 1,
+              `${tab} ${mode.name} dispatched count`,
+            );
 
             const after = await getDirectoryDevices(session, tab, '10001', ownerId);
             assert.deepEqual(
@@ -1577,7 +1591,11 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
                 err.details?.actualCount === err.details?.expectedCount,
               `Y-5 ${tab} ${mode.name} wrong-card delete must fail even though count dropped by 1`,
             );
-            assert.equal(dispatched, 1, `Y-5 ${tab} ${mode.name} dispatched`);
+            assert.equal(
+              dispatched,
+              mode.deviceDeletePanel ? 2 : 1,
+              `Y-5 ${tab} ${mode.name} dispatched`,
+            );
 
             const after = await getDirectoryDevices(session, tab, '10001', ownerId);
             assert.equal(after.length, before.length - 1, `Y-5 ${tab} ${mode.name} count - 1`);
@@ -1677,7 +1695,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
             }),
           DkCloudValidationError,
         );
-        assert.equal(dispatched, 1);
+        assert.equal(dispatched, 2);
       } finally {
         await session.close();
       }
@@ -1816,6 +1834,173 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
       await assert.rejects(() => exportResidentsCsv(session, '10001'), DkCloudSessionExpiredError);
     } finally {
       portal.state.exportMode = 'csv';
+      await session.close();
+    }
+  });
+
+  test('DD-1: abort between device delete and its confirmation button prevents confirmation click', async () => {
+    portal.state.deviceDeleteDialog = false;
+    portal.state.deviceDeletePanel = true;
+    try {
+      const panelOnlyContract: PortalContract = {
+        ...SYNTHETIC_PORTAL_CONTRACT,
+        deviceDeletes: {
+          ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes,
+          vendor: {
+            ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.vendor,
+            confirm: { kind: 'none' },
+          },
+        },
+      };
+      const session = await openMockSession(browser, portal.baseUrl, 5_000, panelOnlyContract);
+      try {
+        await addDirectoryDevice(session, 'vendor', '10001', 'v1', {
+          device: '88990',
+          notes: 'dd1 confirm abort',
+        });
+        await session.getPage().evaluate(() => {
+          const yes = document.getElementById('tc_tpVendors_btnNonEnabledDeviceDelete_Yes');
+          if (yes) {
+            yes.addEventListener('click', () => {
+              document.body.dataset.dd1ConfirmClicked = 'true';
+            });
+          }
+        });
+        const controller = new AbortController();
+        let dispatched = 0;
+        await assert.rejects(
+          () =>
+            deleteDirectoryDevice(session, 'vendor', '10001', 'v1', '88990', {
+              signal: controller.signal,
+              onDispatch: () => {
+                dispatched += 1;
+                controller.abort(new Error('stopped before confirm'));
+              },
+            }),
+          /stopped before confirm/,
+        );
+        assert.equal(dispatched, 1);
+        assert.equal(
+          await session.getPage().evaluate(() => document.body.dataset.dd1ConfirmClicked ?? ''),
+          '',
+        );
+      } finally {
+        await session.close();
+      }
+    } finally {
+      portal.state.deviceDeleteDialog = true;
+      portal.state.deviceDeletePanel = false;
+    }
+  });
+
+  test('DD-7: page-level form, settings, and delete-button onclick readers enforce deadlineAt', async () => {
+    const expired = Date.now() - 1;
+    const env = createFakeDirectoryEnv();
+    await assert.rejects(() => readResidentFormFromPage(env.page, expired), DkCloudTimeoutError);
+    await assert.rejects(() => readVendorFormFromPage(env.page, expired), DkCloudTimeoutError);
+    await assert.rejects(
+      () => readResidentSettingsFromPage(env.page, expired),
+      DkCloudTimeoutError,
+    );
+
+    // Stalled delete-button onclick read must time out at options.deadlineAt instead of 30s.
+    const slowSession = await openMockSession(browser, portal.baseUrl, 30_000);
+    const originalGetPage = slowSession.getPage.bind(slowSession);
+    try {
+      const realPage = originalGetPage();
+      const realLocator = realPage.locator.bind(realPage);
+      const patchedPage = new Proxy(realPage, {
+        get(target, prop, receiver) {
+          if (prop === 'locator') {
+            return (selector: string) => {
+              const loc = realLocator(selector);
+              if (selector !== '#tc_tpResidents_btn_Resident_Delete') {
+                return loc;
+              }
+              return new Proxy(loc, {
+                get(locTarget, locProp, locReceiver) {
+                  if (locProp === 'getAttribute') {
+                    return async () => new Promise<string | null>(() => {});
+                  }
+                  const value: unknown = Reflect.get(locTarget, locProp, locReceiver);
+                  if (typeof value === 'function') {
+                    return (...args: unknown[]): unknown => Reflect.apply(value, locTarget, args);
+                  }
+                  return value;
+                },
+              });
+            };
+          }
+          const value: unknown = Reflect.get(target, prop, receiver);
+          if (typeof value === 'function') {
+            return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+          }
+          return value;
+        },
+      });
+      slowSession.getPage = () => patchedPage;
+      const startedAt = Date.now();
+      await assert.rejects(
+        () =>
+          deleteResident(slowSession, '10001', 'r1', {
+            deadlineAt: startedAt + 250,
+          }),
+        DkCloudTimeoutError,
+      );
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs < 3_000, `Expected onclick read timeout near 250ms, took ${elapsedMs}ms`);
+    } finally {
+      slowSession.getPage = originalGetPage;
+      await slowSession.close();
+    }
+  });
+
+  test('MM-3: addOwner refreshes the Resident tree when verifyBefore is provided', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.goto(`${portal.baseUrl}/EntrySystemManager.aspx`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await page.evaluate(() => {
+        const win = window as unknown as { __mm3Refreshes?: number };
+        win.__mm3Refreshes = 0;
+        const nav = document.getElementById('tvw_2');
+        if (nav) {
+          nav.addEventListener('click', () => {
+            win.__mm3Refreshes = (win.__mm3Refreshes ?? 0) + 1;
+          });
+        }
+      });
+
+      let verifyCalled = false;
+      await addResident(
+        session,
+        '10001',
+        { name: 'Refresh Check', directoryCode: '701', securityLevel: '02' },
+        undefined,
+        {
+          verifyBefore: () => {
+            verifyCalled = true;
+          },
+        },
+      );
+      assert.equal(verifyCalled, true);
+      const refreshesWithVerify = await page.evaluate(
+        () => (window as unknown as { __mm3Refreshes?: number }).__mm3Refreshes ?? 0,
+      );
+      assert.equal(refreshesWithVerify, 1);
+
+      await addResident(session, '10001', {
+        name: 'No Refresh',
+        directoryCode: '702',
+        securityLevel: '02',
+      });
+      const refreshesWithoutVerify = await page.evaluate(
+        () => (window as unknown as { __mm3Refreshes?: number }).__mm3Refreshes ?? 0,
+      );
+      assert.equal(refreshesWithoutVerify, 1);
+    } finally {
       await session.close();
     }
   });

@@ -9,7 +9,14 @@ import type { AddressInfo } from 'node:net';
 import type { Browser } from 'playwright-core';
 import type { PortalContract } from '../../src/sdk/portal-contract.ts';
 import { DoorKingSession } from '../../src/sdk/session.ts';
-import type { SessionLogEntry } from '../../src/sdk/types.ts';
+import type {
+  AntiPassBackConfig,
+  ElevatorReferenceEntry,
+  FacilityCodesConfig,
+  RelayElevatorMatrix,
+  SessionLogEntry,
+  SystemInfo,
+} from '../../src/sdk/types.ts';
 import { SYNTHETIC_PORTAL_CONTRACT } from './portal-contract.ts';
 
 export interface MockPortalState {
@@ -73,6 +80,92 @@ export interface MockPortalState {
   sendGridPageSize?: number;
   /** When `true`, paging to the last page of `grdSendData` acknowledges postback while staying put. */
   sendGridStalledLastPage?: boolean;
+  /** Persistent `SysInfo.trackerEnabled` mirrored to `/Relays.aspx`. */
+  trackerEnabled: boolean;
+  /** Persistent `Relays.aspx` Tracker expansion board 1 toggle (relays 11..18). */
+  tracker1Enabled: boolean;
+  /** Persistent `Relays.aspx` Tracker expansion board 2 toggle (relays 3..10). */
+  tracker2Enabled: boolean;
+  /** When `true`, turning `SysInfo.trackerEnabled` off also clears `tracker1Enabled`/`tracker2Enabled`. */
+  trackerOffClearsChildren?: boolean;
+  /** When `true`, Hold Open, Security, Anti-Passback, and Relay/Elevator show relay `3..18` controls only when Tracker enables them. */
+  relayControlsFollowTracker?: boolean;
+  /** When `true`, saving a resident or vendor with a blank `securityLevel` fails validation (BB-9). */
+  requireSecurityLevel?: boolean;
+  /** Optional page size enabling paginated `grdResidents` and `grdVendors` rendering (BB-7). */
+  directoryPageSize?: number;
+  /** When `true`, directory grids sort by `DirectoryCode` on every add/update save (CC-5). */
+  sortDirectoryByCode?: boolean;
+  /** When `true`, newly added owners remain hidden from the grid until TreeView refresh (CC-5). */
+  hideNewOwnersUntilReload?: boolean;
+  /** Persistent `Relays.aspx` rows keyed by relay index `0..18`. */
+  relays: Record<number, { header: string; holdOpen: boolean; description: string; time: string }>;
+  /** Persistent `HoldOpen` slots driving read-only `chkRelayHoldOpen_*` indicators on `Relays.aspx`. */
+  holdOpenSlots: Array<{
+    slot: number;
+    beginTime: string;
+    endTime: string;
+    days: {
+      sun: boolean;
+      mon: boolean;
+      tue: boolean;
+      wed: boolean;
+      thu: boolean;
+      fri: boolean;
+      sat: boolean;
+    };
+    relays: Record<string, boolean>;
+  }>;
+  /** Persistent `Security` records keyed by `"02:1"`..`"30:4"`. */
+  securityLevels: Record<
+    string,
+    {
+      description: string;
+      beginTime: string;
+      endTime: string;
+      days: Record<string, boolean>;
+      relay0?: boolean;
+      relays?: Record<string, boolean>;
+      floors?: Record<string, { label: string; enabled: boolean }>;
+    }
+  >;
+  /** Optional full-screen seeds for AA-14 `plan-cases.json` replay. */
+  seedSysInfo?: SystemInfo;
+  seedApb?: AntiPassBackConfig;
+  seedFacilityCodes?: FacilityCodesConfig;
+  seedHolidaysFull?: boolean;
+  seedSecurityFull?: boolean;
+  seedRelayElevator?: RelayElevatorMatrix;
+  seedElevatorRefs?: ElevatorReferenceEntry[];
+  /** Optional directory row/device overrides for AA-3 scaling and AA-14 plan replay. */
+  residentRows?: Array<Record<string, unknown>>;
+  vendorRows?: Array<Record<string, unknown>>;
+  residentDevices?: Array<Record<string, unknown>>;
+  vendorDevices?: Array<Record<string, unknown>>;
+  /** Optional `digitsInDirCode` dropdown value on `SysInfo` (default `'4'`). */
+  digitsInDirCode?: string;
+  /** Persistent `HolidaySchedule.aspx` toggle mirrored to `Security` TZ4 button label. */
+  holidaysForSecurityLevels: boolean;
+  /** Persistent `HolidaySchedule.aspx` entries. */
+  holidays: Array<{ seq: number; name: string; month: string; day: string }>;
+  /** Persistent `FacilityCodes.aspx` state. */
+  facilityCodesEnabled: boolean;
+  facilityCode1: string;
+  /** Persistent `RelayElevator.aspx` checkbox `chk_0_1`. */
+  relayElevator01: boolean;
+  /** Persistent `ElevatorReference.aspx` entries. */
+  elevatorRef1Text: string;
+  elevatorRef1Elev1: boolean;
+  elevatorRef4Text: string;
+  elevatorRef4Elev2: boolean;
+  /** Optional synthetic label/time format overrides (defaults match existing tests). */
+  sysInfoMemoryLabel?: string;
+  apbModeLabel?: string;
+  apbCounterEveryLabel?: string;
+  holdOpenBeginTime?: string;
+  holdOpenEndTime?: string;
+  secBeginTime?: string;
+  secEndTime?: string;
 }
 
 declare global {
@@ -106,6 +199,7 @@ declare global {
 export interface MockPortalServer {
   readonly baseUrl: string;
   readonly state: MockPortalState;
+  reset(): void;
   close(): Promise<void>;
 }
 
@@ -145,6 +239,59 @@ function createInitialState(): MockPortalState {
     relayEvents: [],
     actions: [],
     missingScreens: [],
+    trackerEnabled: false,
+    tracker1Enabled: false,
+    tracker2Enabled: false,
+    relays: {
+      0: { header: '0', holdOpen: true, description: 'Main Gate', time: '05' },
+      1: { header: '1', holdOpen: false, description: 'Relay 1', time: '05' },
+      2: { header: '2', holdOpen: false, description: 'Relay 2', time: '05' },
+    },
+    holdOpenSlots: [
+      {
+        slot: 1,
+        beginTime: '08:00',
+        endTime: '17:00',
+        days: {
+          sun: false,
+          mon: true,
+          tue: false,
+          wed: false,
+          thu: false,
+          fri: false,
+          sat: false,
+        },
+        relays: { '0': true },
+      },
+      {
+        slot: 2,
+        beginTime: '00:00',
+        endTime: '00:00',
+        days: {
+          sun: false,
+          mon: false,
+          tue: false,
+          wed: false,
+          thu: false,
+          fri: false,
+          sat: false,
+        },
+        relays: { '0': false },
+      },
+    ],
+    securityLevels: {},
+    holidaysForSecurityLevels: false,
+    holidays: [
+      { seq: 1, name: 'New Year', month: '01', day: '01' },
+      { seq: 5, name: 'Holiday 5', month: '12', day: '25' },
+    ],
+    facilityCodesEnabled: true,
+    facilityCode1: '001',
+    relayElevator01: true,
+    elevatorRef1Text: 'Floor 1',
+    elevatorRef1Elev1: true,
+    elevatorRef4Text: 'Floor 4',
+    elevatorRef4Elev2: true,
   };
 }
 
@@ -220,12 +367,13 @@ function commonRuntimeScript(): string {
         return req;
       };
       window.__grids = window.__grids || {};
+      window.__pageChangeCount = window.__pageChangeCount || 0;
       window.$find = (id) => window.__grids[id] || null;
       window.__registerGrid = (id, cols, rows, options = {}) => {
         const table = document.getElementById(id);
         const pageSize = options.pageSize || 0;
         const pageCount = pageSize > 0 ? Math.max(1, Math.ceil(rows.length / pageSize)) : 1;
-        let currentPage = options.initialPage || 0;
+        let currentPage = Math.min(options.initialPage || 0, Math.max(0, pageCount - 1));
         const sliceRows = () => {
           if (pageSize <= 0) return rows;
           const start = currentPage * pageSize;
@@ -236,9 +384,13 @@ function commonRuntimeScript(): string {
           get_pageCount: () => pageCount,
           get_pageSize: () => pageSize,
           set_pageIndex: (idx) => {
+            window.__pageChangeCount = (window.__pageChangeCount || 0) + 1;
             const stall = Boolean(options.stalledLastPage) && idx === pageCount - 1 && pageCount > 1;
             if (!stall) {
               currentPage = idx;
+              if (options.onPageChange) {
+                options.onPageChange(sliceRows());
+              }
             }
             window.__fireEndRequest(null, 5, table || document.getElementById(id));
           }
@@ -337,6 +489,22 @@ function renderDeviceDeleteControls(
   ].join('\n      ');
 }
 
+function isRelayControlVisible(state: MockPortalState, relayIndex: number): boolean {
+  if (!state.relayControlsFollowTracker || relayIndex <= 2) {
+    return true;
+  }
+  if (!state.trackerEnabled) {
+    return false;
+  }
+  if (relayIndex >= 3 && relayIndex <= 10) {
+    return state.tracker2Enabled;
+  }
+  if (relayIndex >= 11 && relayIndex <= 18) {
+    return state.tracker1Enabled;
+  }
+  return false;
+}
+
 function renderMainPage(state: MockPortalState): string {
   const specialKey = `rk'1"2\\3]`;
   const residentDeviceDelete = renderDeviceDeleteControls(
@@ -414,7 +582,7 @@ function renderMainPage(state: MockPortalState): string {
   <div id="view-residents" style="display:none">
     <button id="__tab_tc_tpResidents" type="button" onclick="window.__showTab('resident')">Residents</button>
     <button id="__tab_tc_tpVendors" type="button" onclick="window.__showTab('vendor')">Vendors</button>
-    <button id="btn_Resident_Add" type="button" onclick="window.__startAddOwner('resident'); fetch('/__action?name=openAddResident'); window.__fireEndRequest(null);">Add</button>
+    <button id="btn_Resident_Add" type="button" onclick="window.__startAddOwner(window.__activeTab || 'resident'); fetch('/__action?name=openAddResident'); window.__fireEndRequest(null);">Add</button>
     <button id="btn_Resident_Search" type="button" onclick="document.getElementById('search-panel').style.display='block'; window.__fireEndRequest(null);">Search</button>
     <button id="btn_Resident_Settings" type="button" onclick="window.__fireEndRequest(null);">Settings</button>
     <button id="btn_Resident_DevAdd" type="button" onclick="window.__fireEndRequest(null);">Add Device</button>
@@ -440,7 +608,7 @@ function renderMainPage(state: MockPortalState): string {
       <input id="tc_tpResidents_txtResident_DeviceNote" maxlength="80" />
       <button id="tc_tpResidents_btn_Resident_DeviceAdd" type="button" onclick="window.__addDevice('resident'); window.__fireEndRequest(null);">Add Dev</button>
       ${residentDeviceDelete}
-      <button id="tc_tpResidents_btn_Resident_Save" type="button" onclick="window.__saveOwner('resident'); fetch('/__action?name=saveResident'); window.__fireEndRequest(null);">Save</button>
+      <button id="tc_tpResidents_btn_Resident_Save" type="button" onclick="if (window.__saveOwner('resident') !== false) { fetch('/__action?name=saveResident'); window.__fireEndRequest(null); } else { window.__fireEndRequest('Security Level is required.'); }">Save</button>
       <button id="tc_tpResidents_btn_Resident_Cancel" type="button" onclick="window.__cancelOwner('resident'); window.__fireEndRequest(null);">Cancel</button>
       <button id="tc_tpResidents_btn_Resident_Delete" type="button" onclick="if (confirm('Delete resident?')) { window.__delOwner('resident'); fetch('/__action?name=deleteResident'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete</button>
       <table id="tc_tpResidents_grdResidentDeviceList"><tbody data-ig="x:rdev|mkr:rows"></tbody></table>
@@ -460,7 +628,7 @@ function renderMainPage(state: MockPortalState): string {
       <input id="tc_tpVendors_txtVendor_DeviceNote" maxlength="80" />
       <button id="tc_tpVendors_btn_Vendor_DeviceAdd" type="button" onclick="window.__addDevice('vendor'); window.__fireEndRequest(null);">Add VDev</button>
       ${vendorDeviceDelete}
-      <button id="tc_tpVendors_btn_Vendor_Save" type="button" onclick="window.__saveOwner('vendor'); fetch('/__action?name=saveVendor'); window.__fireEndRequest(null);">Save V</button>
+      <button id="tc_tpVendors_btn_Vendor_Save" type="button" onclick="if (window.__saveOwner('vendor') !== false) { fetch('/__action?name=saveVendor'); window.__fireEndRequest(null); } else { window.__fireEndRequest('Security Level is required.'); }">Save V</button>
       <button id="tc_tpVendors_btn_Vendor_Cancel" type="button" onclick="window.__cancelOwner('vendor'); window.__fireEndRequest(null);">Cancel V</button>
       <button id="tc_tpVendors_btn_Vendor_Delete" type="button" onclick="if (confirm('Delete vendor?')) { window.__delOwner('vendor'); fetch('/__action?name=deleteVendor'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete V</button>
       <table id="tc_tpVendors_grdVendorDeviceList"><tbody data-ig="x:vdev|mkr:rows"></tbody></table>
@@ -483,58 +651,95 @@ function renderMainPage(state: MockPortalState): string {
     </div>
   </div>
 
-  <div id="view-sysinfo" style="display:none">
-    <select id="ddlSysInfoMemory"><option value="1" selected>100</option></select>
-    <input id="txtSysInfoTalkTime" value="1:00" />
-    <select id="ddlSysInfoDigitsInDirCode"><option value="4" selected>4</option></select>
-    <input id="chkSysInfoAntiPassBack" type="checkbox" />
-    <select id="ddlSysInfoServiceType"><option value="1" selected>IP</option></select>
-    <select id="ddlSysInfoModelNumber"><option value="1835" selected>1835</option></select>
-    <select id="ddlSysInfoAreaCodes"><option value="10" selected>10 Area Codes</option></select>
-    <input id="txtSysInfoDialFirst" value="" />
-    <input id="chkSysInfoTransactions" type="checkbox" checked />
-    <input id="chkSysInfoInterfaceWith" type="checkbox" />
-    <input id="chkSysInfoTracker" type="checkbox" />
-    <input id="chkSysInfoMultipleSystems" type="checkbox" />
-    <select id="ddlSysInfoBaudRate"><option value="9600" selected>9600</option></select>
-    <select id="ddlSysInfoTimeZone"><option value="1" selected>CST</option></select>
-    <input id="txtSysInfoMomentary_0" value="9" /><input id="txtSysInfoHold_0" value="8" /><input id="txtSysInfoRelease_0" value="7" /><input id="txtSysInfoHold1Hr_0" value="6" />
-    <input id="chkSysInfoPostal0" type="checkbox" /><input id="chkSysInfoRotary0" type="checkbox" />
-    <input id="txtSysInfoEntryCodeFrom0" value="" /><input id="txtSysInfoEntryCodeTo0" value="" />
-    <input id="txtSysInfoMomentary_1" value="" /><input id="txtSysInfoHold_1" value="" /><input id="txtSysInfoRelease_1" value="" /><input id="txtSysInfoHold1Hr_1" value="" />
-    <input id="chkSysInfoPostal1" type="checkbox" /><input id="chkSysInfoRotary1" type="checkbox" />
-    <input id="txtSysInfoEntryCodeFrom1" value="" /><input id="txtSysInfoEntryCodeTo1" value="" />
-    <input id="txtSysInfoMomentary_2" value="" /><input id="txtSysInfoHold_2" value="" /><input id="txtSysInfoRelease_2" value="" /><input id="txtSysInfoHold1Hr_2" value="" />
-    <input id="chkSysInfoPostal2" type="checkbox" /><input id="chkSysInfoRotary2" type="checkbox" />
-    <input id="txtSysInfoEntryCodeFrom2" value="" /><input id="txtSysInfoEntryCodeTo2" value="" />
-    <button id="btn_SysInfo_Save" type="button" onclick="window.__fireEndRequest(null);">Save</button>
-  </div>
+  ${(() => {
+    const si = state.seedSysInfo;
+    const renderSelect = (id: string, opts: readonly string[], selected: string) => {
+      const list = opts.includes(selected) ? opts : [...opts, selected];
+      return `<select id="${id}">${list.map((o) => `<option value="${escapeHtml(o)}"${o === selected ? ' selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>`;
+    };
+    const toneHtml = ([0, 1, 2] as const)
+      .map((i) => {
+        const r = si?.relays.find((row) => row.relayIndex === i);
+        const mom = r ? r.momentary : i === 0 ? '9' : '';
+        const hold = r ? r.hold : i === 0 ? '8' : '';
+        const rel = r ? r.release : i === 0 ? '7' : '';
+        const h1 = r ? r.hold1Hr : i === 0 ? '6' : '';
+        return `<input id="txtSysInfoMomentary_${i}" value="${escapeHtml(mom)}" /><input id="txtSysInfoHold_${i}" value="${escapeHtml(hold)}" /><input id="txtSysInfoRelease_${i}" value="${escapeHtml(rel)}" /><input id="txtSysInfoHold1Hr_${i}" value="${escapeHtml(h1)}" /><input id="chkSysInfoPostal${i}" type="checkbox"${r?.postal ? ' checked' : ''} /><input id="chkSysInfoRotary${i}" type="checkbox"${r?.rotary ? ' checked' : ''} /><input id="txtSysInfoEntryCodeFrom${i}" value="${escapeHtml(r?.entryCodeFrom ?? '')}" /><input id="txtSysInfoEntryCodeTo${i}" value="${escapeHtml(r?.entryCodeTo ?? '')}" />`;
+      })
+      .join('');
+    return `<div id="view-sysinfo" style="display:none">
+    ${renderSelect('ddlSysInfoMemory', [si?.memory ?? state.sysInfoMemoryLabel ?? '100'], si?.memory ?? state.sysInfoMemoryLabel ?? '100')}
+    <input id="txtSysInfoTalkTime" value="${escapeHtml(si?.talkTime ?? '1:00')}" />
+    ${renderSelect('ddlSysInfoDigitsInDirCode', [si?.digitsInDirCode ?? state.digitsInDirCode ?? '4'], si?.digitsInDirCode ?? state.digitsInDirCode ?? '4')}
+    <input id="chkSysInfoAntiPassBack" type="checkbox"${si?.antiPassBackEnabled ? ' checked' : ''} />
+    ${renderSelect('ddlSysInfoServiceType', [si?.serviceType ?? 'IP'], si?.serviceType ?? 'IP')}
+    ${renderSelect('ddlSysInfoModelNumber', [si?.modelNumber ?? '1835'], si?.modelNumber ?? '1835')}
+    ${renderSelect('ddlSysInfoAreaCodes', si?.areaCodesOptions ?? ['10 Area Codes'], si?.areaCodes ?? '10 Area Codes')}
+    <input id="txtSysInfoDialFirst" value="${escapeHtml(si?.dialFirst ?? '')}" />
+    <input id="chkSysInfoTransactions" type="checkbox"${(si?.transactionsEnabled ?? true) ? ' checked' : ''} />
+    <input id="chkSysInfoInterfaceWith" type="checkbox"${si?.interfaceWith ? ' checked' : ''} />
+    <input id="chkSysInfoTracker" type="checkbox"${(si?.trackerEnabled ?? state.trackerEnabled) ? ' checked' : ''} />
+    <input id="chkSysInfoMultipleSystems" type="checkbox"${si?.multipleSystems ? ' checked' : ''} />
+    ${renderSelect('ddlSysInfoBaudRate', [si?.baudRate ?? '9600'], si?.baudRate ?? '9600')}
+    ${renderSelect('ddlSysInfoTimeZone', [si?.timeZone ?? 'CST'], si?.timeZone ?? 'CST')}
+    ${toneHtml}
+    <button id="btn_SysInfo_Save" type="button" onclick="window.__saveSysInfo()">Save</button>
+  </div>`;
+  })()}
 
   <div id="view-holdopen" style="display:none">
-    <input id="txtHoldOpenBeginTime_1" value="08:00" />
-    <input id="txtHoldOpenEndTime_1" value="17:00" />
-    <input id="chkHoldOpen_Sun_1" type="checkbox" />
-    <input id="chkHoldOpen_Mon_1" type="checkbox" checked />
-    <input id="chkHoldOpen_Tue_1" type="checkbox" />
-    <input id="chkHoldOpen_Wed_1" type="checkbox" />
-    <input id="chkHoldOpen_Thu_1" type="checkbox" />
-    <input id="chkHoldOpen_Fri_1" type="checkbox" />
-    <input id="chkHoldOpen_Sat_1" type="checkbox" />
-    <input id="chkHoldOpen_Relay_0_1" type="checkbox" checked />
-    <button id="btn_HoldOpen_Save" type="button" onclick="window.__fireEndRequest(null);">Save</button>
+    ${state.holdOpenSlots
+      .map((slot) => {
+        const s = slot.slot;
+        const begin =
+          s === 1 && state.holdOpenBeginTime !== undefined
+            ? state.holdOpenBeginTime
+            : slot.beginTime;
+        const end =
+          s === 1 && state.holdOpenEndTime !== undefined ? state.holdOpenEndTime : slot.endTime;
+        const dayInputs = (
+          [
+            ['Sun', slot.days.sun],
+            ['Mon', slot.days.mon],
+            ['Tue', slot.days.tue],
+            ['Wed', slot.days.wed],
+            ['Thu', slot.days.thu],
+            ['Fri', slot.days.fri],
+            ['Sat', slot.days.sat],
+          ] as const
+        )
+          .map(
+            ([label, checked]) =>
+              `<input id="chkHoldOpen_${label}_${s}" type="checkbox"${checked ? ' checked' : ''} />`,
+          )
+          .join('');
+        const relayInputs = Object.keys(slot.relays)
+          .filter((r) => isRelayControlVisible(state, Number(r)))
+          .sort((a, b) => Number(a) - Number(b))
+          .map(
+            (r) =>
+              `<input id="chkHoldOpen_Relay_${r}_${s}" type="checkbox"${slot.relays[r] ? ' checked' : ''} />`,
+          )
+          .join('');
+        return `<input id="txtHoldOpenBeginTime_${s}" value="${escapeHtml(begin)}" /><input id="txtHoldOpenEndTime_${s}" value="${escapeHtml(end)}" />${dayInputs}<span id="holdOpenRelays_${s}">${relayInputs}</span>`;
+      })
+      .join('')}
+    <button id="btn_HoldOpen_Save" type="button" onclick="window.__saveHoldOpen()">Save</button>
   </div>
 
   <div id="view-security" style="display:none">
-    <select id="ddlSecurityLevel" onchange="window.__fireEndRequest(null);">
-      <option value="02" selected>02</option>
+    <select id="ddlSecurityLevel" onchange="window.__selectSecLevel(this.value)">
+      ${Array.from({ length: 29 }, (_, idx) => String(idx + 2).padStart(2, '0'))
+        .map((lvl) => `<option value="${lvl}"${lvl === '02' ? ' selected' : ''}>${lvl}</option>`)
+        .join('')}
     </select>
-    <button id="btn_SecurityLevel_TZ_1" type="button" value="TZ1" onclick="window.__fireEndRequest(null);">TZ1</button>
-    <button id="btn_SecurityLevel_TZ_2" type="button" value="TZ2" onclick="window.__fireEndRequest(null);">TZ2</button>
-    <button id="btn_SecurityLevel_TZ_3" type="button" value="TZ3" onclick="window.__fireEndRequest(null);">TZ3</button>
-    <button id="btn_SecurityLevel_TZ_4" type="button" value="TZ4" onclick="window.__fireEndRequest(null);">TZ4</button>
+    <button id="btn_SecurityLevel_TZ_1" type="button" value="TZ1" onclick="window.__selectSecTz(1)">TZ1</button>
+    <button id="btn_SecurityLevel_TZ_2" type="button" value="TZ2" onclick="window.__selectSecTz(2)">TZ2</button>
+    <button id="btn_SecurityLevel_TZ_3" type="button" value="TZ3" onclick="window.__selectSecTz(3)">TZ3</button>
+    <button id="btn_SecurityLevel_TZ_4" type="button" value="TZ4" onclick="window.__selectSecTz(4)">TZ4</button>
     <input id="txtSecurityLevelDescription" value="Standard" />
-    <input id="txtSecurityLevelBeginTime" value="00:00" />
-    <input id="txtSecurityLevelEndTime" value="23:59" />
+    <input id="txtSecurityLevelBeginTime" value="${escapeHtml(state.secBeginTime ?? '00:00')}" />
+    <input id="txtSecurityLevelEndTime" value="${escapeHtml(state.secEndTime ?? '23:59')}" />
     <input id="chkSecurityLevelTime_Sun" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Mon" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Tue" type="checkbox" checked />
@@ -542,23 +747,74 @@ function renderMainPage(state: MockPortalState): string {
     <input id="chkSecurityLevelTime_Thu" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Fri" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Sat" type="checkbox" checked />
-    <input id="chkSecurityLevelRelay_0" type="checkbox" checked />
-    <button id="btn_SecurityLevel_Save" type="button" onclick="window.__fireEndRequest(null);">Save</button>
+    <span id="secRelays">${Array.from({ length: state.seedSecurityFull ? 19 : 1 }, (_, r) => r)
+      .filter((r) => isRelayControlVisible(state, r))
+      .map(
+        (r) =>
+          `<input id="chkSecurityLevelRelay_${r}" type="checkbox"${r === 0 ? ' checked' : ''} />`,
+      )
+      .join('')}</span>
+    ${
+      state.seedSecurityFull
+        ? Array.from({ length: 64 }, (_, idx) => {
+            const pad = String(idx + 1).padStart(2, '0');
+            return `<input id="txtSecurityLevelFloor_${pad}" value="" /><input id="chkSecurityLevelFloor_${pad}" type="checkbox" />`;
+          }).join('')
+        : ''
+    }
+    <button id="btn_SecurityLevel_Save" type="button" onclick="window.__saveSecTz()">Save</button>
   </div>
 
-  <div id="view-antipass" style="display:none">
-    <select id="ddlTrueAntiPassBack"><option value="0" selected>Off</option></select>
-    <select id="ddlRecordFacilityCounterEvery"><option value="0" selected>Never</option></select>
-    <input id="chkResyncAllDevices" type="checkbox" />
-    <input id="chkEnableResyncList" type="checkbox" />
-    <input id="txtResyncList_1" value="" /><input id="txtResyncList_2" value="" /><input id="txtResyncList_3" value="" /><input id="txtResyncList_4" value="" /><input id="txtResyncList_5" value="" />
-    <input id="chkResetFacilityCounter" type="checkbox" />
-    <input id="txtFacilityCounter" value="" />
-    <input id="chkEnableScheduledResyncAll" type="checkbox" />
-    <input id="chkEnableScheduledResync_Sun" type="checkbox" /><input id="chkEnableScheduledResync_Mon" type="checkbox" /><input id="chkEnableScheduledResync_Tue" type="checkbox" /><input id="chkEnableScheduledResync_Wed" type="checkbox" /><input id="chkEnableScheduledResync_Thu" type="checkbox" /><input id="chkEnableScheduledResync_Fri" type="checkbox" /><input id="chkEnableScheduledResync_Sat" type="checkbox" />
-    <input id="txtEnableScheduledResyncTime" value="" />
-    <button id="btn_AntiPassBack_Save" type="button" onclick="window.__fireEndRequest(null);">Save</button>
-  </div>
+  ${(() => {
+    const apb = state.seedApb;
+    const renderOpts = (opts: readonly string[], sel: string) =>
+      opts
+        .map(
+          (o) =>
+            `<option value="${escapeHtml(o)}"${o === sel ? ' selected' : ''}>${escapeHtml(o)}</option>`,
+        )
+        .join('');
+    const modeOpts = apb?.modeOptions ?? [state.apbModeLabel ?? 'Off'];
+    const everyOpts = apb?.recordFacilityCounterEveryOptions ?? [
+      state.apbCounterEveryLabel ?? 'Never',
+    ];
+    const rl = apb?.resyncList ?? ['', '', '', '', ''];
+    const d = apb?.scheduledResyncDays ?? {
+      sun: false,
+      mon: false,
+      tue: false,
+      wed: false,
+      thu: false,
+      fri: false,
+      sat: false,
+    };
+    const renderRelayChecks = (prefix: string, map: Record<number, boolean> | undefined) =>
+      map === undefined
+        ? ''
+        : Object.keys(map)
+            .filter((r) => isRelayControlVisible(state, Number(r)))
+            .sort((a, b) => Number(a) - Number(b))
+            .map(
+              (r) =>
+                `<input id="${prefix}${r}" type="checkbox"${map[Number(r)] ? ' checked' : ''} />`,
+            )
+            .join('');
+    return `<div id="view-antipass" style="display:none">
+    <select id="ddlTrueAntiPassBack">${renderOpts(modeOpts, apb?.mode ?? state.apbModeLabel ?? 'Off')}</select>
+    <select id="ddlRecordFacilityCounterEvery">${renderOpts(everyOpts, apb?.recordFacilityCounterEvery ?? state.apbCounterEveryLabel ?? 'Never')}</select>
+    <span id="apbRelaysIn">${renderRelayChecks('chkAntiPassRelayIN_', apb?.relaysIn)}</span>
+    <span id="apbRelaysOut">${renderRelayChecks('chkAntiPassRelayOUT_', apb?.relaysOut)}</span>
+    <input id="chkResyncAllDevices" type="checkbox"${apb?.resyncAllDevices ? ' checked' : ''} />
+    <input id="chkEnableResyncList" type="checkbox"${apb?.enableResyncList ? ' checked' : ''} />
+    <input id="txtResyncList_1" value="${escapeHtml(rl[0])}" /><input id="txtResyncList_2" value="${escapeHtml(rl[1])}" /><input id="txtResyncList_3" value="${escapeHtml(rl[2])}" /><input id="txtResyncList_4" value="${escapeHtml(rl[3])}" /><input id="txtResyncList_5" value="${escapeHtml(rl[4])}" />
+    <input id="chkResetFacilityCounter" type="checkbox"${apb?.resetFacilityCounter ? ' checked' : ''} />
+    <input id="txtFacilityCounter" value="${escapeHtml(apb?.facilityCounter ?? '')}" />
+    <input id="chkEnableScheduledResyncAll" type="checkbox"${apb?.enableScheduledResyncAll ? ' checked' : ''} />
+    <input id="chkEnableScheduledResync_Sun" type="checkbox"${d.sun ? ' checked' : ''} /><input id="chkEnableScheduledResync_Mon" type="checkbox"${d.mon ? ' checked' : ''} /><input id="chkEnableScheduledResync_Tue" type="checkbox"${d.tue ? ' checked' : ''} /><input id="chkEnableScheduledResync_Wed" type="checkbox"${d.wed ? ' checked' : ''} /><input id="chkEnableScheduledResync_Thu" type="checkbox"${d.thu ? ' checked' : ''} /><input id="chkEnableScheduledResync_Fri" type="checkbox"${d.fri ? ' checked' : ''} /><input id="chkEnableScheduledResync_Sat" type="checkbox"${d.sat ? ' checked' : ''} />
+    <input id="txtEnableScheduledResyncTime" value="${escapeHtml(apb?.scheduledResyncTime ?? '')}" />
+    <button id="btn_AntiPassBack_Save" type="button" onclick="window.__saveApb()">Save</button>
+  </div>`;
+  })()}
 
   <div id="view-transactions" style="display:none">
     <button id="btn_Transactions_Regular" type="button" onclick="window.__fireEndRequest(null);">Regular</button>
@@ -569,20 +825,20 @@ function renderMainPage(state: MockPortalState): string {
 
   <script>
     const SPECIAL_KEY = "${specialKey.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}";
-    window.__residentRows = [
+    window.__residentRows = ${JSON.stringify(state.residentRows ?? null)} || [
       { ID: 'r1', Name: 'Alice', Hide: false, AreaCode: '555', Phone: '0101', DirectoryCode: '101', EntryCode: '1234', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' },
       { ID: SPECIAL_KEY, Name: 'Special', Hide: false, AreaCode: '555', Phone: '0102', DirectoryCode: '102', EntryCode: '5678', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' }
     ];
-    window.__vendorRows = [
+    window.__vendorRows = ${JSON.stringify(state.vendorRows ?? null)} || [
       { ID: 'v1', Name: 'Acme', DirectoryCode: '900', EntryCode: '4321', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' }
     ];
-    window.__residentDevices = [
+    window.__residentDevices = ${JSON.stringify(state.residentDevices ?? null)} || [
       { ResidentID: 'r1', DeviceID: 'rd1', DeviceType: 'C', Device: '12345', Notes: 'Gate card' },
       { ResidentID: 'r1', DeviceID: 'rd2', DeviceType: 'C', Device: '23456', Notes: 'Spare card 1' },
       { ResidentID: 'r1', DeviceID: 'rd3', DeviceType: 'C', Device: '34567', Notes: 'Spare card 2' },
       { ResidentID: SPECIAL_KEY, DeviceID: 'rd4', DeviceType: 'C', Device: '99999', Notes: 'Special card' }
     ];
-    window.__vendorDevices = [{ VendorID: 'v1', DeviceID: 'vd1', DeviceType: 'C', Device: '54321', Notes: 'Vendor card' }];
+    window.__vendorDevices = ${JSON.stringify(state.vendorDevices ?? null)} || [{ VendorID: 'v1', DeviceID: 'vd1', DeviceType: 'C', Device: '54321', Notes: 'Vendor card' }];
 
     window.__registerGrid('grdEntrySystemList', ['ID','EntrySystemName','ContactName','ContactPhone','SystemPhone','MasterCode','Permission','Status','OwnerName'], [
       { ID: '10001', EntrySystemName: 'Synthetic Gate', ContactName: 'Ops', ContactPhone: '5550100', SystemPhone: '555-0100', MasterCode: '1234', Permission: 'Full Access', Status: 'Active', OwnerName: 'Owner' }
@@ -699,13 +955,21 @@ function renderMainPage(state: MockPortalState): string {
       }
     };
 
-    window.__renderOwnerGrid = (tab) => {
+    const __directoryPageSize = ${state.directoryPageSize ?? 0};
+    const __requireSecurityLevel = ${String(Boolean(state.requireSecurityLevel))};
+    const __sortDirectoryByCode = ${String(Boolean(state.sortDirectoryByCode))};
+    const __hideNewOwnersUntilReload = ${String(Boolean(state.hideNewOwnersUntilReload))};
+    const __pendingOwners = { resident: [], vendor: [] };
+    function sortOwnersByCode(list) {
+      if (!__sortDirectoryByCode) return;
+      list.sort((a, b) => String(a.DirectoryCode || '').localeCompare(String(b.DirectoryCode || ''), undefined, { numeric: true }));
+    }
+    function renderOwnerRows(tab, rows) {
       const m = tabMeta(tab);
-      window.__registerGrid(m.ownerGridId, m.ownerCols, m.ownerList);
       const tbody = document.querySelector('#' + m.ownerGridId + ' tbody[data-ig*="mkr:rows"]');
       if (!tbody) return;
       tbody.innerHTML = '';
-      for (const owner of m.ownerList) {
+      for (const owner of rows) {
         const tr = document.createElement('tr');
         tr.setAttribute('data-rowkey', owner.ID);
         const td = document.createElement('td');
@@ -722,6 +986,26 @@ function renderMainPage(state: MockPortalState): string {
         tr.appendChild(td);
         tbody.appendChild(tr);
       }
+    }
+
+    window.__renderOwnerGrid = (tab) => {
+      const m = tabMeta(tab);
+      const existingGrid = window.__grids[m.ownerGridId];
+      const existingPaging = existingGrid && existingGrid.get_behaviors().get_paging();
+      const prevPage = existingPaging ? existingPaging.get_pageIndex() : 0;
+      const maxPage = __directoryPageSize > 0
+        ? Math.max(0, Math.ceil(m.ownerList.length / __directoryPageSize) - 1)
+        : 0;
+      const initialPage = Math.min(prevPage, maxPage);
+      window.__registerGrid(m.ownerGridId, m.ownerCols, m.ownerList, {
+        pageSize: __directoryPageSize,
+        initialPage,
+        onPageChange: (pageRows) => renderOwnerRows(tab, pageRows),
+      });
+      const initialRows = __directoryPageSize > 0
+        ? m.ownerList.slice(initialPage * __directoryPageSize, (initialPage + 1) * __directoryPageSize)
+        : m.ownerList;
+      renderOwnerRows(tab, initialRows);
     };
 
     window.__startAddOwner = (tab) => {
@@ -733,21 +1017,39 @@ function renderMainPage(state: MockPortalState): string {
 
     window.__saveOwner = (tab) => {
       const m = tabMeta(tab);
+      const msgEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_lblResidentsMsg' : 'tc_tpVendors_lblVendorsMsg');
+      if (msgEl) msgEl.textContent = '';
       if (window.__addingOwner[tab]) {
         const created = readOwnerForm(tab, null);
-        m.ownerList.push(created);
+        if (__requireSecurityLevel && String(created.SecurityLevel || '').trim() === '') {
+          if (msgEl) msgEl.textContent = 'Security Level is required.';
+          return false;
+        }
+        if (__hideNewOwnersUntilReload) {
+          __pendingOwners[tab].push(created);
+        } else {
+          m.ownerList.push(created);
+          sortOwnersByCode(m.ownerList);
+        }
         window.__addingOwner[tab] = false;
         window.__selectedOwnerId[tab] = created.ID;
         window.__renderOwnerGrid(tab);
         window.__renderDeviceGrid(tab, created.ID);
-        return;
+        return true;
       }
       const ownerId = window.__selectedOwnerId[tab];
-      if (!ownerId) return;
+      if (!ownerId) return true;
       const idx = m.ownerList.findIndex((item) => item.ID === ownerId);
-      if (idx < 0) return;
-      m.ownerList[idx] = readOwnerForm(tab, m.ownerList[idx]);
+      if (idx < 0) return true;
+      const updated = readOwnerForm(tab, m.ownerList[idx]);
+      if (__requireSecurityLevel && String(updated.SecurityLevel || '').trim() === '') {
+        if (msgEl) msgEl.textContent = 'Security Level is required.';
+        return false;
+      }
+      m.ownerList[idx] = updated;
+      sortOwnersByCode(m.ownerList);
       window.__renderOwnerGrid(tab);
+      return true;
     };
 
     window.__cancelOwner = (tab) => {
@@ -791,7 +1093,9 @@ function renderMainPage(state: MockPortalState): string {
     window.__renderOwnerGrid('vendor');
     window.__renderDeviceGrid('vendor', '');
 
+    window.__activeTab = 'resident';
     window.__showTab = (tab) => {
+      window.__activeTab = tab;
       document.getElementById('tab-resident').style.display = tab === 'resident' ? 'block' : 'none';
       document.getElementById('tab-vendor').style.display = tab === 'vendor' ? 'block' : 'none';
     };
@@ -838,6 +1142,241 @@ function renderMainPage(state: MockPortalState): string {
       window.__renderDeviceGrid(tab, ownerId);
     };
 
+    window.__saveSysInfo = async () => {
+      const p = new URLSearchParams({
+        name: 'saveSysInfo',
+        trackerEnabled: document.getElementById('chkSysInfoTracker').checked ? '1' : '0',
+        talkTime: document.getElementById('txtSysInfoTalkTime').value,
+        antiPassBackEnabled: document.getElementById('chkSysInfoAntiPassBack').checked ? '1' : '0',
+        serviceType: document.getElementById('ddlSysInfoServiceType').value,
+        areaCodes: document.getElementById('ddlSysInfoAreaCodes').value,
+        dialFirst: document.getElementById('txtSysInfoDialFirst').value,
+        transactionsEnabled: document.getElementById('chkSysInfoTransactions').checked ? '1' : '0',
+        interfaceWith: document.getElementById('chkSysInfoInterfaceWith').checked ? '1' : '0',
+        multipleSystems: document.getElementById('chkSysInfoMultipleSystems').checked ? '1' : '0',
+        baudRate: document.getElementById('ddlSysInfoBaudRate').value,
+        timeZone: document.getElementById('ddlSysInfoTimeZone').value,
+      });
+      await fetch('/__action?' + p);
+      window.__fireEndRequest(null);
+    };
+
+    window.__saveApb = async () => {
+      const p = new URLSearchParams({
+        name: 'saveApb',
+        mode: document.getElementById('ddlTrueAntiPassBack').value,
+        every: document.getElementById('ddlRecordFacilityCounterEvery').value,
+        resyncAll: document.getElementById('chkResyncAllDevices').checked ? '1' : '0',
+        enableResyncList: document.getElementById('chkEnableResyncList').checked ? '1' : '0',
+        rl1: document.getElementById('txtResyncList_1').value,
+        rl2: document.getElementById('txtResyncList_2').value,
+        rl3: document.getElementById('txtResyncList_3').value,
+        rl4: document.getElementById('txtResyncList_4').value,
+        rl5: document.getElementById('txtResyncList_5').value,
+        resetFc: document.getElementById('chkResetFacilityCounter').checked ? '1' : '0',
+        fc: document.getElementById('txtFacilityCounter').value,
+        schedAll: document.getElementById('chkEnableScheduledResyncAll').checked ? '1' : '0',
+        sun: document.getElementById('chkEnableScheduledResync_Sun').checked ? '1' : '0',
+        mon: document.getElementById('chkEnableScheduledResync_Mon').checked ? '1' : '0',
+        tue: document.getElementById('chkEnableScheduledResync_Tue').checked ? '1' : '0',
+        wed: document.getElementById('chkEnableScheduledResync_Wed').checked ? '1' : '0',
+        thu: document.getElementById('chkEnableScheduledResync_Thu').checked ? '1' : '0',
+        fri: document.getElementById('chkEnableScheduledResync_Fri').checked ? '1' : '0',
+        sat: document.getElementById('chkEnableScheduledResync_Sat').checked ? '1' : '0',
+        time: document.getElementById('txtEnableScheduledResyncTime').value,
+      });
+      const relaysIn = {};
+      const relaysOut = {};
+      for (let r = 0; r <= 18; r++) {
+        const inEl = document.getElementById('chkAntiPassRelayIN_' + r);
+        if (inEl) relaysIn[String(r)] = inEl.checked;
+        const outEl = document.getElementById('chkAntiPassRelayOUT_' + r);
+        if (outEl) relaysOut[String(r)] = outEl.checked;
+      }
+      p.set('relaysIn', JSON.stringify(relaysIn));
+      p.set('relaysOut', JSON.stringify(relaysOut));
+      if (__apbRelaysIn) Object.assign(__apbRelaysIn, relaysIn);
+      if (__apbRelaysOut) Object.assign(__apbRelaysOut, relaysOut);
+      await fetch('/__action?' + p);
+      window.__fireEndRequest(null);
+    };
+
+    const DAY_KEYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const HOLD_OPEN_SLOTS = ${JSON.stringify(state.holdOpenSlots)};
+    window.__saveHoldOpen = async () => {
+      const updated = HOLD_OPEN_SLOTS.map((slot) => {
+        const s = slot.slot;
+        const beginEl = document.getElementById('txtHoldOpenBeginTime_' + s);
+        const endEl = document.getElementById('txtHoldOpenEndTime_' + s);
+        const days = {};
+        for (const d of DAY_KEYS) {
+          const el = document.getElementById('chkHoldOpen_' + d + '_' + s);
+          days[d.toLowerCase()] = el ? el.checked : Boolean(slot.days[d.toLowerCase()]);
+        }
+        const relays = {};
+        for (const r of Object.keys(slot.relays)) {
+          const el = document.getElementById('chkHoldOpen_Relay_' + r + '_' + s);
+          relays[r] = el ? el.checked : Boolean(slot.relays[r]);
+        }
+        slot.beginTime = beginEl ? beginEl.value : slot.beginTime;
+        slot.endTime = endEl ? endEl.value : slot.endTime;
+        slot.days = days;
+        slot.relays = relays;
+        return {
+          slot: s,
+          beginTime: slot.beginTime,
+          endTime: slot.endTime,
+          days,
+          relays,
+        };
+      });
+      await fetch('/__action?name=saveHoldOpen&slots=' + encodeURIComponent(JSON.stringify(updated)));
+      window.__fireEndRequest(null);
+    };
+
+    const makeDefaultTz = (tz) => ({
+      description: tz === 4 ? 'Schedule 4' : 'Standard',
+      beginTime: ${JSON.stringify(state.secBeginTime ?? '00:00')},
+      endTime: ${JSON.stringify(state.secEndTime ?? '23:59')},
+      days: { Sun: true, Mon: true, Tue: true, Wed: true, Thu: true, Fri: true, Sat: true },
+      relay0: true,
+    });
+    window.__secCurrentLevel = '02';
+    window.__secCurrentTz = 1;
+    window.__secLevels = ${JSON.stringify(state.securityLevels)};
+    function renderSecRecord() {
+      const key = window.__secCurrentLevel + ':' + window.__secCurrentTz;
+      const rec = window.__secLevels[key] || makeDefaultTz(window.__secCurrentTz);
+      document.getElementById('txtSecurityLevelDescription').value = rec.description;
+      document.getElementById('txtSecurityLevelBeginTime').value = rec.beginTime;
+      document.getElementById('txtSecurityLevelEndTime').value = rec.endTime;
+      for (const d of DAY_KEYS) {
+        document.getElementById('chkSecurityLevelTime_' + d).checked = Boolean(
+          rec.days[d] !== undefined ? rec.days[d] : rec.days[d.toLowerCase()],
+        );
+      }
+      for (let r = 0; r <= 18; r++) {
+        const el = document.getElementById('chkSecurityLevelRelay_' + r);
+        if (!el) continue;
+        el.checked = rec.relays ? Boolean(rec.relays[String(r)]) : r === 0 ? Boolean(rec.relay0) : false;
+      }
+      for (let f = 1; f <= 64; f++) {
+        const pad = String(f).padStart(2, '0');
+        const txt = document.getElementById('txtSecurityLevelFloor_' + pad);
+        const chk = document.getElementById('chkSecurityLevelFloor_' + pad);
+        if (!txt || !chk) continue;
+        const info = rec.floors && rec.floors[String(f)];
+        txt.value = info ? info.label : '';
+        chk.checked = info ? Boolean(info.enabled) : false;
+      }
+    }
+    window.__refreshHolidayLabel = async () => {
+      const res = await fetch('/__action?name=getHolidayMode');
+      const isHol = (await res.text()) === '1';
+      const btn4 = document.getElementById('btn_SecurityLevel_TZ_4');
+      if (btn4) {
+        btn4.textContent = isHol ? 'HOL' : 'TZ4';
+        btn4.value = isHol ? 'HOL' : 'TZ4';
+      }
+    };
+    window.__selectSecLevel = async (level) => {
+      window.__secCurrentLevel = level;
+      await window.__refreshHolidayLabel();
+      renderSecRecord();
+      window.__fireEndRequest(null);
+    };
+    window.__selectSecTz = async (tz) => {
+      window.__secCurrentTz = tz;
+      await window.__refreshHolidayLabel();
+      renderSecRecord();
+      window.__fireEndRequest(null);
+    };
+    window.__saveSecTz = async () => {
+      const key = window.__secCurrentLevel + ':' + window.__secCurrentTz;
+      const days = {};
+      for (const d of DAY_KEYS) {
+        days[d] = document.getElementById('chkSecurityLevelTime_' + d).checked;
+      }
+      const relays = {};
+      for (let r = 0; r <= 18; r++) {
+        const el = document.getElementById('chkSecurityLevelRelay_' + r);
+        if (el) relays[String(r)] = el.checked;
+      }
+      const floors = {};
+      for (let f = 1; f <= 64; f++) {
+        const pad = String(f).padStart(2, '0');
+        const txt = document.getElementById('txtSecurityLevelFloor_' + pad);
+        const chk = document.getElementById('chkSecurityLevelFloor_' + pad);
+        if (txt && chk) floors[String(f)] = { label: txt.value, enabled: chk.checked };
+      }
+      const rec = {
+        description: document.getElementById('txtSecurityLevelDescription').value,
+        beginTime: document.getElementById('txtSecurityLevelBeginTime').value,
+        endTime: document.getElementById('txtSecurityLevelEndTime').value,
+        days,
+        relay0: Boolean(relays['0']),
+        relays,
+        floors,
+      };
+      window.__secLevels[key] = rec;
+      await fetch(
+        '/__action?name=saveSecurityLevel&key=' +
+          encodeURIComponent(key) +
+          '&rec=' +
+          encodeURIComponent(JSON.stringify(rec)),
+      );
+      window.__fireEndRequest(null);
+    };
+
+    const __relayFollowsTracker = ${String(Boolean(state.relayControlsFollowTracker))};
+    const __secRelayCount = ${state.seedSecurityFull ? 19 : 1};
+    const __apbRelaysIn = ${JSON.stringify(state.seedApb?.relaysIn ?? null)};
+    const __apbRelaysOut = ${JSON.stringify(state.seedApb?.relaysOut ?? null)};
+    function __isRelayVisible(t, r) {
+      if (!__relayFollowsTracker || r <= 2) return true;
+      if (!t.trackerEnabled) return false;
+      if (r >= 3 && r <= 10) return Boolean(t.tracker2Enabled);
+      if (r >= 11 && r <= 18) return Boolean(t.tracker1Enabled);
+      return false;
+    }
+    async function __refreshRelayVisibility() {
+      if (!__relayFollowsTracker) return;
+      const res = await fetch('/__action?name=getTrackerState');
+      const t = await res.json();
+      for (const slot of HOLD_OPEN_SLOTS) {
+        const host = document.getElementById('holdOpenRelays_' + slot.slot);
+        if (!host) continue;
+        host.innerHTML = Object.keys(slot.relays)
+          .filter((r) => __isRelayVisible(t, Number(r)))
+          .sort((a, b) => Number(a) - Number(b))
+          .map((r) => '<input id="chkHoldOpen_Relay_' + r + '_' + slot.slot + '" type="checkbox"' + (slot.relays[r] ? ' checked' : '') + ' />')
+          .join('');
+      }
+      const secHost = document.getElementById('secRelays');
+      if (secHost) {
+        const key = window.__secCurrentLevel + ':' + window.__secCurrentTz;
+        const rec = window.__secLevels[key] || makeDefaultTz(window.__secCurrentTz);
+        const parts = [];
+        for (let r = 0; r < __secRelayCount; r++) {
+          if (!__isRelayVisible(t, r)) continue;
+          const checked = rec.relays ? Boolean(rec.relays[String(r)]) : r === 0 ? Boolean(rec.relay0) : false;
+          parts.push('<input id="chkSecurityLevelRelay_' + r + '" type="checkbox"' + (checked ? ' checked' : '') + ' />');
+        }
+        secHost.innerHTML = parts.join('');
+      }
+      const renderApb = (hostId, prefix, map) => {
+        const host = document.getElementById(hostId);
+        if (!host || !map) return;
+        host.innerHTML = Object.keys(map)
+          .filter((r) => __isRelayVisible(t, Number(r)))
+          .sort((a, b) => Number(a) - Number(b))
+          .map((r) => '<input id="' + prefix + r + '" type="checkbox"' + (map[r] ? ' checked' : '') + ' />')
+          .join('');
+      };
+      renderApb('apbRelaysIn', 'chkAntiPassRelayIN_', __apbRelaysIn);
+      renderApb('apbRelaysOut', 'chkAntiPassRelayOUT_', __apbRelaysOut);
+    }
+
     const views = {
       tvw_0: 'view-entry-systems',
       tvw_1: 'view-sched',
@@ -855,6 +1394,33 @@ function renderMainPage(state: MockPortalState): string {
         for (const v of Object.values(views)) document.getElementById(v).style.display = 'none';
         document.getElementById(viewId).style.display = 'block';
         document.getElementById('tvw_SelectedNode').value = id;
+        if (id === 'tvw_4' || id === 'tvw_6') {
+          __refreshRelayVisibility().then(() => window.__fireEndRequest(null));
+          return;
+        }
+        if (id === 'tvw_2') {
+          let flushed = false;
+          for (const t of ['resident', 'vendor']) {
+            if (__pendingOwners[t].length > 0) {
+              const m = tabMeta(t);
+              m.ownerList.push(...__pendingOwners[t]);
+              __pendingOwners[t] = [];
+              sortOwnersByCode(m.ownerList);
+              window.__renderOwnerGrid(t);
+              flushed = true;
+            }
+          }
+          if (flushed) {
+            window.__fireEndRequest(null);
+            return;
+          }
+        }
+        if (id === 'tvw_5') {
+          Promise.all([window.__refreshHolidayLabel(), __refreshRelayVisibility()]).then(() =>
+            window.__fireEndRequest(null),
+          );
+          return;
+        }
         window.__fireEndRequest(null);
       });
     }
@@ -1000,30 +1566,134 @@ function renderPopup(
   }
 
   if (pathname === '/HolidaySchedule.aspx') {
+    const holidayToggle = `window.__toggleHoliday(this.checked)`;
     const holidayOnclick =
       state.holidayToggleDialog === false
-        ? `window.__fireEndRequest(null);`
-        : `if (!confirm('Convert TZ4 to holidays?')) return false; window.__fireEndRequest(null);`;
+        ? holidayToggle
+        : `if (!confirm('Convert TZ4 to holidays?')) return false; ${holidayToggle}`;
+    const h1 = state.holidays.find((h) => h.seq === 1) ?? {
+      seq: 1,
+      name: 'New Year',
+      month: '01',
+      day: '01',
+    };
+    const h5 = state.holidays.find((h) => h.seq === 5) ?? {
+      seq: 5,
+      name: 'Holiday 5',
+      month: '12',
+      day: '25',
+    };
+    const optHtml = (vals: string[], selected: string) =>
+      vals
+        .map((v) => `<option value="${v}"${v === selected ? ' selected' : ''}>${v}</option>`)
+        .join('');
+    const months = Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0'));
+    const days = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, '0'));
+    const holidaySeqs = state.seedHolidaysFull
+      ? Array.from({ length: 32 }, (_, i) => i + 1)
+      : [1, 5];
+    const holidayInputs = holidaySeqs
+      .map((seq) => {
+        const entry =
+          state.holidays.find((h) => h.seq === seq) ??
+          (seq === 1 ? h1 : seq === 5 ? h5 : { seq, name: '', month: '', day: '' });
+        const monthOpts = ['', ...months];
+        const dayOpts = ['', ...days];
+        return `<input id="txtHoliday_${seq}" value="${escapeHtml(entry.name)}" /><select id="ddlMonth_${seq}">${optHtml(monthOpts, entry.month)}</select><select id="ddlDay_${seq}">${optHtml(dayOpts, entry.day)}</select>`;
+      })
+      .join('\n        ');
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="chkHolidaysForSecurityLevels" type="checkbox" onclick="${holidayOnclick}" />
-        <input id="txtHoliday_1" value="New Year" /><select id="ddlMonth_1"><option value="01" selected>01</option></select><select id="ddlDay_1"><option value="01" selected>01</option></select>
-        <input id="txtHoliday_5" value="Holiday 5" /><select id="ddlMonth_5"><option value="12" selected>12</option></select><select id="ddlDay_5"><option value="25" selected>25</option></select>
-        <button id="btnSave" type="button" onclick="window.__fireEndRequest(null)">Save</button>
+        <input id="chkHolidaysForSecurityLevels" type="checkbox"${state.holidaysForSecurityLevels ? ' checked' : ''} onclick="${holidayOnclick}" />
+        ${holidayInputs}
+        <button id="btnSave" type="button" onclick="window.__saveHolidays()">Save</button>
+        <script>
+          const __holSeqs = ${JSON.stringify(holidaySeqs)};
+          window.__toggleHoliday = async (checked) => {
+            await fetch('/__action?name=toggleHolidayMode&enabled=' + (checked ? '1' : '0'));
+            window.__fireEndRequest(null);
+          };
+          window.__saveHolidays = async () => {
+            const rows = __holSeqs.map((seq) => ({
+              seq,
+              name: document.getElementById('txtHoliday_' + seq).value,
+              month: document.getElementById('ddlMonth_' + seq).value,
+              day: document.getElementById('ddlDay_' + seq).value,
+            }));
+            const p = new URLSearchParams({
+              name: 'saveHolidays',
+              enabled: document.getElementById('chkHolidaysForSecurityLevels').checked ? '1' : '0',
+              rows: JSON.stringify(rows),
+            });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
       </body></html>`,
     };
   }
 
   if (pathname === '/ElevatorReference.aspx') {
+    if (state.seedElevatorRefs !== undefined) {
+      const refs = state.seedElevatorRefs;
+      const refsHtml = refs
+        .map((r) => {
+          const chks = Object.keys(r.elevators)
+            .sort((a, b) => Number(a) - Number(b))
+            .map(
+              (e) =>
+                `<input id="chk_${r.index}_${e}" type="checkbox"${r.elevators[Number(e)] ? ' checked' : ''} />`,
+            )
+            .join('');
+          return `<input id="txt_${r.index}" value="${escapeHtml(r.text)}" />${chks}`;
+        })
+        .join('\n        ');
+      return {
+        status: 200,
+        headers: DEFAULT_HEADERS,
+        body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
+        ${refsHtml}
+        <button id="btnSave" type="button" onclick="window.__saveElevRefs()">Save</button>
+        <script>
+          const __elevRefs = ${JSON.stringify(refs)};
+          window.__saveElevRefs = async () => {
+            const updated = __elevRefs.map((r) => {
+              const elevators = {};
+              for (const e of Object.keys(r.elevators)) {
+                elevators[e] = document.getElementById('chk_' + r.index + '_' + e).checked;
+              }
+              return { index: r.index, text: document.getElementById('txt_' + r.index).value, elevators };
+            });
+            const p = new URLSearchParams({ name: 'saveElevatorRefs', refs: JSON.stringify(updated) });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
+      </body></html>`,
+      };
+    }
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="txt_1" value="Floor 1" /><input id="chk_1_1" type="checkbox" checked />
-        <input id="txt_4" value="Floor 4" /><input id="chk_4_2" type="checkbox" checked />
-        <button id="btnSave" type="button" onclick="window.__fireEndRequest(null)">Save</button>
+        <input id="txt_1" value="${escapeHtml(state.elevatorRef1Text)}" /><input id="chk_1_1" type="checkbox"${state.elevatorRef1Elev1 ? ' checked' : ''} />
+        <input id="txt_4" value="${escapeHtml(state.elevatorRef4Text)}" /><input id="chk_4_2" type="checkbox"${state.elevatorRef4Elev2 ? ' checked' : ''} />
+        <button id="btnSave" type="button" onclick="window.__saveElevRefs()">Save</button>
+        <script>
+          window.__saveElevRefs = async () => {
+            const p = new URLSearchParams({
+              name: 'saveElevatorRefs',
+              txt1: document.getElementById('txt_1').value,
+              chk11: document.getElementById('chk_1_1').checked ? '1' : '0',
+              txt4: document.getElementById('txt_4').value,
+              chk42: document.getElementById('chk_4_2').checked ? '1' : '0',
+            });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
       </body></html>`,
     };
   }
@@ -1081,38 +1751,217 @@ function renderPopup(
   }
 
   if (pathname === '/Relays.aspx') {
+    const trackerHtml = state.trackerEnabled
+      ? `<input id="chkAddlRelaysTracker_1" type="checkbox"${state.tracker1Enabled ? ' checked' : ''} onclick="window.__toggleTracker()" />
+        <input id="chkAddlRelaysTracker_2" type="checkbox"${state.tracker2Enabled ? ' checked' : ''} onclick="window.__toggleTracker()" />`
+      : '';
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="txtRelay_0_Hdr" value="0" />
-        <input id="chkRelayHoldOpen_0" type="checkbox" />
-        <input id="txtRelayDescription_0" value="Main Gate" />
-        <input id="txtRelayTime_0" value="05" />
-        <button id="btnSave" type="button" onclick="window.__fireEndRequest(null)">Save</button>
+        ${trackerHtml}
+        <div id="relayRows"></div>
+        <button id="btnSave" type="button" onclick="window.__saveRelays()">Save</button>
+        <script>
+          const __relayData = ${JSON.stringify(
+            Object.fromEntries(
+              Object.entries(state.relays).map(([k, row]) => [
+                k,
+                {
+                  ...row,
+                  holdOpen: state.holdOpenSlots.some((s) => Boolean(s.relays[k])),
+                },
+              ]),
+            ),
+          )};
+          const __trackerMaster = ${JSON.stringify(state.trackerEnabled)};
+          let __t1 = ${JSON.stringify(state.tracker1Enabled)};
+          let __t2 = ${JSON.stringify(state.tracker2Enabled)};
+          const esc = (s) => String(s).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
+          function renderRelays() {
+            const idxs = [0, 1, 2];
+            if (__trackerMaster && __t2) { for (let i = 3; i <= 10; i++) idxs.push(i); }
+            if (__trackerMaster && __t1) { for (let i = 11; i <= 18; i++) idxs.push(i); }
+            let html = '';
+            for (const i of idxs) {
+              const r = __relayData[i] || { header: String(i), holdOpen: false, description: 'Relay ' + i, time: '' };
+              html += '<input id="txtRelay_' + i + '_Hdr" value="' + esc(r.header) + '" />';
+              html += '<input id="chkRelayHoldOpen_' + i + '" type="checkbox"' + (r.holdOpen ? ' checked' : '') + ' disabled />';
+              html += '<input id="txtRelayDescription_' + i + '" value="' + esc(r.description) + '" />';
+              if (i <= 2) {
+                html += '<input id="txtRelayTime_' + i + '" value="' + esc(r.time) + '" />';
+              }
+            }
+            document.getElementById('relayRows').innerHTML = html;
+          }
+          function collectRelays() {
+            const p = new URLSearchParams({ name: 'saveRelays' });
+            const t1El = document.getElementById('chkAddlRelaysTracker_1');
+            const t2El = document.getElementById('chkAddlRelaysTracker_2');
+            if (t1El) p.set('t1', t1El.checked ? '1' : '0');
+            if (t2El) p.set('t2', t2El.checked ? '1' : '0');
+            for (let i = 0; i <= 18; i++) {
+              const desc = document.getElementById('txtRelayDescription_' + i);
+              if (!desc) continue;
+              const hdr = document.getElementById('txtRelay_' + i + '_Hdr');
+              const hold = document.getElementById('chkRelayHoldOpen_' + i);
+              const time = document.getElementById('txtRelayTime_' + i);
+              const row = {
+                header: hdr ? hdr.value : String(i),
+                holdOpen: Boolean(hold && hold.checked),
+                description: desc.value,
+                time: time ? time.value : '',
+              };
+              __relayData[i] = row;
+              p.set('r_' + i + '_hdr', row.header);
+              p.set('r_' + i + '_hold', row.holdOpen ? '1' : '0');
+              p.set('r_' + i + '_desc', row.description);
+              if (time) p.set('r_' + i + '_time', row.time);
+            }
+            return p;
+          }
+          window.__toggleTracker = async () => {
+            const p = collectRelays();
+            const t1El = document.getElementById('chkAddlRelaysTracker_1');
+            const t2El = document.getElementById('chkAddlRelaysTracker_2');
+            const nextT1 = Boolean(t1El && t1El.checked);
+            const nextT2 = Boolean(t2El && t2El.checked);
+            if (!__t1 && nextT1) {
+              if (__relayData[1]) __relayData[1].time = '00';
+              p.set('r_1_time', '00');
+            }
+            if (!__t2 && nextT2) {
+              if (__relayData[2]) __relayData[2].time = '00';
+              p.set('r_2_time', '00');
+            }
+            __t1 = nextT1;
+            __t2 = nextT2;
+            renderRelays();
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+          window.__saveRelays = async () => {
+            await fetch('/__action?' + collectRelays());
+            window.__fireEndRequest(null);
+          };
+          renderRelays();
+        </script>
       </body></html>`,
     };
   }
 
   if (pathname === '/FacilityCodes.aspx') {
+    if (state.seedFacilityCodes !== undefined) {
+      const fc = state.seedFacilityCodes;
+      const inputs = fc.codes
+        .map((c) => `<input id="txtFC_${c.index}" value="${escapeHtml(c.value)}" />`)
+        .join('\n        ');
+      return {
+        status: 200,
+        headers: DEFAULT_HEADERS,
+        body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
+        <input id="chkEnableFacilityCode" type="checkbox"${fc.enabled ? ' checked' : ''} onclick="window.__saveFc()" />
+        ${inputs}
+        <button id="btnSave" type="button" onclick="window.__saveFc()">Save</button>
+        <script>
+          const __fcIdxs = ${JSON.stringify(fc.codes.map((c) => c.index))};
+          window.__saveFc = async () => {
+            const codes = __fcIdxs.map((idx) => ({
+              index: idx,
+              value: document.getElementById('txtFC_' + idx).value,
+            }));
+            const p = new URLSearchParams({
+              name: 'saveFacilityCodes',
+              enabled: document.getElementById('chkEnableFacilityCode').checked ? '1' : '0',
+              codes: JSON.stringify(codes),
+            });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
+      </body></html>`,
+      };
+    }
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="chkEnableFacilityCode" type="checkbox" checked />
-        <input id="txtFC_1" value="001" />
-        <button id="btnSave" type="button" onclick="window.__fireEndRequest(null)">Save</button>
+        <input id="chkEnableFacilityCode" type="checkbox"${state.facilityCodesEnabled ? ' checked' : ''} onclick="window.__saveFc()" />
+        <input id="txtFC_1" value="${escapeHtml(state.facilityCode1)}" />
+        <button id="btnSave" type="button" onclick="window.__saveFc()">Save</button>
+        <script>
+          window.__saveFc = async () => {
+            const p = new URLSearchParams({
+              name: 'saveFacilityCodes',
+              enabled: document.getElementById('chkEnableFacilityCode').checked ? '1' : '0',
+              fc1: document.getElementById('txtFC_1').value,
+            });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
       </body></html>`,
     };
   }
 
   if (pathname === '/RelayElevator.aspx') {
+    if (state.seedRelayElevator !== undefined) {
+      const mat = state.seedRelayElevator.matrix;
+      const visibleRelayKeys = Object.keys(mat)
+        .filter((r) => isRelayControlVisible(state, Number(r)))
+        .sort((a, b) => Number(a) - Number(b));
+      const chks = visibleRelayKeys
+        .flatMap((r) => {
+          const row = mat[Number(r)] ?? {};
+          return Object.keys(row)
+            .sort((a, b) => Number(a) - Number(b))
+            .map(
+              (e) =>
+                `<input id="chk_${r}_${e}" type="checkbox"${row[Number(e)] ? ' checked' : ''} />`,
+            );
+        })
+        .join('');
+      return {
+        status: 200,
+        headers: DEFAULT_HEADERS,
+        body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
+        ${chks}
+        <button id="btnSave" type="button" onclick="window.__saveRelElev()">Save</button>
+        <script>
+          const __mat = ${JSON.stringify(mat)};
+          window.__saveRelElev = async () => {
+            const next = {};
+            for (const r of Object.keys(__mat)) {
+              next[r] = {};
+              for (const e of Object.keys(__mat[r])) {
+                const el = document.getElementById('chk_' + r + '_' + e);
+                next[r][e] = el ? el.checked : Boolean(__mat[r][e]);
+              }
+            }
+            const p = new URLSearchParams({ name: 'saveRelayElevator', matrix: JSON.stringify(next) });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
+      </body></html>`,
+      };
+    }
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="chk_0_1" type="checkbox" checked />
-        <button id="btnSave" type="button" onclick="window.__fireEndRequest(null)">Save</button>
+        <input id="chk_0_1" type="checkbox"${state.relayElevator01 ? ' checked' : ''} />
+        <button id="btnSave" type="button" onclick="window.__saveRelElev()">Save</button>
+        <script>
+          window.__saveRelElev = async () => {
+            const p = new URLSearchParams({
+              name: 'saveRelayElevator',
+              chk01: document.getElementById('chk_0_1').checked ? '1' : '0',
+            });
+            await fetch('/__action?' + p);
+            window.__fireEndRequest(null);
+          };
+        </script>
       </body></html>`,
     };
   }
@@ -1161,6 +2010,29 @@ function renderPopup(
   return { status: 404, headers: DEFAULT_HEADERS, body: 'Not Found' };
 }
 
+function applyHoldOpenUpdate(
+  state: MockPortalState,
+  slots: MockPortalState['holdOpenSlots'],
+): void {
+  state.holdOpenSlots = slots;
+  state.holdOpenBeginTime = undefined;
+  state.holdOpenEndTime = undefined;
+  for (let i = 0; i <= 18; i++) {
+    const existing = state.relays[i];
+    const derivedHold = slots.some((s) => Boolean(s.relays[String(i)]));
+    if (existing) {
+      existing.holdOpen = derivedHold;
+    } else if (derivedHold) {
+      state.relays[i] = {
+        header: String(i),
+        holdOpen: true,
+        description: `Relay ${i}`,
+        time: '',
+      };
+    }
+  }
+}
+
 /** Starts a local mock DoorKing DK Cloud server on `127.0.0.1:0`. */
 export async function startMockPortal(): Promise<MockPortalServer> {
   const state = createInitialState();
@@ -1205,6 +2077,181 @@ export async function startMockPortal(): Promise<MockPortalServer> {
             url.searchParams.get('txt8LineInstr3') ?? '',
             url.searchParams.get('txt8LineInstr4') ?? '',
           ];
+        }
+      } else if (name === 'saveSysInfo') {
+        const nextTracker = url.searchParams.get('trackerEnabled') === '1';
+        state.trackerEnabled = nextTracker;
+        if (!nextTracker && state.trackerOffClearsChildren) {
+          state.tracker1Enabled = false;
+          state.tracker2Enabled = false;
+        }
+        if (state.seedSysInfo !== undefined) {
+          state.seedSysInfo = {
+            ...state.seedSysInfo,
+            trackerEnabled: nextTracker,
+            talkTime: url.searchParams.get('talkTime') ?? state.seedSysInfo.talkTime,
+            antiPassBackEnabled: url.searchParams.get('antiPassBackEnabled') === '1',
+            serviceType: url.searchParams.get('serviceType') ?? state.seedSysInfo.serviceType,
+            areaCodes: url.searchParams.get('areaCodes') ?? state.seedSysInfo.areaCodes,
+            dialFirst: url.searchParams.get('dialFirst') ?? state.seedSysInfo.dialFirst,
+            transactionsEnabled: url.searchParams.get('transactionsEnabled') === '1',
+            interfaceWith: url.searchParams.get('interfaceWith') === '1',
+            multipleSystems: url.searchParams.get('multipleSystems') === '1',
+            baudRate: url.searchParams.get('baudRate') ?? state.seedSysInfo.baudRate,
+            timeZone: url.searchParams.get('timeZone') ?? state.seedSysInfo.timeZone,
+          };
+        }
+      } else if (name === 'saveApb' && state.seedApb !== undefined) {
+        state.seedApb = {
+          ...state.seedApb,
+          mode: url.searchParams.get('mode') ?? state.seedApb.mode,
+          recordFacilityCounterEvery:
+            url.searchParams.get('every') ?? state.seedApb.recordFacilityCounterEvery,
+          resyncAllDevices: url.searchParams.get('resyncAll') === '1',
+          enableResyncList: url.searchParams.get('enableResyncList') === '1',
+          resyncList: [
+            url.searchParams.get('rl1') ?? '',
+            url.searchParams.get('rl2') ?? '',
+            url.searchParams.get('rl3') ?? '',
+            url.searchParams.get('rl4') ?? '',
+            url.searchParams.get('rl5') ?? '',
+          ],
+          resetFacilityCounter: url.searchParams.get('resetFc') === '1',
+          facilityCounter: url.searchParams.get('fc') ?? '',
+          enableScheduledResyncAll: url.searchParams.get('schedAll') === '1',
+          scheduledResyncDays: {
+            sun: url.searchParams.get('sun') === '1',
+            mon: url.searchParams.get('mon') === '1',
+            tue: url.searchParams.get('tue') === '1',
+            wed: url.searchParams.get('wed') === '1',
+            thu: url.searchParams.get('thu') === '1',
+            fri: url.searchParams.get('fri') === '1',
+            sat: url.searchParams.get('sat') === '1',
+          },
+          ...(() => {
+            const rawIn = url.searchParams.get('relaysIn');
+            const rawOut = url.searchParams.get('relaysOut');
+            return {
+              relaysIn:
+                rawIn !== null
+                  ? {
+                      ...state.seedApb.relaysIn,
+                      ...(JSON.parse(rawIn) as Record<number, boolean>),
+                    }
+                  : state.seedApb.relaysIn,
+              relaysOut:
+                rawOut !== null
+                  ? {
+                      ...state.seedApb.relaysOut,
+                      ...(JSON.parse(rawOut) as Record<number, boolean>),
+                    }
+                  : state.seedApb.relaysOut,
+            };
+          })(),
+          scheduledResyncTime: url.searchParams.get('time') ?? '',
+        };
+      } else if (name === 'saveHoldOpen') {
+        const raw = url.searchParams.get('slots');
+        if (raw !== null) {
+          applyHoldOpenUpdate(state, JSON.parse(raw) as MockPortalState['holdOpenSlots']);
+        }
+      } else if (name === 'saveSecurityLevel') {
+        const key = url.searchParams.get('key');
+        const raw = url.searchParams.get('rec');
+        if (key !== null && raw !== null) {
+          const parsed = JSON.parse(raw) as MockPortalState['securityLevels'][string];
+          const prevRelays = state.securityLevels[key]?.relays ?? {};
+          state.securityLevels[key] = {
+            ...parsed,
+            relays: { ...prevRelays, ...(parsed.relays ?? {}) },
+          };
+        }
+      } else if (name === 'saveRelays') {
+        const nextT1 = url.searchParams.has('t1')
+          ? url.searchParams.get('t1') === '1'
+          : state.tracker1Enabled;
+        const nextT2 = url.searchParams.has('t2')
+          ? url.searchParams.get('t2') === '1'
+          : state.tracker2Enabled;
+        const enablingT1 = !state.tracker1Enabled && nextT1;
+        const enablingT2 = !state.tracker2Enabled && nextT2;
+        state.tracker1Enabled = nextT1;
+        state.tracker2Enabled = nextT2;
+        for (let i = 0; i <= 18; i++) {
+          if (!url.searchParams.has(`r_${i}_desc`)) {
+            continue;
+          }
+          const prev = state.relays[i] ?? {
+            header: String(i),
+            holdOpen: false,
+            description: `Relay ${i}`,
+            time: '',
+          };
+          const derivedHold = state.holdOpenSlots.some((s) => Boolean(s.relays[String(i)]));
+          state.relays[i] = {
+            header: url.searchParams.get(`r_${i}_hdr`) ?? prev.header,
+            holdOpen: derivedHold,
+            description: url.searchParams.get(`r_${i}_desc`) ?? prev.description,
+            time: url.searchParams.get(`r_${i}_time`) ?? prev.time,
+          };
+        }
+        if (enablingT1 && state.relays[1]) {
+          state.relays[1].time = '00';
+        }
+        if (enablingT2 && state.relays[2]) {
+          state.relays[2].time = '00';
+        }
+      } else if (name === 'getTrackerState') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            trackerEnabled: state.trackerEnabled,
+            tracker1Enabled: state.tracker1Enabled,
+            tracker2Enabled: state.tracker2Enabled,
+          }),
+        );
+        return;
+      } else if (name === 'getHolidayMode') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(state.holidaysForSecurityLevels ? '1' : '0');
+        return;
+      } else if (name === 'toggleHolidayMode') {
+        state.holidaysForSecurityLevels = url.searchParams.get('enabled') === '1';
+      } else if (name === 'saveHolidays') {
+        state.holidaysForSecurityLevels = url.searchParams.get('enabled') === '1';
+        const rowsRaw = url.searchParams.get('rows');
+        if (rowsRaw !== null) {
+          state.holidays = JSON.parse(rowsRaw) as MockPortalState['holidays'];
+        }
+      } else if (name === 'saveFacilityCodes') {
+        state.facilityCodesEnabled = url.searchParams.get('enabled') === '1';
+        const codesRaw = url.searchParams.get('codes');
+        if (codesRaw !== null && state.seedFacilityCodes !== undefined) {
+          state.seedFacilityCodes = {
+            enabled: state.facilityCodesEnabled,
+            codes: JSON.parse(codesRaw) as FacilityCodesConfig['codes'],
+          };
+        } else {
+          state.facilityCode1 = url.searchParams.get('fc1') ?? '';
+        }
+      } else if (name === 'saveRelayElevator') {
+        const matRaw = url.searchParams.get('matrix');
+        if (matRaw !== null) {
+          state.seedRelayElevator = {
+            matrix: JSON.parse(matRaw) as RelayElevatorMatrix['matrix'],
+          };
+        } else {
+          state.relayElevator01 = url.searchParams.get('chk01') === '1';
+        }
+      } else if (name === 'saveElevatorRefs') {
+        const refsRaw = url.searchParams.get('refs');
+        if (refsRaw !== null) {
+          state.seedElevatorRefs = JSON.parse(refsRaw) as ElevatorReferenceEntry[];
+        } else {
+          state.elevatorRef1Text = url.searchParams.get('txt1') ?? '';
+          state.elevatorRef1Elev1 = url.searchParams.get('chk11') === '1';
+          state.elevatorRef4Text = url.searchParams.get('txt4') ?? '';
+          state.elevatorRef4Elev2 = url.searchParams.get('chk42') === '1';
         }
       } else if (name === 'searchExit') {
         state.searchExitCount += 1;
@@ -1274,6 +2321,12 @@ export async function startMockPortal(): Promise<MockPortalServer> {
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     state,
+    reset: () => {
+      for (const key of Object.keys(state) as Array<keyof MockPortalState>) {
+        delete state[key];
+      }
+      Object.assign(state, createInitialState());
+    },
     close: async () => {
       const done = Promise.withResolvers<void>();
       server.close(() => done.resolve());
