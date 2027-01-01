@@ -1920,7 +1920,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
   });
 
   test('W-12 & Y-6: missing screens time out with TIMEOUT and ScheduledTransfers renders all controls', async () => {
-    const session = await openMockSession(browser, portal.baseUrl, 500);
+    const session = await openMockSession(browser, portal.baseUrl, 2_000);
     try {
       const sched = await getScheduledTransfers(session, '10001');
       assert.equal(sched.slots.length, 4);
@@ -2714,20 +2714,20 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
     portal.state.trackerEnabled = true;
     portal.state.tracker1Enabled = false;
     portal.state.tracker2Enabled = false;
-    const session = await openMockSession(browser, portal.baseUrl, 400);
+    const session = await openMockSession(browser, portal.baseUrl, 2_000);
     try {
       await session.getContext().route('**/Relays.aspx*', async (route) => {
         const res = await route.fetch();
         const original = await res.text();
-        // Force each of the 3 postbacks (Tracker 1, Tracker 2, Save) to take 250ms:
-        // total 750ms > 400ms popup deadline, while each stays inside its own 400ms budget.
+        // Force each of the 3 postbacks (Tracker 1, Tracker 2, Save) to take 900ms:
+        // total 2,700ms > 2,000ms popup deadline, while each stays inside its own 2,000ms budget.
         const patched = original.replace(
           '</body>',
           `<script>
             (function () {
               var origFire = window.__fireEndRequest;
               window.__fireEndRequest = function (err, _delayMs, sourceEl) {
-                return origFire(err, 250, sourceEl);
+                return origFire(err, 900, sourceEl);
               };
             })();
           </script></body>`,
@@ -2740,7 +2740,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       await updateRelays(session, '10001', [{ index: 0, time: '07' }], {
         tracker1Enabled: true,
         tracker2Enabled: true,
-        deadlineAt: startedAt + 5_000,
+        deadlineAt: startedAt + 20_000,
         answerReserveMs: 50,
         onDispatch: () => {
           dispatches += 1;
@@ -2749,8 +2749,8 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       const elapsedMs = Date.now() - startedAt;
       assert.equal(dispatches, 3);
       assert.ok(
-        elapsedMs >= 700,
-        `expected total relay + tracker time to exceed 400ms popup deadline, got ${elapsedMs}ms`,
+        elapsedMs > 2_000,
+        `expected total relay + tracker time to exceed the 2,000ms popup deadline, got ${elapsedMs}ms`,
       );
     } finally {
       await session.getContext().unroute('**/Relays.aspx*');
