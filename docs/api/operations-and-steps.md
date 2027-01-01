@@ -41,6 +41,8 @@ PostgreSQL in `doorking-api` is the durable system of record. If the sidecar res
     }
   ],
   "dataCommSessionId": null,
+  "sendReceiptId": null,
+  "sessionLog": null,
   "sendTriggered": false,
   "activeSendSlots": [],
   "terminalStatus": null,
@@ -49,7 +51,7 @@ PostgreSQL in `doorking-api` is the durable system of record. If the sidecar res
 }
 ```
 
-Each entry in `appliedSteps` records `status: 'applied'` or `'indeterminate'`.
+Each entry in `appliedSteps` records `status: 'applied'` or `'indeterminate'`. `dataCommSessionId` holds the matched `SessionLog.aspx` `SessionID` (never the Send page receipt); `sendReceiptId` holds the Send page `#hdnDataCommSessionID` receipt proving DoorKing accepted the send; `sessionLog` holds the bounded multi-line text of the matched row while running or once settled.
 
 ## `CloudStep` kinds
 

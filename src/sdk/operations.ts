@@ -140,6 +140,8 @@ export interface OperationManagerOptions<TSession = DoorKingSession> {
   now?: () => number;
   /** How long terminal operation records remain queryable before eviction (default: 1 hour). */
   retentionMs?: number;
+  /** Optional non-secret diagnostic logger (numbers and classified status only). */
+  onDiagnostic?: (message: string) => void;
 }
 
 /** Default production backend wired directly to `src/sdk/{entry-systems,configuration,transfer}.ts`. */
@@ -212,6 +214,8 @@ interface OperationRecord<TSession> {
   };
   appliedSteps: AppliedStepRecord[];
   dataCommSessionId: string | null;
+  sendReceiptId: string | null;
+  sessionLog: string | null;
   sendTriggered: boolean;
   activeSendSlots: string[];
   terminalStatus: 'completed' | 'failed' | 'cancelled' | null;
@@ -307,6 +311,9 @@ const ALLOWED_ERROR_DETAIL_KEYS: Record<string, true> = {
   expectedVendors: true,
   actualDevices: true,
   expectedDevices: true,
+  sessionLogId: true,
+  sessionLogLastLine: true,
+  sessionLogMatched: true,
 };
 
 const PARTIAL_APPLY_PRESERVED_KEYS = [
@@ -375,6 +382,7 @@ export class OperationManager<TSession = DoorKingSession> {
   private readonly backend: OperationBackend<TSession>;
   private readonly now: () => number;
   private readonly retentionMs: number;
+  private readonly onDiagnostic: ((message: string) => void) | undefined;
   private readonly operations = new Map<string, OperationRecord<TSession>>();
   private shuttingDown = false;
 
@@ -383,6 +391,7 @@ export class OperationManager<TSession = DoorKingSession> {
     this.backend = options.backend;
     this.now = options.now ?? (() => Date.now());
     this.retentionMs = options.retentionMs ?? DEFAULT_OPERATION_RETENTION_MS;
+    this.onDiagnostic = options.onDiagnostic;
   }
 
   /**
@@ -452,6 +461,8 @@ export class OperationManager<TSession = DoorKingSession> {
       progress: { completed: 0, total: 1, skipped: 0 },
       appliedSteps: [],
       dataCommSessionId: null,
+      sendReceiptId: null,
+      sessionLog: null,
       sendTriggered: false,
       activeSendSlots: [],
       terminalStatus: null,
@@ -725,6 +736,8 @@ export class OperationManager<TSession = DoorKingSession> {
       },
       appliedSteps: [...op.appliedSteps],
       dataCommSessionId: op.dataCommSessionId,
+      sendReceiptId: op.sendReceiptId,
+      sessionLog: op.sessionLog,
       sendTriggered: op.sendTriggered,
       activeSendSlots: [...op.activeSendSlots],
       terminalStatus: op.terminalStatus,
@@ -1601,8 +1614,22 @@ export class OperationManager<TSession = DoorKingSession> {
         onDispatch: () => {
           op.sendTriggered = true;
         },
-        onSessionId: (dataCommSessionId) => {
-          op.dataCommSessionId = dataCommSessionId;
+        onSendAccepted: (receiptId) => {
+          op.sendReceiptId = receiptId !== '' ? receiptId : null;
+        },
+        onSessionId: (sessionLogId) => {
+          op.dataCommSessionId = sessionLogId;
+        },
+        onSessionLog: (logText) => {
+          op.sessionLog = logText;
+        },
+        onSessionLogStatus: (event, info) => {
+          const safeSessionLogId = /^\d{1,18}$/.test(info.sessionLogId)
+            ? info.sessionLogId
+            : 'non-numeric';
+          this.onDiagnostic?.(
+            `dk-cloud sessionLog event=${event} sessionLogId=${safeSessionLogId} status=${info.status} rows=${info.rows} elapsedS=${info.elapsedS}`,
+          );
         },
       });
 

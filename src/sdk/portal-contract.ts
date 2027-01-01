@@ -145,6 +145,9 @@ export interface PortalContract {
  * Confirmed live:
  * - `grdSendData` and `grdSessionLog` return `get_dataKey()` as `array[1]:string`.
  * - `grdSessionLog` `SessionStatus` is `Succeeded` (confirmed on all 6 captured sessions).
+ * - Full send logs `SessionEvent` `'Send All Data'` with multi-line `SessionLog` ending in
+ *   `Session Complete: Success(...)`. The Send page receipt (`#hdnDataCommSessionID`, 7 digits)
+ *   is distinct from `grdSessionLog` `SessionID` (9 digits) and is never compared against it.
  * - Card delete buttons (`tc_tpResidents_btn_Resident_DeviceDelete` / `tc_tpVendors_btn_Vendor_DeviceDelete`)
  *   are submit inputs without `onclick` and with no card `confirm(...)` question in the page scripts.
  *

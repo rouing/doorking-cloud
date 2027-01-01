@@ -194,7 +194,9 @@ function createContractServer(
     },
     async runTransmit(_s, _id, _mode, opts) {
       opts.onDispatch();
-      opts.onSessionId('DC-100');
+      opts.onSendAccepted?.('7000100');
+      opts.onSessionId('900000100');
+      opts.onSessionLog?.('Sending All Data: 1-2-3\nSession Complete: Success');
     },
     ...options.backendOverrides,
   };

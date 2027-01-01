@@ -17,9 +17,11 @@ import {
 } from '../src/sdk/directory.ts';
 import { NO_FIELD_FINAL_CHECK, dispatchWrite } from '../src/sdk/dom-helpers.ts';
 import {
+  DkCloudBusyError,
   DkCloudConflictError,
   DkCloudIncompleteReadError,
   DkCloudOperationError,
+  DkCloudSessionExpiredError,
   DkCloudTimeoutError,
   DkCloudTransportError,
   DkCloudValidationError,
@@ -211,15 +213,19 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     );
     assert.equal(
       classifySessionLogEntry({ ...base, status: 'Succeeded', log: '99.5% complete' }),
-      'running',
+      'succeeded',
     );
     assert.equal(
       classifySessionLogEntry({ ...base, status: 'Succeeded', log: '0.5% sending' }),
-      'running',
+      'succeeded',
     );
     assert.equal(
-      classifySessionLogEntry({ ...base, status: 'Succeeded', log: '45% complete' }),
-      'running',
+      classifySessionLogEntry({
+        ...base,
+        status: 'Succeeded',
+        log: '45% complete\nCOM done: 12/30/2026\nSession Complete: Success',
+      }),
+      'succeeded',
     );
     assert.equal(
       classifySessionLogEntry({ ...base, status: 'Dialing', log: 'Connecting' }),
@@ -301,7 +307,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
 
     try {
       const entries = await waitForIdle(fakeSession, '10001', {
-        dataCommSessionId: '12-30-777',
+        sessionLogId: '12-30-777',
         pollIntervalMs: 1,
         deadlineAt: t0 + 900_000,
       });
@@ -339,7 +345,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
         },
       });
       const lateEntries = await waitForIdle(lateSession, '10001', {
-        dataCommSessionId: '12-30-778',
+        sessionLogId: '12-30-778',
         pollIntervalMs: 1,
         deadlineAt: t0 + 2_000,
       });
@@ -358,7 +364,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
       await assert.rejects(
         () =>
           waitForIdle(lateFailureSession, '10001', {
-            dataCommSessionId: '12-30-778',
+            sessionLogId: '12-30-778',
             pollIntervalMs: 1,
             deadlineAt: t0 + 2_000,
           }),
@@ -374,7 +380,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
         },
       });
       const entries = await waitForIdle(onTimeSession, '10001', {
-        dataCommSessionId: '12-30-778',
+        sessionLogId: '12-30-778',
         pollIntervalMs: 1,
         deadlineAt: t0 + 2_000,
       });
@@ -437,7 +443,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     }
   });
 
-  test('Y-2: pins first single new session ID across disappearing rows and rejects later replacement or receipt contradiction', async () => {
+  test('Y-2: pins first single new session ID across disappearing rows and rejects later replacement', async () => {
     const baseRow = {
       SessionDate: '12/30/2026',
       SessionTime: '01:00:00',
@@ -502,7 +508,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
         err instanceof DkCloudTransportError && err.details?.reason === 'ambiguous_session_log',
     );
 
-    // When receipt names our session, unrelated new sessions are ignored until settle deadline (Z-2).
+    // When a known SessionLog ID is supplied, unrelated new sessions are ignored until settle deadline (Z-2).
     const unrelatedNewSession = makeFakeSessionLogSession([
       [
         baseRow,
@@ -517,33 +523,80 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     await assert.rejects(
       () =>
         waitForIdle(unrelatedNewSession, '10001', {
-          dataCommSessionId: '12-30-A',
+          sessionLogId: '12-30-A',
           baselineSessionIds: ['12-30-001'],
           pollIntervalMs: 5,
           timeoutMs: 40,
         }),
-      (err: unknown) => err instanceof DkCloudTimeoutError && err.code === 'TIMEOUT',
+      (err: unknown) =>
+        err instanceof DkCloudTimeoutError &&
+        err.code === 'TIMEOUT' &&
+        err.details?.sessionLogMatched === true,
     );
 
-    // Receipt naming a baseline session ID fails immediately with zero polls.
-    let polled = false;
-    const staleReceiptSession = makeFakeSessionLogSession([[baseRow]], {
-      onRead() {
-        polled = true;
-      },
-    });
+    // No new matching row before the deadline (only baseline + foreign event) reports sessionLogMatched: false.
+    const noMatchingRowSession = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-RX',
+          SessionEvent: 'Receive Transactions',
+          SessionStatus: 'Succeeded',
+          SessionLog: 'Transactions received',
+        },
+      ],
+    ]);
     await assert.rejects(
       () =>
-        waitForIdle(staleReceiptSession, '10001', {
-          dataCommSessionId: '12-30-001',
+        waitForIdle(noMatchingRowSession, '10001', {
           baselineSessionIds: ['12-30-001'],
-          pollIntervalMs: 1,
-          timeoutMs: 5_000,
+          expectedSendEvent: 'Send Data',
+          pollIntervalMs: 5,
+          timeoutMs: 40,
         }),
       (err: unknown) =>
-        err instanceof DkCloudTransportError && err.details?.reason === 'stale_session_id',
+        err instanceof DkCloudTimeoutError &&
+        err.code === 'TIMEOUT' &&
+        err.details?.sessionLogMatched === false,
     );
-    assert.equal(polled, false);
+
+    // Baseline-only poll matching a new Running send row pins its ID and reports sessionLogMatched: true on timeout.
+    const matchedIds: string[] = [];
+    const matchedLogs: string[] = [];
+    const stillRunningSession = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-RUN',
+          SessionEvent: 'Send Data',
+          SessionStatus: 'Running',
+          SessionLog: 'Sending Data: 1-2-3\r\nDialing...',
+        },
+      ],
+    ]);
+    await assert.rejects(
+      () =>
+        waitForIdle(stillRunningSession, '10001', {
+          baselineSessionIds: ['12-30-001'],
+          expectedSendEvent: 'Send Data',
+          pollIntervalMs: 5,
+          timeoutMs: 40,
+          onMatchedSessionId: (id) => {
+            matchedIds.push(id);
+          },
+          onSessionLog: (text) => {
+            matchedLogs.push(text);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof DkCloudTimeoutError &&
+        err.code === 'TIMEOUT' &&
+        err.details?.sessionLogMatched === true,
+    );
+    assert.deepEqual(matchedIds, ['12-30-RUN']);
+    assert.deepEqual(matchedLogs, ['Sending Data: 1-2-3\nDialing...']);
   });
 
   test('Z-2: ignores unrelated new session while ours runs, and retries page_count_changed and single-read timeout before deadline', async () => {
@@ -586,7 +639,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
       ],
     ]);
     const settled = await waitForIdle(concurrentSession, '10001', {
-      dataCommSessionId: '12-30-A',
+      sessionLogId: '12-30-A',
       baselineSessionIds: ['12-30-001'],
       pollIntervalMs: 1,
       timeoutMs: 5_000,
@@ -622,7 +675,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
       },
     );
     const afterGrowth = await waitForIdle(growingSession, '10001', {
-      dataCommSessionId: '12-30-C',
+      sessionLogId: '12-30-C',
       baselineSessionIds: ['12-30-001'],
       pollIntervalMs: 1,
       timeoutMs: 5_000,
@@ -657,7 +710,7 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
       },
     );
     const afterTimeout = await waitForIdle(flakyReadSession, '10001', {
-      dataCommSessionId: '12-30-D',
+      sessionLogId: '12-30-D',
       baselineSessionIds: ['12-30-001'],
       pollIntervalMs: 1,
       timeoutMs: 5_000,
@@ -666,6 +719,212 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     assert.equal(
       afterTimeout.some((e) => e.session === '12-30-D' && e.status === 'Succeeded'),
       true,
+    );
+
+    // Transient transport/navigation error before deadline -> retry and succeed.
+    let transportCalls = 0;
+    const transportRetrySession = makeFakeSessionLogSession(
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-TR',
+            SessionStatus: 'Succeeded',
+            SessionLog: '100% complete',
+          },
+        ],
+      ],
+      {
+        onRead() {
+          transportCalls += 1;
+          if (transportCalls === 1) {
+            throw new DkCloudTransportError('Navigation interrupted');
+          }
+        },
+      },
+    );
+    const afterTransport = await waitForIdle(transportRetrySession, '10001', {
+      baselineSessionIds: ['12-30-001'],
+      pollIntervalMs: 1,
+      timeoutMs: 5_000,
+    });
+    assert.equal(transportCalls, 2);
+    assert.equal(
+      afterTransport.some((e) => e.session === '12-30-TR' && e.status === 'Succeeded'),
+      true,
+    );
+
+    // Session expired stops immediately and preserves sessionLogMatched (false before match, true after).
+    let expiredCalls = 0;
+    const expiredSession = makeFakeSessionLogSession([[baseRow]], {
+      onRead() {
+        expiredCalls += 1;
+        throw new DkCloudSessionExpiredError('Session expired');
+      },
+    });
+    await assert.rejects(
+      () =>
+        waitForIdle(expiredSession, '10001', {
+          baselineSessionIds: ['12-30-001'],
+          pollIntervalMs: 1,
+          timeoutMs: 5_000,
+        }),
+      (err: unknown) =>
+        err instanceof DkCloudSessionExpiredError && err.details?.sessionLogMatched === false,
+    );
+    assert.equal(expiredCalls, 1);
+
+    // Real shape mismatch stops immediately and preserves sessionLogMatched: true after pinning.
+    let shapeCalls = 0;
+    const shapeMismatchSession = makeFakeSessionLogSession(
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-RUN2',
+            SessionStatus: 'Running',
+            SessionLog: 'Starting',
+          },
+        ],
+        [baseRow],
+      ],
+      {
+        onRead() {
+          shapeCalls += 1;
+          if (shapeCalls === 2) {
+            throw new DkCloudIncompleteReadError('Missing grdSessionLog table', {
+              reason: 'missing_grid',
+            });
+          }
+        },
+      },
+    );
+    await assert.rejects(
+      () =>
+        waitForIdle(shapeMismatchSession, '10001', {
+          baselineSessionIds: ['12-30-001'],
+          pollIntervalMs: 1,
+          timeoutMs: 5_000,
+        }),
+      (err: unknown) =>
+        err instanceof DkCloudIncompleteReadError && err.details?.sessionLogMatched === true,
+    );
+    assert.equal(shapeCalls, 2);
+
+    // Oversized SessionLog is truncated at a line break so no partial leading line is emitted.
+    const longLines = Array.from(
+      { length: 400 },
+      (_, i) => `Line ${String(i).padStart(3, '0')} ${'x'.repeat(45)}`,
+    );
+    const longLog = longLines.join('\r\n');
+    const boundedLogs: string[] = [];
+    const longLogSession = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-LONG',
+          SessionStatus: 'Succeeded',
+          SessionLog: longLog,
+        },
+      ],
+    ]);
+    await waitForIdle(longLogSession, '10001', {
+      baselineSessionIds: ['12-30-001'],
+      pollIntervalMs: 1,
+      timeoutMs: 5_000,
+      onSessionLog: (text) => {
+        boundedLogs.push(text);
+      },
+    });
+    assert.equal(boundedLogs.length, 1);
+    const emitted = boundedLogs[0] ?? '';
+    assert.ok(emitted.length <= 16_384);
+    assert.match(emitted, /^Line \d{3} /);
+    assert.ok(emitted.endsWith(longLines.at(-1) ?? ''));
+
+    // Raw Playwright navigation failure in page.goto is wrapped as DkCloudTransportError and retried.
+    let gotoCalls = 0;
+    const rawNavRetrySession = makeFakeSessionLogSession(
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-NAV',
+            SessionStatus: 'Succeeded',
+            SessionLog: '100% complete',
+          },
+        ],
+      ],
+      {
+        onGoto() {
+          gotoCalls += 1;
+          if (gotoCalls === 1) {
+            throw new Error('page.goto: net::ERR_CONNECTION_RESET');
+          }
+        },
+      },
+    );
+    const afterNav = await waitForIdle(rawNavRetrySession, '10001', {
+      baselineSessionIds: ['12-30-001'],
+      pollIntervalMs: 1,
+      timeoutMs: 5_000,
+    });
+    assert.equal(gotoCalls, 2);
+    assert.equal(
+      afterNav.some((e) => e.session === '12-30-NAV' && e.status === 'Succeeded'),
+      true,
+    );
+
+    // Abort during polling sleep preserves sessionLogMatched (false before match, true after).
+    const beforeAbort = new AbortController();
+    const abortBeforeMatchSession = makeFakeSessionLogSession([[baseRow]], {
+      onRead() {
+        setImmediate(() => beforeAbort.abort());
+      },
+    });
+    await assert.rejects(
+      () =>
+        waitForIdle(abortBeforeMatchSession, '10001', {
+          baselineSessionIds: ['12-30-001'],
+          pollIntervalMs: 500,
+          timeoutMs: 5_000,
+          signal: beforeAbort.signal,
+        }),
+      (err: unknown) => err instanceof DkCloudBusyError && err.details?.sessionLogMatched === false,
+    );
+
+    const afterAbort = new AbortController();
+    const abortAfterMatchSession = makeFakeSessionLogSession(
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-ABT',
+            SessionStatus: 'Running',
+            SessionLog: 'Dialing...',
+          },
+        ],
+      ],
+      {
+        onRead() {
+          setImmediate(() => afterAbort.abort());
+        },
+      },
+    );
+    await assert.rejects(
+      () =>
+        waitForIdle(abortAfterMatchSession, '10001', {
+          baselineSessionIds: ['12-30-001'],
+          pollIntervalMs: 500,
+          timeoutMs: 5_000,
+          signal: afterAbort.signal,
+        }),
+      (err: unknown) => err instanceof DkCloudBusyError && err.details?.sessionLogMatched === true,
     );
   });
 
@@ -867,7 +1126,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         true,
       );
 
-      // Without dataCommSessionId or baselineSessionIds, waitForIdle fails immediately.
+      // Without sessionLogId or baselineSessionIds, waitForIdle fails immediately.
       portal.state.onSessionLogLoad = undefined;
       portal.state.sessionLogHits = 0;
       await assert.rejects(
@@ -922,12 +1181,15 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       await assert.rejects(
         () =>
           waitForIdle(session, '10001', {
-            dataCommSessionId: '12-30-003',
+            sessionLogId: '12-30-003',
             pollIntervalMs: 1,
             timeoutMs: 5000,
           }),
         (err: unknown) =>
-          err instanceof DkCloudTransportError && err.details?.reason === 'session_log_failed',
+          err instanceof DkCloudTransportError &&
+          err.details?.reason === 'session_log_failed' &&
+          err.details?.sessionLogId === '12-30-003' &&
+          err.details?.sessionLogLastLine === 'Busy signal',
       );
     } finally {
       portal.state.onSessionLogLoad = undefined;
@@ -942,7 +1204,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       await assert.rejects(
         () =>
           waitForIdle(session, '10001', {
-            dataCommSessionId: '12-30-999',
+            sessionLogId: '12-30-999',
             pollIntervalMs: 1,
             deadlineAt: Date.now() - 1,
           }),
@@ -987,7 +1249,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     }
   });
 
-  test('Y-2: transmitAndSettle rejects a receipt naming a baseline session and reads all log pages', async () => {
+  test('transmitAndSettle correlates by new matching SessionLog ID distinct from 7-digit receipt', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     const context = session.getContext();
     const prevNextSessionId = portal.state.nextDataCommSessionId;
@@ -997,7 +1259,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           date: '12/30/2026',
           time: '01:00:00',
-          session: '12-30-001',
+          session: '900000001',
           event: 'Send Data',
           status: 'Succeeded',
           log: '100% complete',
@@ -1005,40 +1267,139 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       ];
       portal.state.sessionLogHits = 0;
 
-      // Blank hidden field pre-click, receipt fills in baseline ID 12-30-001.
+      // Track popup ordering so baseline is proven to run after SendData.aspx preparation and before #btnOK.
+      const popupOrder: string[] = [];
+      // Return a 7-digit Send page receipt unrelated to the 9-digit SessionLog SessionID.
       await context.route('**/SendData.aspx*', async (route) => {
+        popupOrder.push('SendData');
         const res = await route.fetch();
         const body = (await res.text()).replace(
           "document.getElementById('lblMsg').textContent = 'Data send queued';",
-          "document.getElementById('hdnDataCommSessionID').value = '12-30-001'; document.getElementById('lblMsg').textContent = 'Data send queued';",
+          "document.getElementById('hdnDataCommSessionID').value = '7001234'; document.getElementById('lblMsg').textContent = 'Data send queued';",
         );
         await route.fulfill({ response: res, body });
       });
 
+      portal.state.onSessionLogLoad = (hit, state) => {
+        popupOrder.push(`SessionLog:${hit}`);
+        if (hit === 1) {
+          // Foreign successful Send Data row completing during SendData preparation enters the baseline.
+          state.sessionLog = [
+            ...state.sessionLog,
+            {
+              date: '12/30/2026',
+              time: '01:00:30',
+              session: '900000010',
+              event: 'Send Data',
+              status: 'Succeeded',
+              log: 'Foreign send finished during preparation',
+            },
+          ];
+        } else if (hit === 2) {
+          // Foreign event row must be ignored.
+          state.sessionLog = [
+            ...state.sessionLog,
+            {
+              date: '12/30/2026',
+              time: '01:01:00',
+              session: '900000050',
+              event: 'Receive Transactions',
+              status: 'Succeeded',
+              log: 'Transactions received',
+            },
+          ];
+        } else if (hit === 3 || hit === 4) {
+          // Hit 4 repeats the same Running text to verify duplicate callbacks are suppressed.
+          if (hit === 3) {
+            state.sessionLog = [
+              ...state.sessionLog,
+              {
+                date: '12/30/2026',
+                time: '01:01:10',
+                session: '900000099',
+                event: 'Send Data',
+                status: 'Running',
+                log: 'Sending Data: 1-2-3\r\nDialing...',
+              },
+            ];
+          }
+        } else if (hit === 5) {
+          state.sessionLog = state.sessionLog.map((entry) =>
+            entry.session === '900000099'
+              ? {
+                  ...entry,
+                  status: 'Running',
+                  log: 'Sending Data: 1-2-3\r\nDialing...\r\nSending entries...',
+                }
+              : entry,
+          );
+        } else if (hit >= 6) {
+          state.sessionLog = state.sessionLog.map((entry) =>
+            entry.session === '900000099'
+              ? {
+                  ...entry,
+                  status: 'Succeeded',
+                  log: 'Sending Data: 1-2-3\r\nDialing...\r\nSending entries...\r\nCOM done: 12/30/2026\nSession Complete: Success(1234567890123456789,)',
+                }
+              : entry,
+          );
+        }
+      };
+
+      const receipts: string[] = [];
       const seenIds: string[] = [];
+      const seenLogs: string[] = [];
+      const statusEvents: Array<{
+        event: string;
+        sessionLogId: string;
+        status: string;
+        rows: number;
+        elapsedS: string;
+      }> = [];
       let dispatched = false;
       const now = Date.now();
-      await assert.rejects(
-        () =>
-          transmitAndSettle(session, '10001', 'delta', {
-            deadlineAt: now + 10_000,
-            settleDeadlineAt: now + 20_000,
-            signal: new AbortController().signal,
-            onDispatch: () => {
-              dispatched = true;
-            },
-            onSessionId: (id) => {
-              seenIds.push(id);
-            },
-          }),
-        (err: unknown) =>
-          err instanceof DkCloudTransportError && err.details?.reason === 'stale_session_id',
-      );
+      await transmitAndSettle(session, '10001', 'delta', {
+        deadlineAt: now + 10_000,
+        settleDeadlineAt: now + 25_000,
+        signal: new AbortController().signal,
+        onDispatch: () => {
+          dispatched = true;
+        },
+        onSendAccepted: (id) => {
+          receipts.push(id);
+        },
+        onSessionId: (id) => {
+          seenIds.push(id);
+        },
+        onSessionLog: (text) => {
+          seenLogs.push(text);
+        },
+        onSessionLogStatus: (event, info) => {
+          statusEvents.push({ event, ...info });
+        },
+      });
       assert.equal(dispatched, true);
-      assert.deepEqual(seenIds, []);
-      assert.equal(portal.state.sessionLogHits, 1);
+      assert.equal(popupOrder[0], 'SendData');
+      assert.equal(popupOrder[1], 'SessionLog:1');
+      assert.deepEqual(receipts, ['7001234']);
+      assert.deepEqual(seenIds, ['900000099']);
+      assert.equal(seenLogs.length, 3);
+      assert.equal(seenLogs[0], 'Sending Data: 1-2-3\nDialing...');
+      assert.equal(seenLogs[1], 'Sending Data: 1-2-3\nDialing...\nSending entries...');
+      assert.match(seenLogs[2] ?? '', /Session Complete: Success/);
+      assert.equal(statusEvents.length, 2);
+      assert.equal(statusEvents[0]?.event, 'appeared');
+      assert.equal(statusEvents[0]?.sessionLogId, '900000099');
+      assert.equal(statusEvents[0]?.status, 'running');
+      assert.equal(statusEvents[0]?.rows, 1);
+      assert.match(statusEvents[0]?.elapsedS ?? '', /^\d+\.\d$/);
+      assert.equal(statusEvents[1]?.event, 'status_change');
+      assert.equal(statusEvents[1]?.sessionLogId, '900000099');
+      assert.equal(statusEvents[1]?.status, 'succeeded');
+      assert.equal(statusEvents[1]?.rows, 1);
+      assert.match(statusEvents[1]?.elapsedS ?? '', /^\d+\.\d$/);
 
-      // Multi-page SessionLog: two new session IDs split across pages must fail closed.
+      // Multi-page SessionLog: two new matching session IDs split across pages must fail closed.
       await context.unroute('**/SendData.aspx*');
       portal.state.onSessionLogLoad = undefined;
       await context.route('**/SessionLog.aspx*', async (route) => {
@@ -1053,7 +1414,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           date: '12/30/2026',
           time: '01:00:00',
-          session: '12-30-001',
+          session: '900000001',
           event: 'Send Data',
           status: 'Succeeded',
           log: '100% complete',
@@ -1061,7 +1422,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           date: '12/30/2026',
           time: '01:01:00',
-          session: '12-30-NEW1',
+          session: '900000101',
           event: 'Send Data',
           status: 'Succeeded',
           log: '100% complete',
@@ -1069,7 +1430,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           date: '12/30/2026',
           time: '01:02:00',
-          session: '12-30-NEW2',
+          session: '900000102',
           event: 'Send Data',
           status: 'Succeeded',
           log: '100% complete',
@@ -1078,57 +1439,17 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       await assert.rejects(
         () =>
           waitForIdle(session, '10001', {
-            baselineSessionIds: ['12-30-001'],
+            baselineSessionIds: ['900000001'],
+            expectedSendEvent: 'Send Data',
             pollIntervalMs: 1,
             timeoutMs: 5_000,
           }),
         (err: unknown) =>
           err instanceof DkCloudTransportError && err.details?.reason === 'ambiguous_session_log',
       );
-
-      // Multi-page baseline: receipt matching a baseline ID that only lives on page 2 is rejected as stale.
-      portal.state.sessionLog = [
-        {
-          date: '12/30/2026',
-          time: '01:00:00',
-          session: '12-30-001',
-          event: 'Send Data',
-          status: 'Succeeded',
-          log: '100% complete',
-        },
-        {
-          date: '12/30/2026',
-          time: '01:00:30',
-          session: '12-30-P2',
-          event: 'Send Data',
-          status: 'Succeeded',
-          log: '100% complete',
-        },
-      ];
-      await context.route('**/SendData.aspx*', async (route) => {
-        const res = await route.fetch();
-        const body = (await res.text()).replace(
-          "document.getElementById('lblMsg').textContent = 'Data send queued';",
-          "document.getElementById('hdnDataCommSessionID').value = '12-30-P2'; document.getElementById('lblMsg').textContent = 'Data send queued';",
-        );
-        await route.fulfill({ response: res, body });
-      });
-      await assert.rejects(
-        () =>
-          transmitAndSettle(session, '10001', 'delta', {
-            deadlineAt: Date.now() + 10_000,
-            settleDeadlineAt: Date.now() + 20_000,
-            signal: new AbortController().signal,
-            onDispatch: () => {},
-            onSessionId: () => {
-              assert.fail('onSessionId must not be called for a page-2 baseline session ID');
-            },
-          }),
-        (err: unknown) =>
-          err instanceof DkCloudTransportError && err.details?.reason === 'stale_session_id',
-      );
     } finally {
       portal.state.nextDataCommSessionId = prevNextSessionId;
+      portal.state.onSessionLogLoad = undefined;
       await context.unroute('**/SessionLog.aspx*');
       await context.unroute('**/SendData.aspx*');
       await session.close();
@@ -1228,7 +1549,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       });
       assert.equal(dispatched, 1);
       assert.equal(portal.state.sendOkClicked, true);
-      assert.ok(res.dataCommSessionId !== '' || res.message !== '');
+      assert.ok(res.receiptId !== '' || res.message !== '');
     } finally {
       await session.close();
     }
@@ -1766,10 +2087,10 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         portal.state.sendGridRows = undefined;
       }
 
-      // Unchanged #hdnDataCommSessionID with #lblMsg returns empty dataCommSessionId (W-15).
+      // Unchanged #hdnDataCommSessionID with #lblMsg returns empty receiptId (W-15).
       const unchangedRes = await sendData(session, '10001', { sendAll: true });
       assert.equal(unchangedRes.sendAll, true);
-      assert.equal(unchangedRes.dataCommSessionId, '');
+      assert.equal(unchangedRes.receiptId, '');
       assert.match(unchangedRes.message, /Data send queued/);
       assert.equal(portal.state.sendOkClicked, true);
 
@@ -1783,7 +2104,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         await route.fulfill({ response: res, body });
       });
       const changedRes = await sendData(session, '10001', { sendAll: false });
-      assert.equal(changedRes.dataCommSessionId, '12-30-900');
+      assert.equal(changedRes.receiptId, '12-30-900');
       await context.unroute('**/SendData.aspx*');
 
       // Missing receipt after click throws while keeping dispatched === true (W-14, W-15).
@@ -1817,7 +2138,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     }
   });
 
-  test('transmitAndSettle reports session ID from SendData receipt and settles on Succeeded', async () => {
+  test('transmitAndSettle reports matched SessionLog ID instead of SendData receipt and settles on Succeeded', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     const context = session.getContext();
     try {
@@ -1825,7 +2146,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           date: '12/30/2026',
           time: '01:00:00',
-          session: '12-30-001',
+          session: '900000001',
           event: 'Send Data',
           status: 'Succeeded',
           log: '100% complete',
@@ -1839,7 +2160,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             {
               date: '12/30/2026',
               time: '01:01:00',
-              session: '12-30-555',
+              session: '900000555',
               event: 'Send Data',
               status: 'Succeeded',
               log: '100% complete',
@@ -1852,11 +2173,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         const res = await route.fetch();
         const body = (await res.text()).replace(
           "document.getElementById('lblMsg').textContent = 'Data send queued';",
-          "document.getElementById('hdnDataCommSessionID').value = '12-30-555'; document.getElementById('lblMsg').textContent = 'Data send queued';",
+          "document.getElementById('hdnDataCommSessionID').value = '7000555'; document.getElementById('lblMsg').textContent = 'Data send queued';",
         );
         await route.fulfill({ response: res, body });
       });
 
+      const seenReceipts: string[] = [];
       const seenIds: string[] = [];
       let dispatched = false;
       const now = Date.now();
@@ -1867,12 +2189,16 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         onDispatch: () => {
           dispatched = true;
         },
+        onSendAccepted: (receipt) => {
+          seenReceipts.push(receipt);
+        },
         onSessionId: (id) => {
           seenIds.push(id);
         },
       });
       assert.equal(dispatched, true);
-      assert.deepEqual(seenIds, ['12-30-555']);
+      assert.deepEqual(seenReceipts, ['7000555']);
+      assert.deepEqual(seenIds, ['900000555']);
     } finally {
       portal.state.onSessionLogLoad = undefined;
       await context.unroute('**/SendData.aspx*');
@@ -5307,7 +5633,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       });
       assert.equal(delayedClearCheck, true);
       assert.equal(hh6Portal.state.sendOkClicked, true);
-      assert.equal(res.dataCommSessionId, '12-30-600');
+      assert.equal(res.receiptId, '12-30-600');
     } finally {
       ctx.newPage = originalNewPage;
       await ctx.unroute('**/SendData.aspx*');

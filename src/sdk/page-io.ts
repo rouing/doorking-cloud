@@ -18,7 +18,7 @@ import {
   type Page,
   type Response,
 } from 'playwright-core';
-import { DkCloudTimeoutError, DkCloudTransportError } from './errors.ts';
+import { DkCloudError, DkCloudTimeoutError, DkCloudTransportError } from './errors.ts';
 
 /** Explicit deadline or per-call timeout budget required by every bounded page operation. */
 export type PageBudget =
@@ -261,15 +261,26 @@ export async function pageEvaluate<R, Arg, FnArg = Arg>(
 }
 
 /** Navigates `page` to `url` under a required {@link PageBudget}. */
-export function pageGoto(
+export async function pageGoto(
   page: Page,
   url: string,
   options: Omit<NonNullable<Parameters<Page['goto']>[1]>, 'timeout'> | undefined,
   budget: PageBudget,
 ): Promise<Response | null> {
-  return runBoundedPageOp(page, budget, (timeoutMs) =>
-    page.goto(url, { ...options, timeout: timeoutMs }),
-  );
+  try {
+    return await runBoundedPageOp(page, budget, (timeoutMs) =>
+      page.goto(url, { ...options, timeout: timeoutMs }),
+    );
+  } catch (err) {
+    if (err instanceof DkCloudError) {
+      throw err;
+    }
+    throw new DkCloudTransportError(
+      `Navigation failed during ${budget.action}.`,
+      { action: budget.action, url: safeUrlPath(url) },
+      err,
+    );
+  }
 }
 
 /** Waits for `selector` on `page` under a required {@link PageBudget}. */

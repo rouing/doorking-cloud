@@ -511,7 +511,22 @@ export interface TransmitExecutionOptions {
   settleDeadlineAt: number;
   signal: AbortSignal;
   onDispatch: () => void;
-  onSessionId: (dataCommSessionId: string) => void;
+  /** Called once SendData.aspx confirms acceptance with the Send page receipt (not a SessionLog ID). */
+  onSendAccepted?: (receiptId: string) => void;
+  /** Called once the matching SessionLog `SessionID` (absent from baseline) is pinned. */
+  onSessionId: (sessionLogId: string) => void;
+  /** Called whenever the matched SessionLog row text changes (while running or terminal). */
+  onSessionLog?: (logText: string) => void;
+  /** Called with numeric metadata and classified status when the row first appears or changes status. */
+  onSessionLogStatus?: (
+    event: 'appeared' | 'status_change',
+    info: {
+      sessionLogId: string;
+      status: 'running' | 'succeeded' | 'failed';
+      rows: number;
+      elapsedS: string;
+    },
+  ) => void;
 }
 
 /** Single entry from DataComm History. */
@@ -562,7 +577,8 @@ export interface SendDataResult {
   entrySystemIds: string[];
   sendAll: boolean;
   message: string;
-  dataCommSessionId: string;
+  /** Send page receipt (`#hdnDataCommSessionID`). Distinct from `SessionLog.aspx` `SessionID`. */
+  receiptId: string;
 }
 
 /** Result returned after initiating Receive Transactions. */
@@ -794,7 +810,12 @@ export interface SidecarOperationState {
     currentStep?: string;
   };
   appliedSteps: AppliedStepRecord[];
+  /** Matched `SessionLog.aspx` `SessionID` once pinned (never the Send page receipt). */
   dataCommSessionId: string | null;
+  /** Send page `#hdnDataCommSessionID` receipt proving DoorKing accepted the send. */
+  sendReceiptId: string | null;
+  /** Bounded text of the matched `SessionLog.aspx` row while running or once settled. */
+  sessionLog: string | null;
   sendTriggered: boolean;
   activeSendSlots: string[];
   terminalStatus: 'completed' | 'failed' | 'cancelled' | null;

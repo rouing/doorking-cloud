@@ -221,7 +221,7 @@ function createInitialState(): MockPortalState {
       {
         date: '12/30/2026',
         time: '01:00:00',
-        session: '12-30-001',
+        session: '900000001',
         event: 'Send Data',
         status: 'Succeeded',
         log: '100% complete',
@@ -232,7 +232,7 @@ function createInitialState(): MockPortalState {
     failRememberSelections: false,
     failSendCommit: false,
     sendOkClicked: false,
-    nextDataCommSessionId: '12-30-002',
+    nextDataCommSessionId: '7000002',
     exportMode: 'csv',
     sysMsgMode: 'Single Line',
     singleLineMessage: 'WELCOME TO TEST GATE',

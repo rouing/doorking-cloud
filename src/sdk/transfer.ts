@@ -67,6 +67,7 @@ import { getEntrySystems, getStatistics, verifyGateBinding } from './entry-syste
 import {
   DkCloudBusyError,
   DkCloudConflictError,
+  DkCloudError,
   DkCloudIncompleteReadError,
   DkCloudOperationError,
   DkCloudSessionExpiredError,
@@ -155,46 +156,21 @@ export function normalizeDirectoryCodeKey(raw: string): string {
 const TERMINAL_ERROR_PATTERN =
   /\b(fail|failed|failure|error|errors|abort|aborted|cancel|canceled|cancelled|timeout|timed out)\b/i;
 const RECEIVE_SYSTEM_KEY_COLUMN = 'EntrySystemID';
-
-function isAsciiDigit(ch: string | undefined): boolean {
-  return ch !== undefined && ch >= '0' && ch <= '9';
-}
-
-/** Matches `/(?<![\d.])\d{1,2}(?:\.\d+)?%/` in linear time without triggering ReDoS lint. */
-function hasIncompletePercent(log: string): boolean {
-  for (let i = 0; i < log.length; i++) {
-    const prev = log[i - 1];
-    if (prev === '.' || isAsciiDigit(prev) || !isAsciiDigit(log[i])) {
-      continue;
-    }
-    let j = i + 1;
-    if (isAsciiDigit(log[j])) {
-      j += 1;
-    }
-    if (log[j] === '.' && isAsciiDigit(log[j + 1])) {
-      j += 2;
-      while (isAsciiDigit(log[j])) {
-        j += 1;
-      }
-    }
-    if (log[j] === '%') {
-      return true;
-    }
-  }
-  return false;
-}
+const MAX_SESSION_LOG_CHARS = 16_384;
+const MAX_SESSION_LOG_LAST_LINE_CHARS = 300;
 
 /**
  * Classifies a `SessionLog` entry as `'running' | 'succeeded' | 'failed'`.
- * Evaluates failure wording in `status` first, then exact `'Succeeded'` with no
- * log percentage under 100; everything else stays `'running'`.
+ * Evaluates failure wording in `status` first, then exact `'Succeeded'` (final even
+ * when older growing-log lines contain an incomplete percentage); everything else
+ * stays `'running'`.
  */
 export function classifySessionLogEntry(entry: SessionLogEntry): SessionLogStatus {
   const status = entry.status.trim();
   if (TERMINAL_ERROR_PATTERN.test(status)) {
     return 'failed';
   }
-  if (status === 'Succeeded' && !hasIncompletePercent(entry.log)) {
+  if (status === 'Succeeded') {
     return 'succeeded';
   }
   return 'running';
@@ -717,17 +693,103 @@ function readSingleDataKey(dataKey: unknown[]): string {
   return String(keyVal);
 }
 
-function assertReceiptNotInBaseline(
-  entrySystemId: string,
-  sessionId: string,
-  baselineSet: ReadonlySet<string> | undefined,
-): void {
-  if (baselineSet !== undefined && baselineSet.has(sessionId)) {
-    throw new DkCloudTransportError(
-      `SendData.aspx returned stale session ID "${sessionId}" that was already present in the SessionLog baseline.`,
-      { entrySystemId, sessionId, reason: 'stale_session_id' },
+function boundSessionLogText(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (normalized.length <= MAX_SESSION_LOG_CHARS) {
+    return normalized;
+  }
+  const cutStart = normalized.length - MAX_SESSION_LOG_CHARS;
+  if (normalized[cutStart - 1] === '\n') {
+    return normalized.slice(cutStart);
+  }
+  const nextNewline = normalized.indexOf('\n', cutStart);
+  return nextNewline >= 0 && nextNewline < normalized.length - 1
+    ? normalized.slice(nextNewline + 1)
+    : normalized.slice(cutStart);
+}
+
+function withSessionLogMatched(err: unknown, matched: boolean): unknown {
+  if (!(err instanceof DkCloudError) || err.details?.sessionLogMatched !== undefined) {
+    return err;
+  }
+  const details = { ...err.details, sessionLogMatched: matched };
+  if (err instanceof DkCloudSessionExpiredError) {
+    return new DkCloudSessionExpiredError(err.message, details, err.cause ?? err);
+  }
+  if (err instanceof DkCloudIncompleteReadError) {
+    return new DkCloudIncompleteReadError(err.message, details, err.cause ?? err);
+  }
+  if (err instanceof DkCloudBusyError) {
+    return new DkCloudBusyError(err.message, details, err.cause ?? err);
+  }
+  return new DkCloudError(err.message, {
+    code: err.code,
+    statusCode: err.statusCode,
+    details,
+    cause: err.cause ?? err,
+  });
+}
+
+async function assertSendDataSelection(
+  popup: Page,
+  sendGridRowKey: SendGridRowKey,
+  expectedIds: readonly string[],
+  timeoutMs: number,
+  deadlineAt: number | undefined,
+): Promise<void> {
+  // Read back the entire grid so retained selections for any other gate abort before #btnOK.
+  let tickedIds: string[];
+  if (sendGridRowKey.kind === 'column') {
+    const rows = await readWebDataGrid(popup, 'grdSendData', {
+      columns: [sendGridRowKey.name, 'SendNow'],
+      allPages: true,
+      timeoutMs,
+      deadlineAt,
+    });
+    tickedIds = rows
+      .filter((row) => cellBoolean(row.SendNow, 'grdSendData', 'SendNow'))
+      .map((row) => cellString(row[sendGridRowKey.name]))
+      .sort();
+  } else {
+    const rows = await readWebDataGrid(popup, 'grdSendData', {
+      columns: ['SendNow'],
+      includeDataKey: true,
+      allPages: true,
+      timeoutMs,
+      deadlineAt,
+    });
+    tickedIds = rows
+      .map(({ cells, dataKey }) => ({
+        id: readSingleDataKey(dataKey),
+        sendNow: cellBoolean(cells.SendNow, 'grdSendData', 'SendNow'),
+      }))
+      .filter((row) => row.sendNow)
+      .map((row) => row.id)
+      .sort();
+  }
+  if (
+    tickedIds.length !== expectedIds.length ||
+    tickedIds.some((id, idx) => id !== expectedIds[idx])
+  ) {
+    throw new DkCloudOperationError(
+      'BINDING_MISMATCH',
+      'SendData.aspx selected gates do not match the requested target exactly.',
+      { reason: 'selection_mismatch' },
     );
   }
+}
+
+function lastSessionLogLine(raw: string, fallback: string): string {
+  const lines = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  const line = lines.at(-1) ?? fallback.trim();
+  return line.length > MAX_SESSION_LOG_LAST_LINE_CHARS
+    ? line.slice(0, MAX_SESSION_LOG_LAST_LINE_CHARS)
+    : line;
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -1028,7 +1090,11 @@ export async function precheckSendDataPage(
 export async function sendData(
   session: DoorKingSession,
   entrySystemIds: string | string[],
-  options: SendDataOptions & WriteDispatchOptions = {},
+  options: SendDataOptions &
+    WriteDispatchOptions & {
+      /** Runs after selection readback and before `#btnOK`, e.g. to snapshot SessionLog baseline. */
+      beforeDispatch?: () => Promise<void>;
+    } = {},
 ): Promise<SendDataResult> {
   const sendAll = Boolean(options.sendAll);
   const sendGridRowKey = assertSendGridContract(session.contract);
@@ -1074,44 +1140,31 @@ export async function sendData(
         });
       }
 
-      // Read back the entire grid so retained selections for any other gate abort before #btnOK.
-      let tickedIds: string[];
-      if (sendGridRowKey.kind === 'column') {
-        const rows = await readWebDataGrid(popup, 'grdSendData', {
-          columns: [sendGridRowKey.name, 'SendNow'],
-          allPages: true,
-          timeoutMs: session.timeoutMs,
-          deadlineAt: options.deadlineAt,
-        });
-        tickedIds = rows
-          .filter((row) => cellBoolean(row.SendNow, 'grdSendData', 'SendNow'))
-          .map((row) => cellString(row[sendGridRowKey.name]))
-          .sort();
-      } else {
-        const rows = await readWebDataGrid(popup, 'grdSendData', {
-          columns: ['SendNow'],
-          includeDataKey: true,
-          allPages: true,
-          timeoutMs: session.timeoutMs,
-          deadlineAt: options.deadlineAt,
-        });
-        tickedIds = rows
-          .map(({ cells, dataKey }) => ({
-            id: readSingleDataKey(dataKey),
-            sendNow: cellBoolean(cells.SendNow, 'grdSendData', 'SendNow'),
-          }))
-          .filter((row) => row.sendNow)
-          .map((row) => row.id)
-          .sort();
-      }
-      if (
-        tickedIds.length !== expectedIds.length ||
-        tickedIds.some((id, idx) => id !== expectedIds[idx])
-      ) {
-        throw new DkCloudOperationError(
-          'BINDING_MISMATCH',
-          'SendData.aspx selected gates do not match the requested target exactly.',
-          { reason: 'selection_mismatch' },
+      await assertSendDataSelection(
+        popup,
+        sendGridRowKey,
+        expectedIds,
+        session.timeoutMs,
+        options.deadlineAt,
+      );
+
+      if (options.beforeDispatch !== undefined) {
+        if (options.signal?.aborted) {
+          throw new DkCloudBusyError('Sidecar is shutting down.');
+        }
+        assertWithinDeadline(options.deadlineAt, 'sendData:beforeDispatch');
+        // Second popup read runs immediately before #btnOK; re-check selection afterward in case it disturbed Send page state.
+        await options.beforeDispatch();
+        if (options.signal?.aborted) {
+          throw new DkCloudBusyError('Sidecar is shutting down.');
+        }
+        assertWithinDeadline(options.deadlineAt, 'sendData:beforeDispatch');
+        await assertSendDataSelection(
+          popup,
+          sendGridRowKey,
+          expectedIds,
+          session.timeoutMs,
+          options.deadlineAt,
         );
       }
 
@@ -1184,14 +1237,15 @@ export async function sendData(
       }
 
       // An unchanged #hdnDataCommSessionID is NOT treated as a receipt for this send.
-      const dataCommSessionId =
+      // This receipt only proves DoorKing accepted the send; it is never a SessionLog SessionID.
+      const receiptId =
         receipt.hasSessionId && receipt.sessionId !== '' && receipt.sessionId !== preClickSessionId
           ? receipt.sessionId
           : '';
 
-      if (dataCommSessionId === '' && receipt.message === '') {
+      if (receiptId === '' && receipt.message === '') {
         throw new DkCloudTransportError(
-          'SendData.aspx produced neither a confirmation message nor a new session ID.',
+          'SendData.aspx produced neither a confirmation message nor a new receipt ID.',
           { reason: 'missing_send_receipt' },
         );
       }
@@ -1200,7 +1254,7 @@ export async function sendData(
         entrySystemIds: ids,
         sendAll,
         message: receipt.message,
-        dataCommSessionId,
+        receiptId,
       };
     },
     { timeoutMs: session.timeoutMs, deadlineAt: options.deadlineAt },
@@ -1284,43 +1338,30 @@ export async function receiveTransactions(
   );
 }
 
-async function pollForIdle(
+type PollForIdleOptions = WaitForIdleOptions & {
+  /** Known `SessionLog.aspx` `SessionID` (never the Send page receipt). */
+  sessionLogId?: string;
+  baselineSessionIds?: readonly string[];
+  expectedSendEvent?: string;
+  deadlineAt?: number;
+  dispatchedAt?: number;
+  onMatchedSessionId?: (sessionLogId: string) => void;
+  onSessionLog?: (logText: string) => void;
+  onSessionLogStatus?: TransmitExecutionOptions['onSessionLogStatus'];
+};
+
+async function pollForIdleLoop(
   session: DoorKingSession,
   entrySystemId: string,
-  options: WaitForIdleOptions & {
-    dataCommSessionId?: string;
-    baselineSessionIds?: readonly string[];
-    expectedSendEvent?: string;
-    deadlineAt?: number;
-    onMatchedSessionId?: (sessionId: string) => void;
-  },
+  options: PollForIdleOptions,
+  targetSessionLogId: string | undefined,
+  baselineSet: ReadonlySet<string> | undefined,
+  deadline: number,
+  state: { pinnedSessionLogId: string | undefined },
 ): Promise<SessionLogEntry[]> {
   const pollIntervalMs = options.pollIntervalMs ?? 3000;
-  const deadline =
-    options.deadlineAt !== undefined
-      ? options.timeoutMs !== undefined
-        ? Math.min(Date.now() + options.timeoutMs, options.deadlineAt)
-        : options.deadlineAt
-      : Date.now() + (options.timeoutMs ?? 120_000);
-
-  const targetSessionId = options.dataCommSessionId?.trim() || undefined;
-  const baselineSet =
-    options.baselineSessionIds !== undefined
-      ? new Set(options.baselineSessionIds.map((id) => id.trim()).filter((id) => id !== ''))
-      : undefined;
-
-  if (targetSessionId === undefined && baselineSet === undefined) {
-    throw new DkCloudTransportError(
-      `Cannot correlate SessionLog rows for entry system ${entrySystemId} without a session ID or baseline session IDs.`,
-      { entrySystemId, reason: 'missing_session_correlation' },
-    );
-  }
-  if (targetSessionId !== undefined) {
-    assertReceiptNotInBaseline(entrySystemId, targetSessionId, baselineSet);
-  }
-
-  // Immutable once chosen from the receipt or the first single new ID absent from baseline.
-  let pinnedSessionId: string | undefined = targetSessionId;
+  let lastReportedLog: string | null = null;
+  let lastLoggedStatus: SessionLogStatus | null = null;
 
   while (true) {
     if (options.signal?.aborted) {
@@ -1330,7 +1371,11 @@ async function pollForIdle(
     if (remainingBeforePoll <= 0) {
       throw new DkCloudTimeoutError(
         `Timed out waiting for entry system ${entrySystemId} to reach a terminal SessionLog state.`,
-        { entrySystemId, deadlineAt: deadline },
+        {
+          entrySystemId,
+          deadlineAt: deadline,
+          sessionLogMatched: state.pinnedSessionLogId !== undefined,
+        },
       );
     }
 
@@ -1347,6 +1392,7 @@ async function pollForIdle(
       }
       const retryable =
         err instanceof DkCloudTimeoutError ||
+        err instanceof DkCloudTransportError ||
         (err instanceof DkCloudIncompleteReadError && err.details?.reason === 'page_count_changed');
       if (!retryable) {
         throw err;
@@ -1355,7 +1401,11 @@ async function pollForIdle(
       if (remainingAfterError <= 0) {
         throw new DkCloudTimeoutError(
           `Timed out waiting for entry system ${entrySystemId} to reach a terminal SessionLog state.`,
-          { entrySystemId, deadlineAt: deadline },
+          {
+            entrySystemId,
+            deadlineAt: deadline,
+            sessionLogMatched: state.pinnedSessionLogId !== undefined,
+          },
           err,
         );
       }
@@ -1369,7 +1419,7 @@ async function pollForIdle(
         : entries;
 
     const newIds = new Set<string>();
-    if (targetSessionId === undefined && baselineSet !== undefined) {
+    if (targetSessionLogId === undefined && baselineSet !== undefined) {
       for (const entry of matchingEntries) {
         const sid = entry.session.trim();
         if (sid !== '' && !baselineSet.has(sid)) {
@@ -1378,41 +1428,79 @@ async function pollForIdle(
       }
     }
 
-    if (pinnedSessionId === undefined) {
+    if (state.pinnedSessionLogId === undefined) {
       if (newIds.size > 1) {
         throw new DkCloudTransportError(
-          `Multiple new SessionLog session IDs appeared for entry system ${entrySystemId} without a known session ID.`,
-          { entrySystemId, reason: 'ambiguous_session_log' },
+          `Multiple new SessionLog session IDs appeared for entry system ${entrySystemId}; another transfer may have been sent at the same time.`,
+          { entrySystemId, reason: 'ambiguous_session_log', sessionLogMatched: false },
         );
       }
       const [onlyNewId] = newIds;
       if (onlyNewId !== undefined) {
-        pinnedSessionId = onlyNewId;
+        state.pinnedSessionLogId = onlyNewId;
         options.onMatchedSessionId?.(onlyNewId);
       }
-    } else if (targetSessionId === undefined && baselineSet !== undefined) {
+    } else if (targetSessionLogId === undefined && baselineSet !== undefined) {
       for (const sid of newIds) {
-        if (sid !== pinnedSessionId) {
+        if (sid !== state.pinnedSessionLogId) {
           throw new DkCloudTransportError(
-            `Multiple new SessionLog session IDs appeared for entry system ${entrySystemId} ("${pinnedSessionId}" and "${sid}").`,
-            { entrySystemId, reason: 'ambiguous_session_log' },
+            `Multiple new SessionLog session IDs appeared for entry system ${entrySystemId} ("${state.pinnedSessionLogId}" and "${sid}"); another transfer may have been sent at the same time.`,
+            { entrySystemId, reason: 'ambiguous_session_log', sessionLogMatched: true },
           );
         }
       }
     }
 
     const targetRows =
-      pinnedSessionId !== undefined
-        ? matchingEntries.filter((entry) => entry.session.trim() === pinnedSessionId)
+      state.pinnedSessionLogId !== undefined
+        ? matchingEntries.filter((entry) => entry.session.trim() === state.pinnedSessionLogId)
         : [];
 
     if (targetRows.length > 0) {
+      const logText = boundSessionLogText(
+        targetRows
+          .map((row) => row.log)
+          .filter((text) => text !== '')
+          .join('\n'),
+      );
+      if (logText !== '' && logText !== lastReportedLog) {
+        lastReportedLog = logText;
+        options.onSessionLog?.(logText);
+      }
       const states = targetRows.map((row) => classifySessionLogEntry(row));
-      if (!states.includes('running')) {
-        if (states.includes('failed')) {
+      const aggregateStatus: SessionLogStatus = states.includes('running')
+        ? 'running'
+        : states.includes('failed')
+          ? 'failed'
+          : 'succeeded';
+      if (
+        options.dispatchedAt !== undefined &&
+        state.pinnedSessionLogId !== undefined &&
+        (lastLoggedStatus === null || aggregateStatus !== lastLoggedStatus)
+      ) {
+        const event = lastLoggedStatus === null ? 'appeared' : 'status_change';
+        const elapsedS = ((Date.now() - options.dispatchedAt) / 1000).toFixed(1);
+        lastLoggedStatus = aggregateStatus;
+        options.onSessionLogStatus?.(event, {
+          sessionLogId: state.pinnedSessionLogId,
+          status: aggregateStatus,
+          rows: targetRows.length,
+          elapsedS,
+        });
+      }
+      if (aggregateStatus !== 'running') {
+        if (aggregateStatus === 'failed') {
+          const failedRow = targetRows.find((_, i) => states[i] === 'failed') ?? targetRows[0];
+          const lastLine = lastSessionLogLine(failedRow?.log ?? '', failedRow?.status ?? 'Failed');
           throw new DkCloudTransportError(
-            `Entry system ${entrySystemId} transfer ended with a terminal failure.`,
-            { entrySystemId, reason: 'session_log_failed' },
+            `Entry system ${entrySystemId} transfer ended with a terminal failure: ${lastLine}`,
+            {
+              entrySystemId,
+              reason: 'session_log_failed',
+              sessionLogId: state.pinnedSessionLogId,
+              sessionLogLastLine: lastLine,
+              sessionLogMatched: true,
+            },
           );
         }
         return entries;
@@ -1423,29 +1511,82 @@ async function pollForIdle(
     if (remainingMs <= 0) {
       throw new DkCloudTimeoutError(
         `Timed out waiting for entry system ${entrySystemId} to reach a terminal SessionLog state.`,
-        { entrySystemId, deadlineAt: deadline },
+        {
+          entrySystemId,
+          deadlineAt: deadline,
+          sessionLogMatched: state.pinnedSessionLogId !== undefined,
+        },
       );
     }
     await sleepAbortable(Math.min(pollIntervalMs, remainingMs), options.signal);
   }
 }
 
+async function pollForIdle(
+  session: DoorKingSession,
+  entrySystemId: string,
+  options: PollForIdleOptions,
+): Promise<SessionLogEntry[]> {
+  const deadline =
+    options.deadlineAt !== undefined
+      ? options.timeoutMs !== undefined
+        ? Math.min(Date.now() + options.timeoutMs, options.deadlineAt)
+        : options.deadlineAt
+      : Date.now() + (options.timeoutMs ?? 120_000);
+
+  const targetSessionLogId = options.sessionLogId?.trim() || undefined;
+  const baselineSet =
+    options.baselineSessionIds !== undefined
+      ? new Set(options.baselineSessionIds.map((id) => id.trim()).filter((id) => id !== ''))
+      : undefined;
+
+  if (targetSessionLogId === undefined && baselineSet === undefined) {
+    throw new DkCloudTransportError(
+      `Cannot correlate SessionLog rows for entry system ${entrySystemId} without a SessionLog ID or baseline session IDs.`,
+      { entrySystemId, reason: 'missing_session_correlation' },
+    );
+  }
+
+  // Immutable once pinned to the single new SessionLog SessionID absent from baseline.
+  const state: { pinnedSessionLogId: string | undefined } = {
+    pinnedSessionLogId: targetSessionLogId,
+  };
+  try {
+    return await pollForIdleLoop(
+      session,
+      entrySystemId,
+      options,
+      targetSessionLogId,
+      baselineSet,
+      deadline,
+      state,
+    );
+  } catch (err) {
+    throw withSessionLogMatched(err, state.pinnedSessionLogId !== undefined);
+  }
+}
+
 /**
  * Polls `SessionLog.aspx` until the targeted transfer reaches a terminal state.
  *
- * Matches strictly by `dataCommSessionId`, or by exactly one session ID absent from
- * `baselineSessionIds`. Throws immediately when neither is supplied or when multiple
- * new session IDs appear. Checks the deadline before each poll and caps each read at
- * the remaining time without discarding a truthful result from a poll started in time.
+ * Matches by `sessionLogId` (a known `SessionLog.aspx` `SessionID`, never the Send
+ * page receipt), or by the single new `SessionID` absent from `baselineSessionIds`
+ * (optionally filtered to `expectedSendEvent`). Once matched, pins that ID and reports
+ * updates via `onMatchedSessionId` and `onSessionLog`. Throws immediately when neither
+ * correlation input is supplied or when multiple new matching IDs appear. Retries
+ * timeouts, transient transport/navigation errors, and `page_count_changed` until
+ * `deadlineAt`, preserving `sessionLogMatched` on the final error.
  */
 export async function waitForIdle(
   session: DoorKingSession,
   entrySystemId: string,
   options: WaitForIdleOptions & {
-    dataCommSessionId?: string;
+    sessionLogId?: string;
     baselineSessionIds?: readonly string[];
     expectedSendEvent?: string;
     deadlineAt?: number;
+    onMatchedSessionId?: (sessionLogId: string) => void;
+    onSessionLog?: (logText: string) => void;
   } = {},
 ): Promise<SessionLogEntry[]> {
   return pollForIdle(session, entrySystemId, options);
@@ -1453,7 +1594,7 @@ export async function waitForIdle(
 
 /**
  * Triggers a staged `'delta'` or `'full'` transfer for `entrySystemId`, reports
- * dispatch/receipt callbacks, and polls `SessionLog.aspx` until that session settles.
+ * dispatch/receipt/log callbacks, and polls `SessionLog.aspx` until that session settles.
  */
 export async function transmitAndSettle(
   session: DoorKingSession,
@@ -1465,41 +1606,42 @@ export async function transmitAndSettle(
   if (options.signal.aborted) {
     throw new DkCloudBusyError('Sidecar is shutting down.');
   }
-  assertWithinDeadline(options.deadlineAt, 'transmitAndSettle:baseline');
-  const baselineEntries = await getSessionLog(session, entrySystemId, {
-    allPages: true,
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options.deadlineAt,
-  });
-  const baselineSessionIds = [
-    ...new Set(baselineEntries.map((entry) => entry.session.trim()).filter((id) => id !== '')),
-  ];
-  const baselineSet = new Set(baselineSessionIds);
 
-  if (options.signal.aborted) {
-    throw new DkCloudBusyError('Sidecar is shutting down.');
-  }
+  let baselineSessionIds: string[] = [];
+  let dispatchedAt: number | undefined;
   const sendResult = await sendData(session, entrySystemId, {
     sendAll: mode === 'full',
     deadlineAt: options.deadlineAt,
     settleDeadlineAt: options.settleDeadlineAt,
     signal: options.signal,
-    onDispatch: options.onDispatch,
+    beforeDispatch: async () => {
+      const baselineEntries = await getSessionLog(session, entrySystemId, {
+        allPages: true,
+        timeoutMs: session.timeoutMs,
+        deadlineAt: options.deadlineAt,
+      });
+      baselineSessionIds = [
+        ...new Set(baselineEntries.map((entry) => entry.session.trim()).filter((id) => id !== '')),
+      ];
+    },
+    onDispatch: () => {
+      dispatchedAt = Date.now();
+      options.onDispatch();
+    },
   });
 
-  const receiptSessionId = sendResult.dataCommSessionId.trim();
-  if (receiptSessionId !== '') {
-    assertReceiptNotInBaseline(entrySystemId, receiptSessionId, baselineSet);
-    options.onSessionId(receiptSessionId);
-  }
+  // The Send page receipt only proves acceptance; never compare it with SessionLog SessionID.
+  options.onSendAccepted?.(sendResult.receiptId.trim());
 
   await pollForIdle(session, entrySystemId, {
-    dataCommSessionId: receiptSessionId || undefined,
     baselineSessionIds,
     expectedSendEvent,
     deadlineAt: options.settleDeadlineAt,
+    dispatchedAt,
     signal: options.signal,
-    onMatchedSessionId: receiptSessionId === '' ? options.onSessionId : undefined,
+    onMatchedSessionId: options.onSessionId,
+    onSessionLog: options.onSessionLog,
+    onSessionLogStatus: options.onSessionLogStatus,
   });
 }
 

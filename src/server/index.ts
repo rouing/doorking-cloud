@@ -64,6 +64,9 @@ async function main(): Promise<void> {
   const operationManager = new OperationManager<DoorKingSession>({
     leaseProvider: sessionPool,
     backend: defaultOperationBackend,
+    onDiagnostic: (message) => {
+      console.info(message);
+    },
   });
   const app = createSidecarApp({
     token,

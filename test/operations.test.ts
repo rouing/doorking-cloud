@@ -92,6 +92,7 @@ function createHarness(
     ) => Promise<void>;
     now?: () => number;
     retentionMs?: number;
+    onDiagnostic?: (message: string) => void;
     onLeaseRelease?: (id: number, disposition: LeaseDisposition) => void;
   } = {},
 ) {
@@ -177,7 +178,9 @@ function createHarness(
       events.push(`transmit:before-trigger:${mode}`);
       opts.onDispatch();
       events.push('transmit:triggered');
-      opts.onSessionId('DC-42');
+      opts.onSendAccepted?.('7000042');
+      opts.onSessionId('900000042');
+      opts.onSessionLog?.('Sending All Data: 1-2-3\nSession Complete: Success');
     },
     ...options.backendOverrides,
   };
@@ -187,6 +190,7 @@ function createHarness(
     backend,
     now: options.now,
     retentionMs: options.retentionMs,
+    onDiagnostic: options.onDiagnostic,
   });
 
   return { manager, events, activeLeases, releaseCalls };
@@ -328,7 +332,9 @@ describe('OperationManager', () => {
     assert.equal(done.phase, 'transmit_complete');
     assert.equal(done.terminalStatus, 'completed');
     assert.equal(done.sendTriggered, true);
-    assert.equal(done.dataCommSessionId, 'DC-42');
+    assert.equal(done.dataCommSessionId, '900000042');
+    assert.equal(done.sendReceiptId, '7000042');
+    assert.equal(done.sessionLog, 'Sending All Data: 1-2-3\nSession Complete: Success');
     assert.equal(activeLeases.size, 0);
     assert.deepEqual(releaseCalls, [{ id: 1, disposition: 'reuse' }]);
 
@@ -341,6 +347,65 @@ describe('OperationManager', () => {
     const releaseIdx = events.indexOf('lease:release:1:reuse');
     assert.ok(triggerIdx > events.indexOf('transmit:before-trigger:delta'));
     assert.ok(releaseIdx > triggerIdx);
+  });
+
+  it('logs only bounded numeric SessionLog IDs in diagnostics while keeping opaque IDs for correlation', async () => {
+    const diagnostics: string[] = [];
+    const { manager } = createHarness({
+      onDiagnostic: (message) => {
+        diagnostics.push(message);
+      },
+      backendOverrides: {
+        async runTransmit(_s, _id, _mode, opts) {
+          opts.onDispatch();
+          opts.onSessionId('abc\nsecret-token');
+          opts.onSessionLogStatus?.('appeared', {
+            sessionLogId: 'abc\nsecret-token',
+            status: 'running',
+            rows: 1,
+            elapsedS: '1.2',
+          });
+          opts.onSessionLogStatus?.('status_change', {
+            sessionLogId: '900000042',
+            status: 'succeeded',
+            rows: 1,
+            elapsedS: '2.4',
+          });
+        },
+      },
+    });
+    const deadline = Date.now() + 30_000;
+    const settleDeadline = deadline + 900_000;
+    await manager.startPreflight('op-diag', CREDS, BINDING, 15_000, deadline);
+    await manager.waitForIdle();
+    manager.startApply(
+      'op-diag',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      'delta',
+      30_000,
+      settleDeadline,
+    );
+    await manager.waitForIdle();
+    manager.startTransmit(
+      'op-diag',
+      CREDS,
+      BINDING,
+      'delta',
+      deadline,
+      settleDeadline,
+      settleDeadline,
+    );
+    await manager.waitForIdle();
+
+    const done = manager.getOperation('op-diag');
+    assert.equal(done.dataCommSessionId, 'abc\nsecret-token');
+    assert.deepEqual(diagnostics, [
+      'dk-cloud sessionLog event=appeared sessionLogId=non-numeric status=running rows=1 elapsedS=1.2',
+      'dk-cloud sessionLog event=status_change sessionLogId=900000042 status=succeeded rows=1 elapsedS=2.4',
+    ]);
   });
 
   it('W-19: awaits admit before returning, deletes record on busy, and shares concurrent repeats', async () => {
