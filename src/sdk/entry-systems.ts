@@ -13,7 +13,7 @@ import {
 import { DkCloudIncompleteReadError, DkCloudOperationError } from './errors.ts';
 import { assertEntrySystemContract, type PortalContract } from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
-import type { EntrySystem, EntrySystemStats, GateBinding } from './types.ts';
+import type { DiscoverEntrySystem, EntrySystem, EntrySystemStats, GateBinding } from './types.ts';
 
 const ENTRY_SYSTEM_COLUMNS = [
   'ID',
@@ -136,6 +136,52 @@ export async function getStatistics(
   );
 }
 
+/** Reason why an entry system cannot be used according to the portal contract. */
+export type EntrySystemUnusableReason = 'permission' | 'status';
+
+/** Sidecar usability decision computed from the verified portal contract. */
+export interface EntrySystemAccessResult {
+  usable: boolean;
+  unusableReason: EntrySystemUnusableReason | null;
+}
+
+/**
+ * Evaluates whether an entry system's `status` and `permission` match the verified
+ * allowlists in `contract`. Shared by both `discoverEntrySystems` and `verifyGateBinding`.
+ */
+export function evaluateEntrySystemAccess(
+  target: Pick<EntrySystem, 'status' | 'permission'>,
+  contract: PortalContract,
+): EntrySystemAccessResult {
+  const verified = assertEntrySystemContract(contract);
+  if (typeof target.status !== 'string' || !verified.acceptedStatuses.includes(target.status)) {
+    return { usable: false, unusableReason: 'status' };
+  }
+  if (
+    typeof target.permission !== 'string' ||
+    !verified.acceptedPermissions.includes(target.permission)
+  ) {
+    return { usable: false, unusableReason: 'permission' };
+  }
+  return { usable: true, unusableReason: null };
+}
+
+/** Lists entry systems on `session` and annotates each with the contract's usability verdict. */
+export async function discoverEntrySystems(
+  session: DoorKingSession,
+): Promise<DiscoverEntrySystem[]> {
+  const systems = await getEntrySystems(session);
+  return systems.map((system) => ({
+    id: system.id,
+    entrySystemName: system.entrySystemName,
+    systemPhone: system.systemPhone,
+    masterCode: system.masterCode,
+    permission: system.permission,
+    status: system.status,
+    ...evaluateEntrySystemAccess(system, session.contract),
+  }));
+}
+
 /**
  * Verifies that the entry-system allowlists in `contract` are populated and that `systems`
  * contains an entry system matching `(entrySystemId, wirePhone, masterCode)` whose `status`
@@ -149,7 +195,6 @@ export function verifyGateBinding(
   binding: GateBinding,
   contract: PortalContract,
 ): EntrySystem {
-  const verified = assertEntrySystemContract(contract);
   const target = systems.find((sys) => sys.id === binding.entrySystemId);
   if (!target) {
     throw new DkCloudOperationError(
@@ -177,25 +222,22 @@ export function verifyGateBinding(
     );
   }
 
-  if (typeof target.status !== 'string' || !verified.acceptedStatuses.includes(target.status)) {
-    const isBlank = typeof target.status !== 'string' || target.status.trim() === '';
-    throw new DkCloudOperationError(
-      'BINDING_MISMATCH',
-      isBlank
-        ? `DK Cloud entry system "${binding.entrySystemId}" has a missing or blank status.`
-        : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted status (${target.status}).`,
-      {
-        reason: isBlank ? 'missing_status' : 'unaccepted_status',
-        entrySystemId: binding.entrySystemId,
-        status: target.status,
-      },
-    );
-  }
-
-  if (
-    typeof target.permission !== 'string' ||
-    !verified.acceptedPermissions.includes(target.permission)
-  ) {
+  const access = evaluateEntrySystemAccess(target, contract);
+  if (!access.usable) {
+    if (access.unusableReason === 'status') {
+      const isBlank = typeof target.status !== 'string' || target.status.trim() === '';
+      throw new DkCloudOperationError(
+        'BINDING_MISMATCH',
+        isBlank
+          ? `DK Cloud entry system "${binding.entrySystemId}" has a missing or blank status.`
+          : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted status (${target.status}).`,
+        {
+          reason: isBlank ? 'missing_status' : 'unaccepted_status',
+          entrySystemId: binding.entrySystemId,
+          status: target.status,
+        },
+      );
+    }
     const isBlank = typeof target.permission !== 'string' || target.permission.trim() === '';
     throw new DkCloudOperationError(
       'BINDING_MISMATCH',

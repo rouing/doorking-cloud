@@ -9,19 +9,19 @@ All `/internal/v1/*` routes require `X-Internal-Token` matching `CLOUD_SIDECAR_T
 
 ## Endpoints
 
-| Method & path                                                         | Success | Purpose                                                                                                                             |
-| --------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`                                                         | `200`   | Returns `{ ok, uptimeMs, activeSessions, maxSessions, browserConnected }`.                                                          |
-| `POST /internal/v1/discover`                                          | `200`   | Accepts `{ credentials }`; returns `{ systems }` with `id`, `entrySystemName`, `systemPhone`, `masterCode`, `permission`, `status`. |
-| `POST /internal/v1/operations`                                        | `202`   | Starts preflight with `{ operationId, credentials, binding, gridReadTimeoutMs, grantUntil }`.                                       |
-| `POST /internal/v1/operations/:id/lease`                              | `200`   | Renews active lease with `{ grantUntil }`.                                                                                          |
-| `POST /internal/v1/operations/:id/apply`                              | `202`   | Starts ordered write steps with `{ credentials, binding, owners, steps, transferMode, stepTimeoutMs, grantUntil }`.                 |
-| `POST /internal/v1/operations/:id/transmit`                           | `202`   | Triggers Send Data with `{ credentials, binding, transferMode, deadlineAt, settleDeadlineAt, grantUntil }`.                         |
-| `GET /internal/v1/operations/:id`                                     | `200`   | Returns live `SidecarOperationState`.                                                                                               |
-| `GET /internal/v1/operations/:id/projection?phase=preflight\|applied` | `200`   | Returns stored `PortalProjection` for `preflight` or `applied`.                                                                     |
-| `POST /internal/v1/operations/:id/card-notes`                         | `202`   | Starts per-card notes read with `{ owners, ownerTimeoutMs, grantUntil }`.                                                           |
-| `GET /internal/v1/operations/:id/card-notes`                          | `200`   | Returns card-notes read status (`running` \| `done` \| `failed`) and owner results.                                                 |
-| `POST /internal/v1/operations/:id/cancel`                             | `200`   | Cancels an operation before transmit starts.                                                                                        |
+| Method & path                                                         | Success | Purpose                                                                                                                                                         |
+| --------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                                                         | `200`   | Returns `{ ok, uptimeMs, activeSessions, maxSessions, browserConnected }`.                                                                                      |
+| `POST /internal/v1/discover`                                          | `200`   | Accepts `{ credentials }`; returns `{ systems }` with `id`, `entrySystemName`, `systemPhone`, `masterCode`, `permission`, `status`, `usable`, `unusableReason`. |
+| `POST /internal/v1/operations`                                        | `202`   | Starts preflight with `{ operationId, credentials, binding, gridReadTimeoutMs, grantUntil }`.                                                                   |
+| `POST /internal/v1/operations/:id/lease`                              | `200`   | Renews active lease with `{ grantUntil }`.                                                                                                                      |
+| `POST /internal/v1/operations/:id/apply`                              | `202`   | Starts ordered write steps with `{ credentials, binding, owners, steps, transferMode, stepTimeoutMs, grantUntil }`.                                             |
+| `POST /internal/v1/operations/:id/transmit`                           | `202`   | Triggers Send Data with `{ credentials, binding, transferMode, deadlineAt, settleDeadlineAt, grantUntil }`.                                                     |
+| `GET /internal/v1/operations/:id`                                     | `200`   | Returns live `SidecarOperationState`.                                                                                                                           |
+| `GET /internal/v1/operations/:id/projection?phase=preflight\|applied` | `200`   | Returns stored `PortalProjection` for `preflight` or `applied`.                                                                                                 |
+| `POST /internal/v1/operations/:id/card-notes`                         | `202`   | Starts per-card notes read with `{ owners, ownerTimeoutMs, grantUntil }`.                                                                                       |
+| `GET /internal/v1/operations/:id/card-notes`                          | `200`   | Returns card-notes read status (`running` \| `done` \| `failed`) and owner results.                                                                             |
+| `POST /internal/v1/operations/:id/cancel`                             | `200`   | Cancels an operation before transmit starts.                                                                                                                    |
 
 All per-item timeouts (`gridReadTimeoutMs`, `stepTimeoutMs`, `ownerTimeoutMs`) must be positive integers `<= 1_800_000` ms (`MAX_ITEM_TIMEOUT_MS`, 30 minutes).
 

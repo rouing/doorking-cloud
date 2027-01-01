@@ -3,7 +3,7 @@
  * Process entrypoint for the internal DK Cloud HTTP sidecar.
  */
 
-import { getEntrySystems } from '../sdk/entry-systems.ts';
+import { discoverEntrySystems } from '../sdk/entry-systems.ts';
 import { OperationManager, defaultOperationBackend } from '../sdk/operations.ts';
 import type { DoorKingSession } from '../sdk/session.ts';
 import { createSidecarApp } from './app.ts';
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
     token,
     sessionPool,
     operationManager,
-    discoverSystems: getEntrySystems,
+    discoverSystems: discoverEntrySystems,
   });
 
   let shuttingDown = false;

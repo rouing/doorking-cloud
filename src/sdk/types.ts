@@ -829,6 +829,8 @@ export interface DiscoverEntrySystem {
   masterCode: string;
   permission: string;
   status: string;
+  usable: boolean;
+  unusableReason: 'permission' | 'status' | null;
 }
 
 /** Response returned by `POST /internal/v1/discover`. */

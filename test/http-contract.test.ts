@@ -24,6 +24,9 @@ import {
 import { OperationManager, type OperationBackend } from '../src/sdk/operations.ts';
 import type { ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
 import type { EntrySystem, GateBinding, PortalProjection } from '../src/sdk/types.ts';
+import { evaluateEntrySystemAccess } from '../src/sdk/entry-systems.ts';
+import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
+import type { DiscoverEntrySystem } from '../src/sdk/types.ts';
 import { createSidecarApp } from '../src/server/app.ts';
 import { ROUTE_ERRORS, type RouteErrorEntry } from '../src/server/routes.ts';
 import { SessionPool, type ManagedSession, type PoolBrowser } from '../src/server/session-pool.ts';
@@ -63,9 +66,18 @@ const SYSTEM: EntrySystem = {
   contactPhone: '5550100',
   systemPhone: BINDING.wirePhone,
   masterCode: BINDING.masterCode,
-  permission: 'Admin',
-  status: 'Active',
+  permission: 'use',
+  status: '',
   ownerName: 'Synthetic Org',
+};
+const DISCOVER_SYSTEM: DiscoverEntrySystem = {
+  id: SYSTEM.id,
+  entrySystemName: SYSTEM.entrySystemName,
+  systemPhone: SYSTEM.systemPhone,
+  masterCode: SYSTEM.masterCode,
+  permission: SYSTEM.permission,
+  status: SYSTEM.status,
+  ...evaluateEntrySystemAccess(SYSTEM, PRODUCTION_PORTAL_CONTRACT),
 };
 
 const GRID_MS = 180_000;
@@ -113,7 +125,7 @@ function createContractServer(
   options: {
     maxSessions?: number;
     backendOverrides?: Partial<OperationBackend<ManagedSession>>;
-    discoverSystems?: () => Promise<EntrySystem[]>;
+    discoverSystems?: () => Promise<DiscoverEntrySystem[]>;
   } = {},
 ) {
   const browser: PoolBrowser<ManagedSession> = {
@@ -198,7 +210,7 @@ function createContractServer(
     assertDeclaredErrors: true,
     sessionPool,
     operationManager,
-    discoverSystems: options.discoverSystems ?? (async () => [SYSTEM]),
+    discoverSystems: options.discoverSystems ?? (async () => [DISCOVER_SYSTEM]),
   });
   return { app, sessionPool, operationManager };
 }
@@ -255,7 +267,7 @@ describe('HTTP contract fixture (/internal/v1/*)', () => {
         if (nextDiscoverError !== null) {
           throw nextDiscoverError;
         }
-        return [SYSTEM];
+        return [DISCOVER_SYSTEM];
       },
       backendOverrides: {
         async readProjection(_s, _b, _d, opts) {

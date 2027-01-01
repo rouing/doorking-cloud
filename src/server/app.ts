@@ -10,7 +10,7 @@ import Fastify, {
 } from 'fastify';
 import { DkCloudError } from '../sdk/errors.ts';
 import { type OperationManager, toSafeOperationError } from '../sdk/operations.ts';
-import type { EntrySystem } from '../sdk/types.ts';
+import type { DiscoverEntrySystem } from '../sdk/types.ts';
 import { assertValidSidecarToken } from './auth.ts';
 import { ROUTE_ERRORS, registerSidecarRoutes } from './routes.ts';
 import type { ManagedSession, SessionPool } from './session-pool.ts';
@@ -21,7 +21,7 @@ export interface CreateSidecarAppOptions<TSession extends ManagedSession> {
   token: string;
   sessionPool: SessionPool<TSession>;
   operationManager: OperationManager<TSession>;
-  discoverSystems: (session: TSession) => Promise<EntrySystem[]>;
+  discoverSystems: (session: TSession) => Promise<DiscoverEntrySystem[]>;
   logger?: FastifyServerOptions['logger'];
   startedAt?: number;
   /** Enforce {@link ROUTE_ERRORS} on every matched-route error response (defaults to `NODE_ENV === 'test'`). */

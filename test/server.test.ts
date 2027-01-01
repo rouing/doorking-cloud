@@ -5,6 +5,9 @@ import { DkCloudAuthError, DkCloudBusyError, DkCloudTimeoutError } from '../src/
 import { OperationManager, type OperationBackend } from '../src/sdk/operations.ts';
 import type { ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
 import type { EntrySystem, GateBinding } from '../src/sdk/types.ts';
+import { evaluateEntrySystemAccess } from '../src/sdk/entry-systems.ts';
+import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
+import type { DiscoverEntrySystem } from '../src/sdk/types.ts';
 import { createSidecarApp, createSidecarLoggerOptions } from '../src/server/app.ts';
 import { assertValidSidecarToken } from '../src/server/auth.ts';
 import { MAX_APPLY_BODY_BYTES } from '../src/server/routes.ts';
@@ -44,16 +47,25 @@ const SYSTEM: EntrySystem = {
   contactPhone: '5550109',
   systemPhone: BINDING.wirePhone,
   masterCode: BINDING.masterCode,
-  permission: 'Admin',
-  status: 'Active',
+  permission: 'use',
+  status: '',
   ownerName: 'Hidden Org',
+};
+const DISCOVER_SYSTEM: DiscoverEntrySystem = {
+  id: SYSTEM.id,
+  entrySystemName: SYSTEM.entrySystemName,
+  systemPhone: SYSTEM.systemPhone,
+  masterCode: SYSTEM.masterCode,
+  permission: SYSTEM.permission,
+  status: SYSTEM.status,
+  ...evaluateEntrySystemAccess(SYSTEM, PRODUCTION_PORTAL_CONTRACT),
 };
 
 function createFakeTestServer(
   options: {
     token?: string;
     backendOverrides?: Partial<OperationBackend<ManagedSession>>;
-    discoverSystems?: (session: ManagedSession) => Promise<EntrySystem[]>;
+    discoverSystems?: (session: ManagedSession) => Promise<DiscoverEntrySystem[]>;
     captureLogs?: string[];
     maxSessions?: number;
     acquireTimeoutMs?: number;
@@ -144,7 +156,7 @@ function createFakeTestServer(
     token: options.token ?? VALID_TOKEN,
     sessionPool,
     operationManager,
-    discoverSystems: options.discoverSystems ?? (async () => [SYSTEM]),
+    discoverSystems: options.discoverSystems ?? (async () => [DISCOVER_SYSTEM]),
     logger,
   });
 
@@ -217,9 +229,25 @@ describe('sidecar auth and HTTP server', () => {
             masterCode: SYSTEM.masterCode,
             permission: SYSTEM.permission,
             status: SYSTEM.status,
+            usable: true,
+            unusableReason: null,
           },
         ],
       });
+      assert.deepEqual(
+        evaluateEntrySystemAccess(
+          { permission: 'use', status: 'Inactive' },
+          PRODUCTION_PORTAL_CONTRACT,
+        ),
+        { usable: false, unusableReason: 'status' },
+      );
+      assert.deepEqual(
+        evaluateEntrySystemAccess(
+          { permission: 'readonly', status: '' },
+          PRODUCTION_PORTAL_CONTRACT,
+        ),
+        { usable: false, unusableReason: 'permission' },
+      );
 
       // BB-1: old deadlineAt field and missing gridReadTimeoutMs on POST /operations are rejected.
       const legacyPreflight = await app.inject({

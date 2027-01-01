@@ -11,7 +11,6 @@ import type {
   CloudStep,
   DiscoverEntrySystem,
   DiscoverResponse,
-  EntrySystem,
   PlannedOwnerBefore,
   SidecarHealthResponse,
 } from '../sdk/types.ts';
@@ -126,7 +125,7 @@ export interface SidecarRouteDeps<TSession extends ManagedSession> {
   startedAt: number;
   sessionPool: SessionPool<TSession>;
   operationManager: OperationManager<TSession>;
-  discoverSystems: (session: TSession) => Promise<EntrySystem[]>;
+  discoverSystems: (session: TSession) => Promise<DiscoverEntrySystem[]>;
 }
 
 const operationIdSchema = z.string().min(1).max(128);
@@ -665,17 +664,6 @@ function parseOrReply<T>(schema: z.ZodType<T>, input: unknown, reply: FastifyRep
   return null;
 }
 
-function toDiscoverSystem(system: EntrySystem): DiscoverEntrySystem {
-  return {
-    id: system.id,
-    entrySystemName: system.entrySystemName,
-    systemPhone: system.systemPhone,
-    masterCode: system.masterCode,
-    permission: system.permission,
-    status: system.status,
-  };
-}
-
 /**
  * Registers unauthenticated `GET /health` and token-authenticated `/internal/v1/*` routes.
  */
@@ -715,7 +703,7 @@ export function registerSidecarRoutes<TSession extends ManagedSession>(
         const systems = await sessionPool.withSession(body.credentials, discoverSystems, {
           allowRelogin: true,
         });
-        return { systems: systems.map(toDiscoverSystem) };
+        return { systems };
       });
 
       internalApp.post('/operations', async (request, reply) => {

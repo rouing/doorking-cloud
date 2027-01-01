@@ -38,7 +38,15 @@ export {
   type DkCloudErrorOptions,
   type DkCloudOperationErrorCode,
 } from './sdk/errors.ts';
-export { getEntrySystems, getStatistics, verifyGateBinding } from './sdk/entry-systems.ts';
+export {
+  discoverEntrySystems,
+  evaluateEntrySystemAccess,
+  getEntrySystems,
+  getStatistics,
+  verifyGateBinding,
+  type EntrySystemAccessResult,
+  type EntrySystemUnusableReason,
+} from './sdk/entry-systems.ts';
 export {
   addDirectoryDevice,
   addResident,
