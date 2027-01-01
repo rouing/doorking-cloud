@@ -9,6 +9,8 @@
 
 import {
   errors,
+  type Browser,
+  type BrowserContext,
   type Dialog,
   type Download,
   type ElementHandle,
@@ -451,4 +453,104 @@ export function dialogAccept(page: Page, dialog: Dialog, budget: PageBudget): Pr
 /** Dismisses a portal dialog under a required {@link PageBudget}, retiring the page on timeout. */
 export function dialogDismiss(page: Page, dialog: Dialog, budget: PageBudget): Promise<void> {
   return runBoundedPageOp(page, budget, () => dialog.dismiss());
+}
+
+/**
+ * Calls `browser.newContext()` under a required {@link PageBudget}.
+ * If the call resolves after timeout expiry, closes the orphaned context best-effort.
+ */
+export async function browserNewContext(
+  browser: Browser,
+  options: Parameters<Browser['newContext']>[0],
+  budget: PageBudget,
+  signal?: AbortSignal,
+  onPendingAbort?: () => void,
+): Promise<BrowserContext> {
+  const action = budget.action ?? 'creating browser context';
+  const deadlineAt = resolvePageDeadline(budget);
+  assertWithinDeadline(deadlineAt, action);
+  const timeoutMs = Math.max(1, deadlineAt - Date.now());
+  let settled = false;
+  const work = browser.newContext(options);
+  work.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  try {
+    return await raceWithSignal(
+      raceWithDeadline(work, deadlineAt, `Timed out during ${action} (${timeoutMs}ms).`, {
+        action,
+        deadlineAt,
+        timeoutMs,
+      }),
+      signal,
+    );
+  } catch (err) {
+    if (!settled) {
+      onPendingAbort?.();
+    }
+    void work.then(
+      (lateContext) => lateContext.close().catch(() => undefined),
+      () => undefined,
+    );
+    throw err;
+  }
+}
+
+/** Installs a Playwright route handler on `context` under a required {@link PageBudget}. */
+export async function contextRoute(
+  context: BrowserContext,
+  url: Parameters<BrowserContext['route']>[0],
+  handler: Parameters<BrowserContext['route']>[1],
+  budget: PageBudget,
+  signal?: AbortSignal,
+): Promise<void> {
+  const action = budget.action ?? 'installing context route';
+  const deadlineAt = resolvePageDeadline(budget);
+  assertWithinDeadline(deadlineAt, action);
+  const timeoutMs = Math.max(1, deadlineAt - Date.now());
+  await raceWithSignal(
+    raceWithDeadline(
+      context.route(url, handler),
+      deadlineAt,
+      `Timed out during ${action} (${timeoutMs}ms).`,
+      { action, deadlineAt, timeoutMs },
+    ),
+    signal,
+  );
+}
+
+/**
+ * Calls `context.newPage()` under a required {@link PageBudget}.
+ * If the call resolves after timeout expiry, marks the orphaned page unusable and closes it.
+ */
+export async function contextNewPage(context: BrowserContext, budget: PageBudget): Promise<Page> {
+  const action = budget.action ?? 'opening page';
+  const deadlineAt = resolvePageDeadline(budget);
+  assertWithinDeadline(deadlineAt, action);
+  const timeoutMs = Math.max(1, deadlineAt - Date.now());
+  const work = context.newPage();
+  try {
+    return await raceWithDeadline(
+      work,
+      deadlineAt,
+      `Timed out during ${action} (${timeoutMs}ms).`,
+      { action, deadlineAt, timeoutMs },
+    );
+  } catch (err) {
+    if (err instanceof DkCloudTimeoutError) {
+      void work.then(
+        (latePage) => {
+          markPageUnusable(latePage);
+          return latePage.close().catch(() => undefined);
+        },
+        () => undefined,
+      );
+    }
+    throw err;
+  }
 }

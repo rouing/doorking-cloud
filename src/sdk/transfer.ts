@@ -4,8 +4,9 @@
  * settlement, full portal projection reads, and ordered `CloudStep` execution.
  */
 
+import type { Page } from 'playwright-core';
 import { canonicalJson } from './canonical-json.ts';
-import { locatorClick, locatorCount, pageEvaluate } from './page-io.ts';
+import { locatorClick, locatorCount, pageEvaluate, type PageBudget } from './page-io.ts';
 import {
   getActiveSendSlots,
   getAntiPassBack,
@@ -62,7 +63,7 @@ import {
   withPopupPage,
   type WriteDispatchOptions,
 } from './dom-helpers.ts';
-import { getEntrySystems, verifyGateBinding } from './entry-systems.ts';
+import { getEntrySystems, getStatistics, verifyGateBinding } from './entry-systems.ts';
 import {
   DkCloudBusyError,
   DkCloudConflictError,
@@ -73,7 +74,16 @@ import {
   DkCloudTransportError,
   DkCloudValidationError,
 } from './errors.ts';
-import { assertPortalContractVerified } from './portal-contract.ts';
+import {
+  assertDeleteConfirmContract,
+  assertDeviceDeleteContract,
+  assertHolidayToggleContract,
+  assertSendGridContract,
+  assertSendSessionEventContract,
+  assertSuccessMessageContract,
+  type SendGridRowKey,
+  type WriteAnswerKey,
+} from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
   CardNotesOwnerRequest,
@@ -104,6 +114,8 @@ export type SessionLogStatus = 'running' | 'succeeded' | 'failed';
 
 /** Options controlling {@link executeApplyPlan}. */
 export interface ExecuteApplyPlanOptions {
+  /** Planned transfer mode validated before any portal write (`'delta'` or `'full'`). */
+  transferMode?: 'delta' | 'full';
   /** Absolute epoch-ms fallback deadline when start hooks are not supplied. */
   deadlineAt?: number;
   /**
@@ -352,6 +364,12 @@ export async function readCardNotes(
     try {
       snapshot = await openAndRead(match, ownerDeadlineAt);
     } catch (err) {
+      if (
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'device_grid_empty_mismatch'
+      ) {
+        throwConflict('readCardNotes', owner.tab, ['cards'], owner.directoryCode);
+      }
       if (!isReloadableIndexError(err) || reloadedTabs.has(owner.tab)) {
         if (isRowLookupConflict(err)) {
           throwConflict('readCardNotes', owner.tab, ['directoryCode'], owner.directoryCode);
@@ -372,6 +390,12 @@ export async function readCardNotes(
       try {
         snapshot = await openAndRead(match, retryDeadlineAt);
       } catch (retryErr) {
+        if (
+          retryErr instanceof DkCloudIncompleteReadError &&
+          retryErr.details?.reason === 'device_grid_empty_mismatch'
+        ) {
+          throwConflict('readCardNotes', owner.tab, ['cards'], owner.directoryCode);
+        }
         if (isRowLookupConflict(retryErr)) {
           throwConflict('readCardNotes', owner.tab, ['directoryCode'], owner.directoryCode);
         }
@@ -741,12 +765,21 @@ export async function getSessionLog(
     url,
     '#grdSessionLog',
     async (popup, remainingMs, popupDeadlineAt) => {
-      // shortcut: live grdSessionLog column keys await P-0 capture; keep positional fallback until captured.
       let rows: Record<string, unknown>[];
       try {
         rows = await readWebDataGrid(popup, 'grdSessionLog', {
-          columns: [],
+          columns: [
+            'SessionDate',
+            'SessionTime',
+            'SessionID',
+            'SessionEvent',
+            'SessionEventID',
+            'SessionStatus',
+            'SessionLog',
+          ],
+          nonNullColumns: ['SessionID'],
           allPages: options.allPages ?? false,
+          allowUnboundEmpty: true,
           timeoutMs,
           deadlineAt: popupDeadlineAt,
         });
@@ -756,19 +789,229 @@ export async function getSessionLog(
         }
         throw err;
       }
-      return rows.map((r) => {
-        const vals = Object.values(r);
-        return {
-          date: cellString(r.Date ?? r.LogDate ?? r.SessionDate ?? vals[0]),
-          time: cellString(r.Time ?? r.LogTime ?? r.SessionTime ?? vals[1]),
-          session: cellString(r.Session ?? r.SessionID ?? vals[2]),
-          event: cellString(r.Event ?? vals[3]),
-          status: cellString(r.Status ?? vals[4]),
-          log: cellString(r.Log ?? r.LogMessage ?? vals[5]),
-        };
-      });
+      return rows.map((r) => ({
+        date: cellString(r.SessionDate),
+        time: cellString(r.SessionTime),
+        session: cellString(r.SessionID),
+        event: cellString(r.SessionEvent),
+        status: cellString(r.SessionStatus),
+        log: cellString(r.SessionLog),
+      }));
     },
     { timeoutMs, deadlineAt: options.deadlineAt },
+  );
+}
+
+/**
+ * Read-only validation of `SendData.aspx` shape shared by the pre-write check and `sendData`.
+ * Never clicks, ticks, or triggers any postback.
+ */
+async function verifySendDataPageShape(
+  popup: Page,
+  entrySystemIds: readonly string[],
+  sendGridRowKey: SendGridRowKey,
+  deadlineAt?: number,
+  timeoutMs = 30_000,
+): Promise<void> {
+  const budget: PageBudget = {
+    deadlineAt,
+    timeoutMs,
+    action: 'checking SendData.aspx shape',
+  };
+  const buttonCheck = await pageEvaluate(
+    popup,
+    () => {
+      const inspect = (id: string) => {
+        const matches = document.querySelectorAll(`[id="${id}"]`);
+        if (matches.length !== 1) {
+          return { ok: false as const, issue: matches.length === 0 ? 'missing' : 'duplicate' };
+        }
+        const el = matches[0];
+        if (!(el instanceof HTMLInputElement) || el.type !== 'submit') {
+          return { ok: false as const, issue: 'not_submit' };
+        }
+        const onclick = el.getAttribute('onclick');
+        if (onclick !== null && onclick.trim() !== '') {
+          return { ok: false as const, issue: 'has_onclick' };
+        }
+        return { ok: true as const };
+      };
+      return {
+        btnClear: inspect('btnClear'),
+        btnOK: inspect('btnOK'),
+      };
+    },
+    budget,
+  );
+  for (const [id, result] of [
+    ['btnClear', buttonCheck.btnClear],
+    ['btnOK', buttonCheck.btnOK],
+  ] as const) {
+    if (!result.ok) {
+      const detail =
+        result.issue === 'missing'
+          ? `Missing required control "#${id}" on SendData.aspx.`
+          : result.issue === 'duplicate'
+            ? `Found multiple "#${id}" controls on SendData.aspx.`
+            : result.issue === 'not_submit'
+              ? `Control "#${id}" on SendData.aspx is not a submit input.`
+              : `Control "#${id}" on SendData.aspx has an unexpected onclick handler.`;
+      throw new DkCloudIncompleteReadError(detail, {
+        reason: 'send_page_shape_mismatch',
+        controlId: id,
+        issue: result.issue,
+        screen: 'SendData.aspx',
+      });
+    }
+  }
+
+  // Verify single-page state and editing prerequisites before reading so a GET-only precheck
+  // never triggers paging postbacks or calls any cell setter / commit.
+  const gridCheck = await pageEvaluate(
+    popup,
+    () => {
+      const grid = window.$find?.('grdSendData');
+      if (!grid) {
+        return { ok: false as const, issue: 'missing_grid' as const };
+      }
+      const behaviors = grid.get_behaviors?.();
+      const paging = behaviors?.get_paging?.();
+      if (paging) {
+        const pageCount = paging.get_pageCount();
+        const pageIndex = paging.get_pageIndex();
+        if (
+          !Number.isInteger(pageCount) ||
+          !Number.isInteger(pageIndex) ||
+          pageCount < 1 ||
+          pageIndex < 0 ||
+          pageIndex >= pageCount
+        ) {
+          return { ok: false as const, issue: 'invalid_paging' as const };
+        }
+        if (pageCount !== 1 || pageIndex !== 0) {
+          return { ok: false as const, issue: 'multi_page' as const, pageCount, pageIndex };
+        }
+      }
+      const editingCore = behaviors?.get_editingCore?.();
+      if (
+        typeof editingCore !== 'object' ||
+        editingCore === null ||
+        typeof editingCore.commit !== 'function'
+      ) {
+        return { ok: false as const, issue: 'missing_editing_core' as const };
+      }
+      const rows = grid.get_rows();
+      for (let i = 0; i < rows.get_length(); i++) {
+        const sendCell = rows.get_row(i).get_cellByColumnKey?.('SendNow');
+        if (
+          typeof sendCell !== 'object' ||
+          sendCell === null ||
+          typeof (sendCell as { set_value?: unknown }).set_value !== 'function'
+        ) {
+          return { ok: false as const, issue: 'missing_send_now_setter' as const };
+        }
+      }
+      return { ok: true as const };
+    },
+    budget,
+  );
+  if (!gridCheck.ok) {
+    if (gridCheck.issue === 'invalid_paging') {
+      throw new DkCloudIncompleteReadError(
+        'SendData.aspx grid "grdSendData" reported invalid paging state.',
+        { reason: 'invalid_paging_state', gridId: 'grdSendData', screen: 'SendData.aspx' },
+      );
+    }
+    const detail =
+      gridCheck.issue === 'missing_grid'
+        ? 'Missing required grid "grdSendData" on SendData.aspx.'
+        : gridCheck.issue === 'missing_editing_core'
+          ? 'SendData.aspx grid "grdSendData" is missing EditingCore commit capability.'
+          : gridCheck.issue === 'missing_send_now_setter'
+            ? 'SendData.aspx grid "grdSendData" SendNow cell is missing set_value capability.'
+            : `SendData.aspx grid "grdSendData" must have 1 page at index 0 (got pageCount=${gridCheck.pageCount}, pageIndex=${gridCheck.pageIndex}).`;
+    throw new DkCloudIncompleteReadError(detail, {
+      reason: 'send_page_shape_mismatch',
+      issue: gridCheck.issue,
+      gridId: 'grdSendData',
+      screen: 'SendData.aspx',
+    });
+  }
+
+  let rowIds: string[];
+  if (sendGridRowKey.kind === 'column') {
+    const rows = await readWebDataGrid(popup, 'grdSendData', {
+      columns: [sendGridRowKey.name, 'SendNow'],
+      allPages: false,
+      timeoutMs,
+      deadlineAt,
+    });
+    rowIds = rows.map((row) => {
+      cellBoolean(row.SendNow, 'grdSendData', 'SendNow');
+      return cellString(row[sendGridRowKey.name]);
+    });
+  } else {
+    const rows = await readWebDataGrid(popup, 'grdSendData', {
+      columns: ['SendNow'],
+      includeDataKey: true,
+      allPages: false,
+      timeoutMs,
+      deadlineAt,
+    });
+    rowIds = rows.map(({ cells, dataKey }) => {
+      cellBoolean(cells.SendNow, 'grdSendData', 'SendNow');
+      return readSingleDataKey(dataKey);
+    });
+  }
+  for (const targetId of entrySystemIds) {
+    const matchCount = rowIds.filter((id) => id === targetId).length;
+    if (matchCount !== 1) {
+      throw new DkCloudIncompleteReadError(
+        matchCount === 0
+          ? `SendData.aspx grid "grdSendData" has no row for entry system "${targetId}".`
+          : `SendData.aspx grid "grdSendData" has ${matchCount} rows for entry system "${targetId}"; expected exactly 1.`,
+        {
+          reason: 'send_page_shape_mismatch',
+          issue: matchCount === 0 ? 'missing_row' : 'duplicate_row',
+          entrySystemId: targetId,
+          matchCount,
+          screen: 'SendData.aspx',
+        },
+      );
+    }
+  }
+}
+
+/**
+ * Opens `SendData.aspx` read-only (GET only, no clicks, no ticks) and validates its shape
+ * against the contract and target entry system before the first portal write.
+ */
+export async function precheckSendDataPage(
+  session: DoorKingSession,
+  entrySystemId: string,
+  options?: { sendAll?: boolean; deadlineAt?: number },
+): Promise<void> {
+  const sendGridRowKey = assertSendGridContract(session.contract);
+  assertWithinDeadline(options?.deadlineAt, 'precheckSendDataPage');
+  const meta = await session.getSessionContext();
+  const url = await session.buildPopupUrl('SendData.aspx', {
+    sendall: options?.sendAll ? 'y' : 'n',
+    tz: meta.timezone,
+  });
+  await withPopupPage(
+    session.getContext(),
+    url,
+    '#grdSendData',
+    async (popup, _remainingMs, popupDeadlineAt) => {
+      await verifySendDataPageShape(
+        popup,
+        [entrySystemId],
+        sendGridRowKey,
+        popupDeadlineAt,
+        session.timeoutMs,
+      );
+    },
+    { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
   );
 }
 
@@ -776,8 +1019,9 @@ export async function getSessionLog(
  * Triggers "Send Data Now" (`sendall=n`) or "Send All Data / Set the Clock" (`sendall=y`)
  * on `SendData.aspx`.
  *
- * Reads the `grdSendData` row key from `session.contract`, fails closed if `#btnClear`
- * is absent, reads back all `SendNow` rows to confirm only the exact requested entry
+ * Reads the `grdSendData` row key from `session.contract`, verifies the Send page shape
+ * (single-page grid, submit controls without `onclick`, editing prerequisites, and exact
+ * target row), reads back all `SendNow` rows to confirm only the exact requested entry
  * system ID(s) are ticked, blanks `#lblMsg` and records pre-click `#hdnDataCommSessionID`
  * before clicking `#btnOK`, and requires new `#lblMsg` text or a new session ID.
  */
@@ -786,11 +1030,15 @@ export async function sendData(
   entrySystemIds: string | string[],
   options: SendDataOptions & WriteDispatchOptions = {},
 ): Promise<SendDataResult> {
-  const { sendGridRowKey } = assertPortalContractVerified(session.contract);
+  const sendAll = Boolean(options.sendAll);
+  const sendGridRowKey = assertSendGridContract(session.contract);
+  assertSendSessionEventContract(session.contract, sendAll ? 'full' : 'delta');
   assertWithinDeadline(options.deadlineAt, 'sendData');
   const ids = Array.isArray(entrySystemIds) ? entrySystemIds.map(String) : [String(entrySystemIds)];
+  if (ids.length === 0) {
+    throw new DkCloudValidationError('sendData requires at least one entry system ID.');
+  }
   const expectedIds = [...ids].sort();
-  const sendAll = Boolean(options.sendAll);
   const meta = await session.getSessionContext();
   const url = await session.buildPopupUrl('SendData.aspx', {
     sendall: sendAll ? 'y' : 'n',
@@ -802,17 +1050,8 @@ export async function sendData(
     url,
     '#grdSendData',
     async (popup, _remainingMs, popupDeadlineAt) => {
+      await verifySendDataPageShape(popup, ids, sendGridRowKey, popupDeadlineAt, session.timeoutMs);
       const clearBtn = popup.locator('#btnClear');
-      const clearCheckBudget = {
-        deadlineAt: popupDeadlineAt,
-        action: 'checking #btnClear on SendData.aspx',
-      };
-      if ((await locatorCount(clearBtn, clearCheckBudget)) === 0) {
-        throw new DkCloudIncompleteReadError(
-          'Missing required control "#btnClear" on SendData.aspx.',
-          { missingIds: ['btnClear'], screen: 'SendData.aspx' },
-        );
-      }
       // Subsequent SendData actions each get min(now + session timeout, transmit trigger deadline).
       const clearClickBudget = {
         deadlineAt: options.deadlineAt,
@@ -906,7 +1145,13 @@ export async function sendData(
           signal: options.signal,
           onDispatch: options.onDispatch,
           allowRedirect: true,
-          finalCheck: NO_FIELD_FINAL_CHECK,
+          deferMessageCheck: true,
+          finalCheck: {
+            kind: 'sendSelection',
+            gridId: 'grdSendData',
+            key: sendGridRowKey,
+            expectedIds,
+          },
         },
       );
 
@@ -1019,6 +1264,7 @@ export async function receiveTransactions(
           startTimeoutMs: session.timeoutMs,
           answerTimeoutMs: session.timeoutMs,
           allowRedirect: true,
+          deferMessageCheck: true,
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -1044,6 +1290,7 @@ async function pollForIdle(
   options: WaitForIdleOptions & {
     dataCommSessionId?: string;
     baselineSessionIds?: readonly string[];
+    expectedSendEvent?: string;
     deadlineAt?: number;
     onMatchedSessionId?: (sessionId: string) => void;
   },
@@ -1116,9 +1363,14 @@ async function pollForIdle(
       continue;
     }
 
+    const matchingEntries =
+      options.expectedSendEvent !== undefined
+        ? entries.filter((entry) => entry.event === options.expectedSendEvent)
+        : entries;
+
     const newIds = new Set<string>();
     if (targetSessionId === undefined && baselineSet !== undefined) {
-      for (const entry of entries) {
+      for (const entry of matchingEntries) {
         const sid = entry.session.trim();
         if (sid !== '' && !baselineSet.has(sid)) {
           newIds.add(sid);
@@ -1151,7 +1403,7 @@ async function pollForIdle(
 
     const targetRows =
       pinnedSessionId !== undefined
-        ? entries.filter((entry) => entry.session.trim() === pinnedSessionId)
+        ? matchingEntries.filter((entry) => entry.session.trim() === pinnedSessionId)
         : [];
 
     if (targetRows.length > 0) {
@@ -1192,6 +1444,7 @@ export async function waitForIdle(
   options: WaitForIdleOptions & {
     dataCommSessionId?: string;
     baselineSessionIds?: readonly string[];
+    expectedSendEvent?: string;
     deadlineAt?: number;
   } = {},
 ): Promise<SessionLogEntry[]> {
@@ -1208,6 +1461,7 @@ export async function transmitAndSettle(
   mode: 'delta' | 'full',
   options: TransmitExecutionOptions,
 ): Promise<void> {
+  const expectedSendEvent = assertSendSessionEventContract(session.contract, mode);
   if (options.signal.aborted) {
     throw new DkCloudBusyError('Sidecar is shutting down.');
   }
@@ -1242,6 +1496,7 @@ export async function transmitAndSettle(
   await pollForIdle(session, entrySystemId, {
     dataCommSessionId: receiptSessionId || undefined,
     baselineSessionIds,
+    expectedSendEvent,
     deadlineAt: options.settleDeadlineAt,
     signal: options.signal,
     onMatchedSessionId: receiptSessionId === '' ? options.onSessionId : undefined,
@@ -1298,6 +1553,28 @@ export async function readFullProjection(
   const vendorGrid = await readItem('vendors', (opts) => getVendorsWithPages(session, id, opts));
   const residents = residentGrid.rows.map((entry) => entry.row);
   const vendors = vendorGrid.rows.map((entry) => entry.row);
+  const stats = await readItem('statistics', (opts) => getStatistics(session, id, opts));
+  const totalCards =
+    residents.reduce((sum, r) => sum + r.cards.length, 0) +
+    vendors.reduce((sum, v) => sum + v.cards.length, 0);
+  if (
+    residents.length !== stats.residents ||
+    vendors.length !== stats.vendors ||
+    totalCards !== stats.assignedDevices
+  ) {
+    throw new DkCloudIncompleteReadError(
+      `Directory counts did not match EntrySystemStatistics (residents ${residents.length}/${stats.residents}, vendors ${vendors.length}/${stats.vendors}, devices ${totalCards}/${stats.assignedDevices}).`,
+      {
+        reason: 'statistics_count_mismatch',
+        actualResidents: residents.length,
+        expectedResidents: stats.residents,
+        actualVendors: vendors.length,
+        expectedVendors: stats.vendors,
+        actualDevices: totalCards,
+        expectedDevices: stats.assignedDevices,
+      },
+    );
+  }
   const directoryIndex: ProjectionDirectoryIndex = {
     resident: buildLiveTabIndex(residentGrid),
     vendor: buildLiveTabIndex(vendorGrid),
@@ -1325,7 +1602,7 @@ export async function readFullProjection(
 
   const antiPassBack = await readItem('antiPassBack', (opts) => getAntiPassBack(session, id, opts));
   const scheduledTransfers = await readItem('scheduledTransfers', (opts) =>
-    getScheduledTransfers(session, opts),
+    getScheduledTransfers(session, id, opts),
   );
   const relaysConfig = await readItem('relays', (opts) => getRelaysConfig(session, id, opts));
   const deviceAssociations = await readItem('deviceAssociations', (opts) =>
@@ -1668,8 +1945,64 @@ export async function executeApplyPlan(
     }
   };
 
-  // Reject updates that would change an owner's directory code before any portal read or write.
+  // Validate send-mode and step-specific contract requirements before any portal read or write.
+  if (options.transferMode !== undefined) {
+    assertSendGridContract(session.contract);
+    assertSendSessionEventContract(session.contract, options.transferMode);
+  }
+  const stepAnswerKey = (step: CloudStep): WriteAnswerKey => {
+    switch (step.kind) {
+      case 'add_resident':
+      case 'update_resident':
+        return 'residentSaved';
+      case 'delete_resident':
+        return 'residentDeleted';
+      case 'add_vendor':
+      case 'update_vendor':
+        return 'vendorSaved';
+      case 'delete_vendor':
+        return 'vendorDeleted';
+      case 'add_device':
+        return step.tab === 'resident' ? 'residentDeviceSaved' : 'vendorDeviceSaved';
+      case 'delete_device':
+        return step.tab === 'resident' ? 'residentDeviceDeleted' : 'vendorDeviceDeleted';
+      case 'update_system_info':
+        return 'systemInfoSaved';
+      case 'update_relays':
+        return 'relaysSaved';
+      case 'update_hold_open':
+        return 'holdOpenSaved';
+      case 'update_security_level':
+        return 'securityLevelSaved';
+      case 'update_anti_pass_back':
+        return 'antiPassBackSaved';
+      case 'update_facility_codes':
+        return 'facilityCodesSaved';
+      case 'update_holidays':
+        return 'holidayScheduleSaved';
+      case 'update_system_message':
+        return 'systemMessageSaved';
+      case 'update_relay_elevator':
+        return 'relayElevatorSaved';
+      case 'update_elevator_references':
+        return 'elevatorReferencesSaved';
+    }
+  };
   for (const step of steps) {
+    assertSuccessMessageContract(session.contract, stepAnswerKey(step));
+    if (step.kind === 'delete_resident') {
+      assertDeleteConfirmContract(session.contract, 'resident');
+    } else if (step.kind === 'delete_vendor') {
+      assertDeleteConfirmContract(session.contract, 'vendor');
+    } else if (step.kind === 'delete_device') {
+      assertDeviceDeleteContract(session.contract, step.tab);
+    } else if (
+      step.kind === 'update_holidays' &&
+      step.config.holidaysForSecurityLevels !== step.expectedBefore.holidaysForSecurityLevels
+    ) {
+      assertHolidayToggleContract(session.contract);
+      assertSuccessMessageContract(session.contract, 'holidayToggleSaved');
+    }
     if (
       (step.kind === 'update_resident' || step.kind === 'update_vendor') &&
       step.data.directoryCode !== undefined &&
@@ -1695,6 +2028,13 @@ export async function executeApplyPlan(
   const expectedByTab: Record<DirectoryTab, Map<string, ExpectedGridOwner>> = {
     resident: new Map(),
     vendor: new Map(),
+  };
+  // Track unproven verifyAfter:false writes separately from DOM staleness so a single tree
+  // refresh cannot erase the proof obligation for the other directory tab.
+  const unverifiedTabs = new Set<DirectoryTab>();
+  const pendingStepsByTab: Record<DirectoryTab, CloudStep[]> = {
+    resident: [],
+    vendor: [],
   };
   const ownerState = new Map<string, TrackedOwnerState>();
   const lastAddIdxByTab: Partial<Record<DirectoryTab, number>> = {};
@@ -1725,10 +2065,22 @@ export async function executeApplyPlan(
         expectedByTab[tab],
       );
       liveByTab[tab] = refreshedIndex;
+      unverifiedTabs.delete(tab);
+      const pending = pendingStepsByTab[tab].splice(0);
+      for (const pendingStep of pending) {
+        options.onStepComplete?.(pendingStep, 'applied');
+      }
     } finally {
       options.onGridReadComplete?.();
     }
   };
+
+  if (options.transferMode !== undefined) {
+    await precheckSendDataPage(session, entrySystemId, {
+      sendAll: options.transferMode === 'full',
+      deadlineAt: options.deadlineAt,
+    });
+  }
 
   if (hasDirectoryWork) {
     const precheckAction = 'executeApplyPlan:precheck';
@@ -1978,6 +2330,7 @@ export async function executeApplyPlan(
     };
 
     let status: 'applied' | 'skipped_idempotent' = 'applied';
+    let verifiedByPostAddReload = false;
 
     switch (step.kind) {
       case 'delete_resident':
@@ -2000,6 +2353,7 @@ export async function executeApplyPlan(
           deletedEntry = entry;
           await deleteFn(session, entrySystemId, entry.id, {
             ...stepDispatch,
+            verifyAfter: false,
             hintPageIndex: entry.pageIndex >= 0 ? entry.pageIndex : undefined,
             hintOnly: entry.pageIndex >= 0,
             onRowPageResolved: (pageIndex) => {
@@ -2032,10 +2386,11 @@ export async function executeApplyPlan(
         ) {
           throwConflict(action, tab, ['directoryCode'], code);
         }
+        const addOptions = { ...dispatch, verifyAfter: false };
         if (step.kind === 'add_resident') {
-          await addResident(session, entrySystemId, step.data, undefined, dispatch);
+          await addResident(session, entrySystemId, step.data, addOptions);
         } else {
-          await addVendor(session, entrySystemId, step.data, undefined, dispatch);
+          await addVendor(session, entrySystemId, step.data, addOptions);
         }
         const fields =
           step.kind === 'add_resident'
@@ -2068,6 +2423,7 @@ export async function executeApplyPlan(
         // reloadTabIndex validates the full tab against expectedByTab.
         if (lastAddIdxByTab[tab] === i && firstNewIdNeedByTab[tab] !== null) {
           await reloadTabIndex(tab, `reload_${tab}`);
+          verifiedByPostAddReload = true;
         }
         break;
       }
@@ -2089,6 +2445,7 @@ export async function executeApplyPlan(
           if (step.kind === 'update_resident') {
             await updateResident(session, entrySystemId, entry.id, step.data, {
               ...stepDispatch,
+              verifyAfter: false,
               hintPageIndex,
               hintOnly,
               onRowPageResolved,
@@ -2102,6 +2459,7 @@ export async function executeApplyPlan(
           } else {
             await updateVendor(session, entrySystemId, entry.id, step.data, {
               ...stepDispatch,
+              verifyAfter: false,
               hintPageIndex,
               hintOnly,
               onRowPageResolved,
@@ -2400,6 +2758,36 @@ export async function executeApplyPlan(
       }
     }
 
-    options.onStepComplete?.(step, status);
+    if (
+      status === 'applied' &&
+      (step.kind === 'add_resident' ||
+        step.kind === 'update_resident' ||
+        step.kind === 'delete_resident' ||
+        step.kind === 'add_vendor' ||
+        step.kind === 'update_vendor' ||
+        step.kind === 'delete_vendor')
+    ) {
+      const tab: DirectoryTab =
+        step.kind === 'add_resident' ||
+        step.kind === 'update_resident' ||
+        step.kind === 'delete_resident'
+          ? 'resident'
+          : 'vendor';
+      if (verifiedByPostAddReload) {
+        // Post-add reload already verified this tab against expectedByTab.
+        options.onStepComplete?.(step, 'applied');
+      } else {
+        pendingStepsByTab[tab].push(step);
+        unverifiedTabs.add(tab);
+      }
+    } else {
+      options.onStepComplete?.(step, status);
+    }
+  }
+
+  for (const tab of ['resident', 'vendor'] as const) {
+    if (unverifiedTabs.has(tab)) {
+      await reloadTabIndex(tab, `reload_${tab}`);
+    }
   }
 }

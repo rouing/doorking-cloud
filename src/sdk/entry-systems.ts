@@ -5,13 +5,13 @@
 
 import {
   cellString,
-  navigateTree,
   readControls,
   readWebDataGrid,
+  reloadEntrySystemsPage,
   withPopupPage,
 } from './dom-helpers.ts';
-import { DkCloudOperationError } from './errors.ts';
-import { assertPortalContractVerified, type PortalContract } from './portal-contract.ts';
+import { DkCloudIncompleteReadError, DkCloudOperationError } from './errors.ts';
+import { assertEntrySystemContract, type PortalContract } from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type { EntrySystem, EntrySystemStats, GateBinding } from './types.ts';
 
@@ -35,15 +35,14 @@ const ENTRY_SYSTEM_NON_NULL_COLUMNS = [
   'Status',
 ] as const;
 
-/** Lists all entry systems visible to the authenticated DK Cloud account via a forced refresh. */
+/** Lists all entry systems visible to the authenticated DK Cloud account via a fresh GET reload. */
 export async function getEntrySystems(
   session: DoorKingSession,
   options?: { deadlineAt?: number },
 ): Promise<EntrySystem[]> {
   const page = session.getPage();
-  await navigateTree(page, 'EntrySystems', undefined, {
+  await reloadEntrySystemsPage(page, session.baseUrl, {
     timeoutMs: session.timeoutMs,
-    refresh: true,
     deadlineAt: options?.deadlineAt,
   });
   const rows = await readWebDataGrid(page, 'grdEntrySystemList', {
@@ -53,23 +52,35 @@ export async function getEntrySystems(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  return rows.map((r) => ({
-    id: cellString(r.ID),
-    entrySystemName: cellString(r.EntrySystemName),
-    contactName: cellString(r.ContactName),
-    contactPhone: cellString(r.ContactPhone),
-    systemPhone: cellString(r.SystemPhone),
-    masterCode: cellString(r.MasterCode),
-    permission: cellString(r.Permission),
-    status: cellString(r.Status),
-    ownerName: cellString(r.OwnerName),
-  }));
+  return rows.map((r) => {
+    if (typeof r.Permission !== 'string' || typeof r.Status !== 'string') {
+      throw new DkCloudIncompleteReadError(
+        'grdEntrySystemList Permission and Status cells must be strings.',
+        {
+          gridId: 'grdEntrySystemList',
+          reason: 'invalid_cell_type',
+        },
+      );
+    }
+    return {
+      id: cellString(r.ID),
+      entrySystemName: cellString(r.EntrySystemName),
+      contactName: cellString(r.ContactName),
+      contactPhone: cellString(r.ContactPhone),
+      systemPhone: cellString(r.SystemPhone),
+      masterCode: cellString(r.MasterCode),
+      permission: r.Permission,
+      status: r.Status,
+      ownerName: cellString(r.OwnerName),
+    };
+  });
 }
 
 /** Reads summary counts from `EntrySystemStatistics.aspx` for an entry system. */
 export async function getStatistics(
   session: DoorKingSession,
   entrySystemId: string,
+  options?: { deadlineAt?: number },
 ): Promise<EntrySystemStats> {
   const url = await session.buildPopupUrl('EntrySystemStatistics.aspx', { id: entrySystemId });
   return withPopupPage(
@@ -94,34 +105,51 @@ export async function getStatistics(
           timeoutMs: session.timeoutMs,
         },
       );
+      const parseCount = (fieldName: string, value: string): number => {
+        const trimmed = value.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          throw new DkCloudIncompleteReadError(
+            `EntrySystemStatistics.aspx field "${fieldName}" was not a valid non-negative integer.`,
+            { screen: 'EntrySystemStatistics.aspx', fieldName, reason: 'invalid_statistics_count' },
+          );
+        }
+        const parsed = Number(trimmed);
+        if (!Number.isSafeInteger(parsed)) {
+          throw new DkCloudIncompleteReadError(
+            `EntrySystemStatistics.aspx field "${fieldName}" exceeded safe integer range.`,
+            { screen: 'EntrySystemStatistics.aspx', fieldName, reason: 'invalid_statistics_count' },
+          );
+        }
+        return parsed;
+      };
       return {
-        residents: Number(raw.residents),
-        vendors: Number(raw.vendors),
-        entryCodes: Number(raw.entryCodes),
-        directoryCodes: Number(raw.directoryCodes),
-        assignedDevices: Number(raw.assignedDevices),
-        massEnabled: Number(raw.massEnabled),
-        areaCodes: Number(raw.areaCodes),
+        residents: parseCount('txtResidents', raw.residents),
+        vendors: parseCount('txtVendors', raw.vendors),
+        entryCodes: parseCount('txtEntryCodes', raw.entryCodes),
+        directoryCodes: parseCount('txtDirectoryCodes', raw.directoryCodes),
+        assignedDevices: parseCount('txtAssignedDevices', raw.assignedDevices),
+        massEnabled: parseCount('txtMassEnabled', raw.massEnabled),
+        areaCodes: parseCount('txtAreaCodes', raw.areaCodes),
       };
     },
-    { timeoutMs: session.timeoutMs },
+    { timeoutMs: session.timeoutMs, deadlineAt: options?.deadlineAt },
   );
 }
 
 /**
- * Verifies that `contract` is fully populated and that `systems` contains an entry system
- * matching `(entrySystemId, wirePhone, masterCode)` whose `status` and `permission` exactly
- * match the contract allowlists.
+ * Verifies that the entry-system allowlists in `contract` are populated and that `systems`
+ * contains an entry system matching `(entrySystemId, wirePhone, masterCode)` whose `status`
+ * and `permission` exactly match those allowlists.
  *
- * Throws `CLOUD_INCOMPLETE_READ` (`reason: 'portal_contract_unverified'`) while any contract
- * value is unset, or `BINDING_MISMATCH` for binding/status/permission rejections.
+ * Throws `CLOUD_INCOMPLETE_READ` (`reason: 'portal_contract_unverified'`) while the
+ * permission/status allowlists are unset, or `BINDING_MISMATCH` for binding/status/permission rejections.
  */
 export function verifyGateBinding(
   systems: EntrySystem[],
   binding: GateBinding,
   contract: PortalContract,
 ): EntrySystem {
-  const verified = assertPortalContractVerified(contract);
+  const verified = assertEntrySystemContract(contract);
   const target = systems.find((sys) => sys.id === binding.entrySystemId);
   if (!target) {
     throw new DkCloudOperationError(
@@ -149,30 +177,33 @@ export function verifyGateBinding(
     );
   }
 
-  const status = target.status.trim();
-  if (!verified.acceptedStatuses.includes(status)) {
+  if (typeof target.status !== 'string' || !verified.acceptedStatuses.includes(target.status)) {
+    const isBlank = typeof target.status !== 'string' || target.status.trim() === '';
     throw new DkCloudOperationError(
       'BINDING_MISMATCH',
-      status === ''
+      isBlank
         ? `DK Cloud entry system "${binding.entrySystemId}" has a missing or blank status.`
-        : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted status (${status}).`,
+        : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted status (${target.status}).`,
       {
-        reason: status === '' ? 'missing_status' : 'unaccepted_status',
+        reason: isBlank ? 'missing_status' : 'unaccepted_status',
         entrySystemId: binding.entrySystemId,
         status: target.status,
       },
     );
   }
 
-  const permission = target.permission.trim();
-  if (!verified.acceptedPermissions.includes(permission)) {
+  if (
+    typeof target.permission !== 'string' ||
+    !verified.acceptedPermissions.includes(target.permission)
+  ) {
+    const isBlank = typeof target.permission !== 'string' || target.permission.trim() === '';
     throw new DkCloudOperationError(
       'BINDING_MISMATCH',
-      permission === ''
+      isBlank
         ? `DK Cloud entry system "${binding.entrySystemId}" has a missing or blank permission.`
-        : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted permission (${permission}).`,
+        : `DK Cloud entry system "${binding.entrySystemId}" has an unaccepted permission (${target.permission}).`,
       {
-        reason: permission === '' ? 'missing_permission' : 'unaccepted_permission',
+        reason: isBlank ? 'missing_permission' : 'unaccepted_permission',
         entrySystemId: binding.entrySystemId,
         permission: target.permission,
       },

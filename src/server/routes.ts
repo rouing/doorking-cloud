@@ -597,6 +597,7 @@ const applyBodySchema = z
     binding: bindingSchema,
     owners: z.array(plannedOwnerBeforeSchema),
     steps: z.array(cloudStepSchema),
+    transferMode: z.enum(['delta', 'full']),
     stepTimeoutMs: itemTimeoutMsSchema,
     grantUntil: timestampSchema,
   })
@@ -762,6 +763,7 @@ export function registerSidecarRoutes<TSession extends ManagedSession>(
             body.binding,
             body.owners,
             body.steps,
+            body.transferMode,
             body.stepTimeoutMs,
             body.grantUntil,
           );

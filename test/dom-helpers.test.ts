@@ -23,6 +23,7 @@ import {
   readOnclickConfirmText,
   readSelectLabels,
   readWebDataGrid,
+  reloadEntrySystemsPage,
   selectGridRowByKey,
   setCheckboxValue,
   setGridCheckboxCell,
@@ -124,7 +125,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
     }
   });
 
-  test('D-07: assertPostBackAccepted rejects Page_IsValid=false and label errors', async () => {
+  test('D-07: assertPostBackAccepted rejects Page_IsValid=false, accepts only contracted success text regardless of colour, and leaves unknown text indeterminate', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     try {
       const page = session.getPage();
@@ -134,6 +135,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
       });
       await assert.rejects(() => assertPostBackAccepted(page), /Directory code required/);
 
+      // Any unknown non-empty message is indeterminate (DkCloudTransportError), never refused-without-effect.
       await page.evaluate(() => {
         window.Page_IsValid = true;
         window.Page_Validators = [];
@@ -142,15 +144,77 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           msg.textContent = 'Error: duplicate directory code';
         }
       });
-      await assert.rejects(() => assertPostBackAccepted(page), DkCloudValidationError);
+      await assert.rejects(() => assertPostBackAccepted(page), DkCloudTransportError);
 
+      // Contracted success text is accepted even when rendered in red error styling.
       await page.evaluate(() => {
         const msg = document.getElementById('lblMsg');
         if (msg) {
-          msg.textContent = 'Saved successfully.';
+          msg.style.color = 'rgb(255, 0, 0)';
+          msg.className = 'error';
+          msg.textContent = 'Resident Saved';
+        }
+      });
+      await assertPostBackAccepted(page, undefined, 'Resident Saved');
+
+      // Without a matching contract value, even 'Resident Saved' stays indeterminate.
+      await assert.rejects(
+        () => assertPostBackAccepted(page, undefined, null),
+        DkCloudTransportError,
+      );
+
+      // Empty label is accepted.
+      await page.evaluate(() => {
+        const msg = document.getElementById('lblMsg');
+        if (msg) {
+          msg.textContent = '';
         }
       });
       await assertPostBackAccepted(page);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('readWebDataGrid accepts only exact unbound-empty shape when opted in and rejects partial shapes', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const table = document.createElement('table');
+        table.id = 'grdEmptyTest';
+        document.body.appendChild(table);
+        const win = window as unknown as { __grids: Record<string, unknown> };
+        win.__grids.grdEmptyTest = {
+          get_columns: () => ({ get_length: () => 0, get_column: () => null }),
+          get_rows: () => ({ get_length: () => -1, get_row: () => null }),
+          get_behaviors: () => ({ get_paging: () => null }),
+        };
+      });
+      const rows = await readWebDataGrid(page, 'grdEmptyTest', {
+        columns: ['Device'],
+        allowUnboundEmpty: true,
+      });
+      assert.deepEqual(rows, []);
+      await assert.rejects(
+        () => readWebDataGrid(page, 'grdEmptyTest', { columns: ['Device'] }),
+        DkCloudIncompleteReadError,
+      );
+
+      // Partial shape (0 cols, 0 rows) is refused even with allowUnboundEmpty.
+      await page.evaluate(() => {
+        const win = window as unknown as { __grids: Record<string, unknown> };
+        win.__grids.grdEmptyTest = {
+          get_columns: () => ({ get_length: () => 0, get_column: () => null }),
+          get_rows: () => ({ get_length: () => 0, get_row: () => null }),
+          get_behaviors: () => ({ get_paging: () => null }),
+        };
+      });
+      await assert.rejects(
+        () =>
+          readWebDataGrid(page, 'grdEmptyTest', { columns: ['Device'], allowUnboundEmpty: true }),
+        DkCloudIncompleteReadError,
+      );
     } finally {
       await session.close();
     }
@@ -178,6 +242,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'alerting button',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               onDispatch: () => {
@@ -286,6 +351,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'delete resident with post-delete alert',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               confirmText: SYNTHETIC_PORTAL_CONTRACT.deleteConfirmTexts.resident ?? undefined,
@@ -333,6 +399,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'clean dismissed confirm',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               confirmText: 'Expected prompt',
@@ -534,6 +601,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'late button save',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               deadlineAt: Date.now() + 80,
@@ -576,6 +644,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'invalid save',
               startTimeoutMs: 10_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 10_000,
               onDispatch: () => {
@@ -597,15 +666,12 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
     const session = await openMockSession(browser, portal.baseUrl);
     try {
       const page = session.getPage();
-      await navigateTree(page, 'EntrySystems', undefined, {
+      await reloadEntrySystemsPage(page, portal.baseUrl, {
         timeoutMs: session.timeoutMs,
-        refresh: true,
       });
       assert.equal(
-        await page.evaluate(
-          () => (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value,
-        ),
-        'tvw_0',
+        await page.evaluate(() => Boolean(document.querySelector('#grdEntrySystemList'))),
+        true,
       );
       await session.ensureAuthenticated();
 
@@ -724,6 +790,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'uncorrelated save',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               onDispatch: () => {
@@ -776,6 +843,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'no-op save after blur postback',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 250,
               onDispatch: () => {
@@ -849,6 +917,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: 'no-op grid commit with child editor blur',
                 startTimeoutMs: 5_000,
+                expectedSuccessMessage: '',
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 250,
                 onDispatch: () => {
@@ -891,6 +960,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: 'save without beginRequest tracking',
                 startTimeoutMs: 5_000,
+                expectedSuccessMessage: '',
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 5_000,
                 onDispatch: () => {
@@ -988,6 +1058,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: selector,
                 startTimeoutMs: 5_000,
+                expectedSuccessMessage: '',
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 500,
                 confirmText,
@@ -1041,6 +1112,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         {
           action: 'our begin with stray end',
           startTimeoutMs: 5_000,
+          expectedSuccessMessage: '',
           finalCheck: NO_FIELD_FINAL_CHECK,
           answerTimeoutMs: 500,
         },
@@ -1161,6 +1233,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: selector,
                 startTimeoutMs: 5_000,
+                expectedSuccessMessage: '',
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 500,
                 confirmText,
@@ -1222,11 +1295,13 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         {
           action: 'slow navigation send',
           startTimeoutMs: 5_000,
+          expectedSuccessMessage: '',
           finalCheck: NO_FIELD_FINAL_CHECK,
           answerTimeoutMs: 5_000,
           deadlineAt: nowOk + 600,
           answerDeadlineAt: nowOk + 5_000,
           allowRedirect: true,
+          deferMessageCheck: true,
           onDispatch: () => {
             dispatched += 1;
           },
@@ -1251,6 +1326,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'slow navigation timeout',
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               deadlineAt: nowTimeout + 600,
@@ -1303,6 +1379,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: id,
               startTimeoutMs: 5_000,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 2_000,
               confirmText,
@@ -1538,6 +1615,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: tc.name,
                 startTimeoutMs: 5_000,
+                expectedSuccessMessage: '',
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 200,
                 allowRedirect: tc.allowRedirect,
@@ -1742,7 +1820,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
     }
   });
 
-  test('Y-8: mock HolidaySchedule.aspx exposes confirm dialog when enabled and omits it when disabled', async () => {
+  test('Y-8: mock HolidaySchedule.aspx exposes live securityLevelWarning handler when enabled and omits it when disabled', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     try {
       await withPopupPage(
@@ -1750,9 +1828,15 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         `${portal.baseUrl}/HolidaySchedule.aspx`,
         '#chkHolidaysForSecurityLevels',
         async (popup) => {
-          const text = await readOnclickConfirmText(popup.locator('#chkHolidaysForSecurityLevels'));
-          assert.equal(SYNTHETIC_PORTAL_CONTRACT.holidayToggleConfirm?.kind, 'dialog');
-          assert.equal(text, SYNTHETIC_PORTAL_CONTRACT.holidayToggleConfirm.text);
+          const onclick = await popup
+            .locator('#chkHolidaysForSecurityLevels')
+            .getAttribute('onclick');
+          assert.match(onclick ?? '', /securityLevelWarning\(this\)/);
+          const fnType = await popup.evaluate(
+            () =>
+              typeof (window as unknown as { securityLevelWarning?: unknown }).securityLevelWarning,
+          );
+          assert.equal(fnType, 'function');
         },
       );
 
@@ -1762,8 +1846,10 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         `${portal.baseUrl}/HolidaySchedule.aspx`,
         '#chkHolidaysForSecurityLevels',
         async (popup) => {
-          const text = await readOnclickConfirmText(popup.locator('#chkHolidaysForSecurityLevels'));
-          assert.equal(text, null);
+          const onclick = await popup
+            .locator('#chkHolidaysForSecurityLevels')
+            .getAttribute('onclick');
+          assert.equal(onclick?.includes('securityLevelWarning'), false);
         },
       );
     } finally {
@@ -2122,6 +2208,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
                 action: 'late save check',
                 startTimeoutMs: 2_000,
                 answerTimeoutMs: 2_000,
+                expectedSuccessMessage: '',
                 onDispatch: () => {
                   dispatched += 1;
                 },
@@ -2311,6 +2398,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 2_000,
               deadlineAt: Date.now() + 250,
+              expectedSuccessMessage: '',
               onDispatch: () => {
                 dispatched += 1;
               },
@@ -2384,6 +2472,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
+          expectedSuccessMessage: '',
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -2447,6 +2536,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2513,6 +2603,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
+          expectedSuccessMessage: '',
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -2569,6 +2660,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 250,
               deadlineAt: Date.now() + 250,
+              expectedSuccessMessage: '',
               finalCheck: {
                 kind: 'form',
                 screen: 'EE1Stall',
@@ -2643,6 +2735,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 250,
               deadlineAt: Date.now() + 250,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2708,6 +2801,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2772,6 +2866,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2873,6 +2968,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               answerTimeoutMs: 250,
               deadlineAt: startedAt + 250,
               confirmText: 'Delete item?',
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2980,6 +3076,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               answerTimeoutMs: 2_000,
               deadlineAt: Date.now() + 2_000,
               confirmText: 'Delete item?',
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3041,6 +3138,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
+          expectedSuccessMessage: '',
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -3106,6 +3204,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3574,6 +3673,178 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         DkCloudTimeoutError,
       );
       assert.equal(isPageUnusable(page), true);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('dispatchWrite blurs a focused form field and aborts Save if blur alters its value', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.setContent(`
+        <input id="txtName" type="text" value="Alice" />
+        <button id="btnSave" type="button">Save</button>
+      `);
+      await page.evaluate(() => {
+        const win = window as unknown as { __blurred?: boolean; __saved?: boolean };
+        win.__blurred = false;
+        win.__saved = false;
+        const input = document.getElementById('txtName') as HTMLInputElement;
+        const btn = document.getElementById('btnSave') as HTMLButtonElement;
+        input.addEventListener('blur', () => {
+          win.__blurred = true;
+          input.value = 'Truncated';
+        });
+        btn.addEventListener('click', () => {
+          win.__saved = true;
+        });
+        input.focus();
+      });
+
+      let dispatched = false;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: page.locator('#btnSave') },
+            {
+              action: 'saving test form',
+              startTimeoutMs: 2_000,
+              answerTimeoutMs: 2_000,
+              expectedSuccessMessage: '',
+              onDispatch: () => {
+                dispatched = true;
+              },
+              finalCheck: {
+                kind: 'form',
+                screen: 'TestForm',
+                fields: [{ kind: 'value', id: 'txtName', value: 'Alice' }],
+              },
+            },
+          ),
+        DkCloudValidationError,
+      );
+
+      const state = await page.evaluate(() => {
+        const win = window as unknown as { __blurred?: boolean; __saved?: boolean };
+        return { blurred: Boolean(win.__blurred), saved: Boolean(win.__saved) };
+      });
+      assert.equal(state.blurred, true);
+      assert.equal(state.saved, false);
+      assert.equal(dispatched, false);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('dispatchWrite refuses deviceDeletePanel whose confirm submit label changed before click', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.setContent(`
+        <div id="pnlDel">
+          Prompt text
+          <input id="btnNo" type="submit" value="Yes" onclick="window.__confirmed = true;" />
+          <input id="btnCancel" type="submit" value="Cancel" />
+        </div>
+      `);
+      let dispatched = false;
+      await assert.rejects(
+        () =>
+          dispatchWrite(
+            page,
+            { kind: 'click', locator: page.locator('#btnNo') },
+            {
+              action: 'clicking vendor delete confirm',
+              startTimeoutMs: 2_000,
+              answerTimeoutMs: 2_000,
+              expectedSuccessMessage: '',
+              onDispatch: () => {
+                dispatched = true;
+              },
+              finalCheck: {
+                kind: 'deviceDeletePanel',
+                panelId: 'pnlDel',
+                expectedText: 'Prompt text',
+                confirmButtonId: 'btnNo',
+                confirmButtonLabel: 'No',
+                cancelButtonId: 'btnCancel',
+                cancelButtonLabel: 'Cancel',
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'unexpected_device_delete_panel',
+      );
+      const confirmed = await page.evaluate(() =>
+        Boolean((window as unknown as { __confirmed?: boolean }).__confirmed),
+      );
+      assert.equal(confirmed, false);
+      assert.equal(dispatched, false);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('waitForAsyncPostBack starts noBeginTimeoutMs after trigger returns and marks page unusable on timeout', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      // 1) A slow trigger taking longer than noBeginTimeoutMs must NOT expire before returning.
+      await waitForAsyncPostBack(
+        page,
+        async () => {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          await page.evaluate(() => {
+            window.__fireEndRequest?.(null, 10);
+          });
+        },
+        { timeoutMs: 5_000, noBeginTimeoutMs: 40 },
+      );
+
+      // 2) After trigger returns with no beginRequest, fail fast and mark the page unusable.
+      await page.evaluate(() => {
+        const win = window as unknown as {
+          __registerGrid: (
+            id: string,
+            cols: string[],
+            rows: Array<Record<string, unknown>>,
+          ) => void;
+        };
+        const tbl = document.createElement('table');
+        tbl.id = 'grdNoBegin';
+        tbl.innerHTML =
+          '<tbody data-ig="x:nb|mkr:rows"><tr data-rowkey="nb1"><td>NoPostback</td></tr></tbody>';
+        document.body.appendChild(tbl);
+        win.__registerGrid('grdNoBegin', ['ID', 'Name'], [{ ID: 'nb1', Name: 'NoPostback' }]);
+        const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance();
+        if (prm) {
+          (
+            prm as unknown as {
+              add_beginRequest: (fn: () => void) => void;
+              remove_beginRequest: (fn: () => void) => void;
+            }
+          ).add_beginRequest = () => {};
+          (
+            prm as unknown as { remove_beginRequest: (fn: () => void) => void }
+          ).remove_beginRequest = () => {};
+        }
+      });
+      const start = Date.now();
+      await assert.rejects(
+        () => selectGridRowByKey(page, 'grdNoBegin', { kind: 'column', name: 'ID' }, 'nb1', 10_000),
+        (err: unknown) =>
+          err instanceof DkCloudTransportError && err.details?.reason === 'selection_no_postback',
+      );
+      const elapsedMs = Date.now() - start;
+      assert.ok(elapsedMs < 5_000, `Expected fast no-begin failure, took ${elapsedMs}ms`);
+      // Page must now be unusable so no late postback can leak into another action.
+      await assert.rejects(
+        () => readWebDataGrid(page, 'grdNoBegin', { columns: ['ID', 'Name'] }),
+        (err: unknown) => err instanceof Error && /unusable/i.test(err.message),
+      );
     } finally {
       await session.close();
     }

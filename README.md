@@ -1,13 +1,15 @@
 # doorking-cloud
 
-> **Status: not approved for live sends.** Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts` (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
+> **Status: partial live verification; not approved for live sends.** `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is checked per capability, so unset fields block only the operations that require them (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
 >
-> Fix these before the first live send:
+> Currently proven and enabled: entry-system permission `use` and empty status `''`, `grdSendData` row key, full-send event `Send All Data`, resident/vendor owner delete prompts (`Are you sure?`), resident card delete panel (`tc_tpResidents_pnlResidentDeviceDeleteNonEnabled` with Yes/Cancel), vendor card delete panel (`tc_tpVendors_pnlVendorDeviceDelete` clicking No/Cancel so deleted cards do not stay enabled), and resident/vendor post-write message contracts (`Resident Saved` / `Vendor Saved` for save and card add, `''` for owner delete and card delete).
 >
-> - The check that only the intended gate is ticked and the click on Send happen in separate browser steps, so the page could change in between.
-> - A session slot is freed before its Chromium process has exited.
-> - `newContext`, `newPage`, `route` and dialog calls have no deadline and could hang.
-> - A field that is still being edited may not be saved before the next click.
+> Still unset (fail closed before writes or sends):
+>
+> - All settings `acceptedSuccessMessages` (settings pages were not write-tested live)
+> - `sendSessionEvents.delta` (delta-send `SessionEvent` string not yet captured)
+>
+> `holidayToggleConfirm` is proven and enabled: `securityLevelWarning(this)` is verified before clicking, switching ON prompts with `TZ<digit>`, and switching OFF asks nothing.
 
 Internal Fastify 5 HTTP sidecar that runs headless Chromium via `playwright-core` to stage and send edits through the **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
 

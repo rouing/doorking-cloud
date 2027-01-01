@@ -2,11 +2,9 @@
 
 ## Live send gate
 
-> **Not approved for live sends.** `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` ships with all live-captured fields unset (`acceptedPermissions`, `acceptedStatuses`, `sendGridRowKey`, `deleteConfirmTexts`, `deviceDeletes`, and `holidayToggleConfirm`).
+> **Partial live verification; not approved for live sends.** `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is verified per capability (`assertEntrySystemContract`, `assertSendGridContract`, `assertSendSessionEventContract`, `assertDeleteConfirmContract`, `assertDeviceDeleteContract`, `assertHolidayToggleContract`, `assertSuccessMessageContract`).
 
-While any field is unset, `assertPortalContractVerified` throws `CLOUD_INCOMPLETE_READ` with `reason: 'portal_contract_unverified'`, blocking every apply and send.
-
-Four hardening items listed in `README.md` must also be fixed before the first live send.
+An unset field throws `CLOUD_INCOMPLETE_READ` with `reason: 'portal_contract_unverified'` and blocks only operations requiring it (plans are checked before the first portal write). Resident and vendor `deviceDeletes.*.panel` and `acceptedSuccessMessages` are enabled. Still unset: all settings `acceptedSuccessMessages` and `sendSessionEvents.delta`.
 
 ## What the sidecar reads and writes
 

@@ -7,12 +7,19 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { describe, test } from 'node:test';
-import { errors, type BrowserContext, type Locator, type Page } from 'playwright-core';
+import {
+  errors,
+  type Browser,
+  type BrowserContext,
+  type Locator,
+  type Page,
+} from 'playwright-core';
 import { canonicalJson } from '../src/sdk/canonical-json.ts';
 import {
   NO_FIELD_FINAL_CHECK,
   cellBoolean,
   dispatchWrite,
+  navigateScheduledTransfers,
   navigateTree,
   readControls,
   readOnclickConfirmText,
@@ -34,7 +41,12 @@ import {
   DkCloudTransportError,
   DkCloudValidationError,
 } from '../src/sdk/errors.ts';
-import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
+import {
+  PRODUCTION_PORTAL_CONTRACT,
+  assertDeviceDeleteContract,
+  assertHolidayToggleContract,
+  assertSendSessionEventContract,
+} from '../src/sdk/portal-contract.ts';
 import { buildHostResolverRulesArg, DoorKingSession } from '../src/sdk/session.ts';
 import type { EntrySystem } from '../src/sdk/types.ts';
 import { SYNTHETIC_PORTAL_CONTRACT } from './fixtures/portal-contract.ts';
@@ -185,81 +197,140 @@ function makeFakeContext(page: Page, onRoute?: (url: string) => void): BrowserCo
 }
 
 describe('W-3 & X-5: verifyGateBinding enforces PortalContract allowlists', () => {
-  test('unset contract refuses preflight with zero writes', () => {
+  test('PRODUCTION_PORTAL_CONTRACT allows live-proven entry system binding and leaves only device deletes unverified', () => {
     const binding = { entrySystemId: '10001', wirePhone: '5550100', masterCode: '1234' };
+    assert.equal(
+      verifyGateBinding(
+        [makeEntrySystem({ permission: 'use', status: '' })],
+        binding,
+        PRODUCTION_PORTAL_CONTRACT,
+      ).id,
+      '10001',
+    );
+
     assert.throws(
-      () => verifyGateBinding([makeEntrySystem()], binding, PRODUCTION_PORTAL_CONTRACT),
+      () =>
+        verifyGateBinding([makeEntrySystem()], binding, {
+          ...SYNTHETIC_PORTAL_CONTRACT,
+          acceptedPermissions: [],
+          acceptedStatuses: [],
+        }),
       (err: unknown) =>
         err instanceof DkCloudIncompleteReadError &&
         err.code === 'CLOUD_INCOMPLETE_READ' &&
-        err.details?.reason === 'portal_contract_unverified',
-    );
-
-    assert.throws(
-      () =>
-        verifyGateBinding([makeEntrySystem()], binding, {
-          ...SYNTHETIC_PORTAL_CONTRACT,
-          sendGridRowKey: null,
-        }),
-      (err: unknown) =>
-        err instanceof DkCloudIncompleteReadError &&
         err.details?.reason === 'portal_contract_unverified' &&
         Array.isArray(err.details.missing) &&
-        err.details.missing.includes('sendGridRowKey'),
+        err.details.missing.includes('acceptedPermissions') &&
+        err.details.missing.includes('acceptedStatuses'),
     );
 
-    assert.throws(
-      () =>
-        verifyGateBinding([makeEntrySystem()], binding, {
-          ...SYNTHETIC_PORTAL_CONTRACT,
-          deviceDeletes: {
-            ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes,
-            vendor: {
-              confirm: null,
-              panel: null,
-            },
-          },
-        }),
-      (err: unknown) =>
-        err instanceof DkCloudIncompleteReadError &&
-        err.details?.reason === 'portal_contract_unverified' &&
-        Array.isArray(err.details.missing) &&
-        err.details.missing.includes('deviceDeletes.vendor.confirm') &&
-        err.details.missing.includes('deviceDeletes.vendor.panel'),
-    );
-
-    assert.throws(
-      () =>
-        verifyGateBinding([makeEntrySystem()], binding, {
-          ...SYNTHETIC_PORTAL_CONTRACT,
-          deviceDeletes: {
-            ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes,
-            resident: {
-              confirm: { kind: 'dialog', text: '   ' },
-              panel: { kind: 'button', id: '   ' },
-            },
-          },
-          holidayToggleConfirm: { kind: 'dialog', text: '  ' },
-        }),
-      (err: unknown) =>
-        err instanceof DkCloudIncompleteReadError &&
-        err.details?.reason === 'portal_contract_unverified' &&
-        Array.isArray(err.details.missing) &&
-        err.details.missing.includes('deviceDeletes.resident.confirm') &&
-        err.details.missing.includes('deviceDeletes.resident.panel') &&
-        err.details.missing.includes('holidayToggleConfirm'),
-    );
-
+    // Unset sendGridRowKey, deviceDeletes, and holidayToggleConfirm must not block verifyGateBinding.
     assert.equal(
       verifyGateBinding([makeEntrySystem()], binding, {
         ...SYNTHETIC_PORTAL_CONTRACT,
+        sendGridRowKey: null,
         deviceDeletes: {
-          resident: { confirm: { kind: 'none' }, panel: { kind: 'none' } },
-          vendor: { confirm: { kind: 'none' }, panel: { kind: 'none' } },
+          resident: { confirm: null, panel: null },
+          vendor: { confirm: null, panel: null },
         },
-        holidayToggleConfirm: { kind: 'none' },
+        holidayToggleConfirm: null,
       }).id,
       '10001',
+    );
+
+    assert.deepEqual(PRODUCTION_PORTAL_CONTRACT.deviceDeletes.resident, {
+      confirm: { kind: 'none' },
+      panel: {
+        kind: 'panel',
+        panelId: 'tc_tpResidents_pnlResidentDeviceDeleteNonEnabled',
+        expectedText: 'Are you sure you want to delete this device?',
+        confirmButtonId: 'tc_tpResidents_btnNonEnabledDeviceDelete_Yes',
+        confirmButtonLabel: 'YES',
+        cancelButtonId: 'tc_tpResidents_btnNonEnabledDeviceDelete_Cancel',
+        cancelButtonLabel: 'CANCEL',
+      },
+    });
+    assert.deepEqual(PRODUCTION_PORTAL_CONTRACT.deviceDeletes.vendor, {
+      confirm: { kind: 'none' },
+      panel: {
+        kind: 'panel',
+        panelId: 'tc_tpVendors_pnlVendorDeviceDelete',
+        expectedText:
+          "After deleting this entry, do you want to return the device back to the enabled list? Yes - this device number will stay enabled. No - this device number will also be removed from the enabled list. Cancel - do nothing, don't delete this entry.",
+        confirmButtonId: 'tc_tpVendors_btnVendorDeviceDeleteNo',
+        confirmButtonLabel: 'No',
+        cancelButtonId: 'tc_tpVendors_btnVendorDeviceDeleteCancel',
+        cancelButtonLabel: 'Cancel',
+      },
+    });
+    assert.deepEqual(assertDeviceDeleteContract(PRODUCTION_PORTAL_CONTRACT, 'resident'), {
+      confirm: { kind: 'none' },
+      panel: {
+        kind: 'panel',
+        panelId: 'tc_tpResidents_pnlResidentDeviceDeleteNonEnabled',
+        expectedText: 'Are you sure you want to delete this device?',
+        confirmButtonId: 'tc_tpResidents_btnNonEnabledDeviceDelete_Yes',
+        confirmButtonLabel: 'YES',
+        cancelButtonId: 'tc_tpResidents_btnNonEnabledDeviceDelete_Cancel',
+        cancelButtonLabel: 'CANCEL',
+      },
+    });
+    assert.deepEqual(
+      assertDeviceDeleteContract(PRODUCTION_PORTAL_CONTRACT, 'vendor'),
+      PRODUCTION_PORTAL_CONTRACT.deviceDeletes.vendor,
+    );
+    const holidayContract = assertHolidayToggleContract(PRODUCTION_PORTAL_CONTRACT);
+    assert.equal(holidayContract.kind, 'function');
+    if (holidayContract.kind === 'function') {
+      assert.equal(holidayContract.functionName, 'securityLevelWarning');
+      assert.equal(
+        holidayContract.enableConfirmPattern.test(
+          'Enabling Holidays for Security Levels will make\nTZ4 the Holiday schedule on All Security Levels.\nAre you sure?',
+        ),
+        true,
+      );
+      assert.equal(
+        holidayContract.enableConfirmPattern.test(
+          'Enabling Holidays for Security Levels will make\nTZ10 the Holiday schedule on All Security Levels.\nAre you sure?',
+        ),
+        false,
+      );
+    }
+    assert.equal(
+      assertSendSessionEventContract(PRODUCTION_PORTAL_CONTRACT, 'full'),
+      'Send All Data',
+    );
+    assert.throws(
+      () => assertSendSessionEventContract(PRODUCTION_PORTAL_CONTRACT, 'delta'),
+      (err: unknown) =>
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'portal_contract_unverified',
+    );
+
+    // Untrimmed status/permission values must not match exact allowlists.
+    assert.throws(
+      () =>
+        verifyGateBinding(
+          [makeEntrySystem({ permission: ' use ', status: '' })],
+          binding,
+          PRODUCTION_PORTAL_CONTRACT,
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudOperationError &&
+        err.code === 'BINDING_MISMATCH' &&
+        err.details?.reason === 'unaccepted_permission',
+    );
+    assert.throws(
+      () =>
+        verifyGateBinding(
+          [makeEntrySystem({ permission: 'use', status: '   ' })],
+          binding,
+          PRODUCTION_PORTAL_CONTRACT,
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudOperationError &&
+        err.code === 'BINDING_MISMATCH' &&
+        err.details?.reason === 'missing_status',
     );
   });
 
@@ -685,6 +756,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
       {
         action: 'save resident',
         startTimeoutMs: 5_000,
+        expectedSuccessMessage: '',
         finalCheck: NO_FIELD_FINAL_CHECK,
         answerTimeoutMs: 5_000,
         deadlineAt: Date.now() + 5000,
@@ -730,6 +802,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'disabled save',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             deadlineAt: Date.now() + 100,
@@ -765,6 +838,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'late trial save',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             get deadlineAt() {
@@ -837,6 +911,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'delete resident',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -871,6 +946,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'unexpected alert',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -906,6 +982,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'duplicate confirm',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -943,6 +1020,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'grid commit',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -986,6 +1064,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'server rejected commit',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -993,7 +1072,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
             },
           },
         ),
-      DkCloudValidationError,
+      DkCloudTransportError,
     );
     assert.equal(dispatched, 1);
 
@@ -1020,6 +1099,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'missing confirm delete',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -1052,6 +1132,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'click timeout',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -1305,6 +1386,7 @@ describe('Y-4: postback in progress refusal', () => {
           {
             action: 'blocked write',
             startTimeoutMs: 5_000,
+            expectedSuccessMessage: '',
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -1390,6 +1472,68 @@ describe('W-12, W-23: readControls, navigateTree, withPopupPage, and withCleanup
     );
   });
 
+  test('navigateScheduledTransfers refuses blank entrySystemId and changed hdnEntrySystemID with zero clicks', async () => {
+    let clicks = 0;
+    const { page: emptyPage } = makeFakePage({
+      evaluateImpl: async () => {
+        clicks += 1;
+        return { ok: true, value: null };
+      },
+    });
+    for (const badId of ['', '   ']) {
+      await assert.rejects(
+        () => navigateScheduledTransfers(emptyPage, badId),
+        DkCloudIncompleteReadError,
+      );
+    }
+    assert.equal(clicks, 0);
+
+    let activeSysId = '10001';
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => {
+        if (id === 'hdnEntrySystemID') {
+          return { value: activeSysId };
+        }
+        return {
+          click: () => {
+            clicks += 1;
+          },
+        };
+      },
+    };
+    try {
+      const { page: driftPage } = makeFakePage({
+        evaluateImpl: async (fn: unknown, arg?: unknown) => {
+          const src = String(fn);
+          if (src.includes('hdnUpdateWarning')) {
+            return { ok: true, value: null };
+          }
+          if (src.includes('add_endRequest')) {
+            return { ok: true, isLogin: false };
+          }
+          if (src.includes('__dkPostBackQueue')) {
+            return { error: null };
+          }
+          if (src.includes('expectedSysId')) {
+            activeSysId = '99999';
+            return (fn as (input: unknown) => unknown)(arg);
+          }
+          if (src.includes('includes("\'sSchedTrans\'")')) {
+            return { found: true, alreadyLoaded: false, targetId: 'tvw_1' };
+          }
+          return activeSysId;
+        },
+      });
+      await assert.rejects(
+        () => navigateScheduledTransfers(driftPage, '10001'),
+        /hdnEntrySystemID changed before clicking sSchedTrans/,
+      );
+      assert.equal(clicks, 0);
+    } finally {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
   test('navigateTree refresh forces click and asserts marker, hdnEntrySystemID, and selected node', async () => {
     let clicked = false;
     let verifyStage = 0;
@@ -1530,5 +1674,136 @@ describe('W-26: DkCloudConflictError shape', () => {
     assert.equal(err.statusCode, 409);
     assert.deepEqual(err.activeSendSlots, ['A', 'C']);
     assert.equal('bindingMismatch' in err, false);
+  });
+});
+
+describe('Bounded context, route, and page creation', () => {
+  test('createContext times out stalled newContext and closes late-resolved context', async () => {
+    const resolveContext = Promise.withResolvers<BrowserContext>();
+    const lateClosed = Promise.withResolvers<void>();
+    let wedgedCalled = false;
+    const fakeBrowser = {
+      newContext: () => resolveContext.promise,
+    } as unknown as Browser;
+
+    await assert.rejects(
+      () =>
+        DoorKingSession.createContext(fakeBrowser, {
+          baseUrl: 'https://access.doorking.com',
+          timeoutMs: 30,
+          onBrowserWedged: () => {
+            wedgedCalled = true;
+          },
+        }),
+      DkCloudTimeoutError,
+    );
+    assert.equal(wedgedCalled, true);
+
+    resolveContext.resolve({
+      close: async () => {
+        lateClosed.resolve();
+      },
+    } as unknown as BrowserContext);
+    await lateClosed.promise;
+  });
+
+  test('createContext times out stalled route installation and closes context', async () => {
+    let contextClosed = false;
+    const fakeContext = {
+      route: () => new Promise<void>(() => {}),
+      close: async () => {
+        contextClosed = true;
+      },
+    } as unknown as BrowserContext;
+    const fakeBrowser = {
+      newContext: async () => fakeContext,
+    } as unknown as Browser;
+
+    await assert.rejects(
+      () =>
+        DoorKingSession.createContext(fakeBrowser, {
+          baseUrl: 'https://access.doorking.com',
+          timeoutMs: 30,
+        }),
+      DkCloudTimeoutError,
+    );
+    assert.equal(contextClosed, true);
+  });
+
+  test('createContext reports wedged browser when context close times out after failed route', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let wedged = false;
+    const closeStarted = Promise.withResolvers<void>();
+    const fakeContext = {
+      route: async () => {
+        throw new Error('route failed');
+      },
+      close: () => {
+        closeStarted.resolve();
+        return new Promise<void>(() => {});
+      },
+    } as unknown as BrowserContext;
+    const fakeBrowser = {
+      newContext: async () => fakeContext,
+    } as unknown as Browser;
+
+    const pending = DoorKingSession.createContext(fakeBrowser, {
+      baseUrl: 'https://access.doorking.com',
+      timeoutMs: 50,
+      onBrowserWedged: () => {
+        wedged = true;
+      },
+    });
+    const assertion = assert.rejects(() => pending, /route failed/);
+    await closeStarted.promise;
+    t.mock.timers.tick(10_001);
+    await assertion;
+    assert.equal(wedged, true);
+  });
+
+  test('loginOnContext and withPopupPage time out stalled newPage and close late-resolved page', async () => {
+    for (const mode of ['login', 'popup'] as const) {
+      const resolvePage = Promise.withResolvers<Page>();
+      const lateClosed = Promise.withResolvers<void>();
+      const fakeContext = {
+        newPage: () => resolvePage.promise,
+        close: async () => undefined,
+      } as unknown as BrowserContext;
+
+      if (mode === 'login') {
+        await assert.rejects(
+          () =>
+            DoorKingSession.loginOnContext(fakeContext, {
+              username: 'u1',
+              password: 'pw',
+              browser: {} as Browser,
+              timeoutMs: 30,
+            }),
+          DkCloudTimeoutError,
+        );
+      } else {
+        await assert.rejects(
+          () =>
+            withPopupPage(
+              fakeContext,
+              'https://access.doorking.com/SessionLog.aspx',
+              '#grdSessionLog',
+              async () => 'never',
+              { timeoutMs: 30 },
+            ),
+          DkCloudTimeoutError,
+        );
+      }
+
+      const latePage = {
+        close: async () => {
+          lateClosed.resolve();
+        },
+        isClosed: () => false,
+        url: () => 'https://access.doorking.com/',
+      } as unknown as Page;
+      resolvePage.resolve(latePage);
+      await lateClosed.promise;
+    }
   });
 });

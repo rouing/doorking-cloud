@@ -5,7 +5,7 @@ description: Internal Fastify 5 HTTP service that stages and sends edits through
 
 `doorking-cloud` is an internal Fastify 5 HTTP service that runs headless Chromium via `playwright-core` to stage and send edits through the **DoorKing DK Cloud Entry System Manager** (`https://access.doorking.com`).
 
-> **Status: not approved for live sends.** Every apply and send is refused until the portal's real labels and permission values are captured in `src/sdk/portal-contract.ts` (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
+> **Status: partial live verification; not approved for live sends.** `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is checked per capability, so unset fields refuse only operations that need them (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`). Entry-system permission `use` and empty status `''`, `grdSendData` row key, full-send event `Send All Data`, owner delete prompts (`Are you sure?`), `holidayToggleConfirm` (`securityLevelWarning(this)`), resident and vendor `deviceDeletes.*.panel`, and resident/vendor `acceptedSuccessMessages` are enabled; settings `acceptedSuccessMessages` and `sendSessionEvents.delta` remain unset and fail closed before writes or sends.
 
 Only `doorking-api` connects to this service, over an internal Docker network with a shared 64-character hexadecimal token (`X-Internal-Token`). Pulls and live relay control stay on SOAP inside `doorking-api`. There is no cloud-only push.
 

@@ -155,6 +155,7 @@ export const defaultOperationBackend: OperationBackend<DoorKingSession> = {
   async checkActiveSendSlots(session, entrySystemId, deadlineAt) {
     const sched = await getScheduledTransfers(
       session,
+      entrySystemId,
       deadlineAt !== undefined ? { deadlineAt } : undefined,
     );
     return getActiveSendSlots(sched, entrySystemId);
@@ -200,6 +201,7 @@ interface CardNotesJobState {
 interface OperationRecord<TSession> {
   operationId: string;
   binding: GateBinding;
+  transferMode: 'delta' | 'full' | null;
   phase: OperationPhase;
   applyCompleted: boolean;
   progress: {
@@ -292,9 +294,49 @@ const ALLOWED_ERROR_DETAIL_KEYS: Record<string, true> = {
   length: true,
   max: true,
   min: true,
+  missing: true,
   phase: true,
   command: true,
+  tab: true,
+  directoryCode: true,
+  deviceNumber: true,
+  stillPresent: true,
+  actualResidents: true,
+  expectedResidents: true,
+  actualVendors: true,
+  expectedVendors: true,
+  actualDevices: true,
+  expectedDevices: true,
 };
+
+const PARTIAL_APPLY_PRESERVED_KEYS = [
+  'conflicts',
+  'tab',
+  'directoryCode',
+  'deviceNumber',
+  'stillPresent',
+  'actualResidents',
+  'expectedResidents',
+  'actualVendors',
+  'expectedVendors',
+  'actualDevices',
+  'expectedDevices',
+] as const;
+
+function collectPreservedPartialDetails(
+  rawDetails: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const preserved: Record<string, unknown> = {};
+  if (rawDetails === undefined) {
+    return preserved;
+  }
+  for (const key of PARTIAL_APPLY_PRESERVED_KEYS) {
+    if (rawDetails[key] !== undefined) {
+      preserved[key] = rawDetails[key];
+    }
+  }
+  return preserved;
+}
 
 /**
  * Maps an error to a secret-safe {@link SidecarOperationError} using static
@@ -404,6 +446,7 @@ export class OperationManager<TSession = DoorKingSession> {
     const op: OperationRecord<TSession> = {
       operationId,
       binding: normalizedBinding,
+      transferMode: null,
       phase: 'preflight',
       applyCompleted: false,
       progress: { completed: 0, total: 1, skipped: 0 },
@@ -478,6 +521,7 @@ export class OperationManager<TSession = DoorKingSession> {
     binding: GateBinding,
     owners: PlannedOwnerBefore[],
     steps: CloudStep[],
+    transferMode: 'delta' | 'full',
     stepTimeoutMs: number,
     grantUntil: number,
   ): OperationAcceptedResponse {
@@ -490,6 +534,7 @@ export class OperationManager<TSession = DoorKingSession> {
       command: 'apply',
       operationId,
       binding: normalizedBinding,
+      transferMode,
       owners,
       steps,
     });
@@ -516,13 +561,14 @@ export class OperationManager<TSession = DoorKingSession> {
     }
 
     op.cardNotes = null;
+    op.transferMode = transferMode;
     op.commands.apply = hash;
     this.grantLease(op, grantUntil);
     op.phase = 'applying';
     op.progress = { completed: 0, total: steps.length, skipped: 0 };
     op.error = null;
     this.launchWork(op, () =>
-      this.executeApply(op, normalizedBinding, owners, steps, stepTimeoutMs),
+      this.executeApply(op, normalizedBinding, owners, steps, transferMode, stepTimeoutMs),
     );
     return {
       operationId,
@@ -574,6 +620,13 @@ export class OperationManager<TSession = DoorKingSession> {
     const repeat = this.checkCommandIdempotency(op, 'transmit', hash);
     if (repeat !== null) {
       return repeat;
+    }
+    if (op.transferMode !== null && op.transferMode !== transferMode) {
+      throw new DkCloudOperationError(
+        'OPERATION_PAYLOAD_MISMATCH',
+        `Transmit transferMode "${transferMode}" does not match apply transferMode "${op.transferMode}".`,
+        { command: 'transmit' },
+      );
     }
     if (op.work !== null) {
       throw new DkCloudBusyError(`Operation ${operationId} is busy running another command.`);
@@ -1380,6 +1433,7 @@ export class OperationManager<TSession = DoorKingSession> {
     binding: GateBinding,
     owners: PlannedOwnerBefore[],
     steps: CloudStep[],
+    transferMode: 'delta' | 'full',
     stepTimeoutMs: number,
   ): Promise<void> {
     try {
@@ -1402,6 +1456,7 @@ export class OperationManager<TSession = DoorKingSession> {
       }
       const activeStepIndices = new Map<string, number>();
       await this.backend.runApplyPlan(session, binding.entrySystemId, owners, steps, {
+        transferMode,
         deadlineAt: op.grantUntil,
         stepTimeoutMs,
         expectedDirectory: op.preflightProjection.directoryIndex,
@@ -1495,13 +1550,22 @@ export class OperationManager<TSession = DoorKingSession> {
     } catch (error) {
       if (op.appliedSteps.length > 0 && !this.isCancelRequested(op)) {
         const message = error instanceof Error ? error.message : 'Partial apply failure.';
-        const reason = error instanceof DkCloudError ? error.code : undefined;
+        const rawDetails = error instanceof DkCloudError ? error.details : undefined;
+        const preservedDetails = collectPreservedPartialDetails(rawDetails);
+        const rawReason = rawDetails?.reason;
+        const reason =
+          typeof rawReason === 'string' && rawReason.trim() !== ''
+            ? rawReason
+            : error instanceof DkCloudError
+              ? error.code
+              : undefined;
         this.settleFailure(
           op,
           new DkCloudOperationError(
             'CLOUD_PARTIAL_APPLY',
             message,
             {
+              ...preservedDetails,
               appliedStepCount: op.appliedSteps.length,
               ...(op.progress.currentStep !== undefined
                 ? { failedStepId: op.progress.currentStep }

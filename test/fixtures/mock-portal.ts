@@ -72,10 +72,16 @@ export interface MockPortalState {
   deviceDeletePanel?: boolean;
   /** When `false`, `#chkHolidaysForSecurityLevels` emits no browser `confirm()` dialog (default: `true`). */
   holidayToggleDialog?: boolean;
+  /** Optional wording override for `securityLevelWarning`'s `confirm(...)` prompt. */
+  holidayToggleWordingOverride?: string;
   /** Optional override for `grdSendData` columns on `SendData.aspx`. */
   sendGridColumns?: string[];
   /** Optional override for `grdSendData` rows on `SendData.aspx`. */
   sendGridRows?: Array<Record<string, unknown>>;
+  /** Optional onclick attribute injected on `#btnOK` for shape-mismatch tests. */
+  sendOkOnclick?: string;
+  /** Optional onclick attribute injected on `#btnClear` for shape-mismatch tests. */
+  sendClearOnclick?: string;
   /** Optional page size enabling paging on `grdSendData`. */
   sendGridPageSize?: number;
   /** When `true`, paging to the last page of `grdSendData` acknowledges postback while staying put. */
@@ -98,6 +104,8 @@ export interface MockPortalState {
   sortDirectoryByCode?: boolean;
   /** When `true`, newly added owners remain hidden from the grid until TreeView refresh (CC-5). */
   hideNewOwnersUntilReload?: boolean;
+  /** When `true`, resident update Save answers `Resident Saved` without persisting changes. */
+  dropResidentUpdateSave?: boolean;
   /** Persistent `Relays.aspx` rows keyed by relay index `0..18`. */
   relays: Record<number, { header: string; holdOpen: boolean; description: string; time: string }>;
   /** Persistent `HoldOpen` slots driving read-only `chkRelayHoldOpen_*` indicators on `Relays.aspx`. */
@@ -472,20 +480,35 @@ function renderLoginPage(errorMessage = ''): string {
 function renderDeviceDeleteControls(
   tab: 'resident' | 'vendor',
   buttonId: string,
-  yesId: string,
+  panelId: string,
+  confirmId: string,
+  cancelId: string,
   label: string,
   confirmText: string,
   state: MockPortalState,
+  vendorYesId?: string,
 ): string {
-  const hasDialog = state.deviceDeleteDialog !== false;
-  const hasPanel = Boolean(state.deviceDeletePanel);
+  const hasDialog = state.deviceDeleteDialog === true;
+  const hasPanel = state.deviceDeletePanel !== false;
   const body = hasPanel
-    ? `document.getElementById('${yesId}').style.display='inline-block'; window.__fireEndRequest(null);`
+    ? `document.getElementById('${panelId}').style.display='block'; window.__fireEndRequest(null);`
     : `window.__delDevice('${tab}'); window.__fireEndRequest(null);`;
-  const onclick = hasDialog ? `if (confirm('${confirmText}')) { ${body} }` : body;
+  const onclickAttr =
+    state.deviceDeleteDialog !== undefined
+      ? ` onclick="${hasDialog ? `if (confirm('${confirmText}')) { ${body} }` : body}"`
+      : '';
+  const panelInner =
+    tab === 'vendor' && vendorYesId !== undefined
+      ? `After deleting this entry, do you want to return<br />the device back to the enabled list?<br />Yes - this device number will stay enabled.<br />No - this device number will also be removed from the<br />enabled list.<br />Cancel - do nothing, don't delete this entry.` +
+        `<input id="${vendorYesId}" type="submit" value="Yes" onclick="window.__vendorDeleteKeptEnabled = true; window.__delDevice('${tab}'); document.getElementById('${panelId}').style.display='none'; window.__fireEndRequest(null);" />` +
+        `<input id="${confirmId}" type="submit" value="No" onclick="window.__delDevice('${tab}'); document.getElementById('${panelId}').style.display='none'; window.__fireEndRequest(null);" />` +
+        `<input id="${cancelId}" type="submit" value="Cancel" onclick="document.getElementById('${panelId}').style.display='none'; window.__fireEndRequest(null);" />`
+      : `<p>Are you sure you want to delete this device?</p>` +
+        `<input id="${confirmId}" type="submit" value="Yes" onclick="window.__delDevice('${tab}'); document.getElementById('${panelId}').style.display='none'; window.__fireEndRequest(null);" />` +
+        `<input id="${cancelId}" type="submit" value="Cancel" onclick="document.getElementById('${panelId}').style.display='none'; window.__fireEndRequest(null);" />`;
   return [
-    `<button id="${buttonId}" type="button" onclick="${onclick}">${label}</button>`,
-    `<input id="${yesId}" type="button" value="Yes" style="display:none" onclick="window.__delDevice('${tab}'); this.style.display='none'; window.__fireEndRequest(null);" />`,
+    `<input id="${buttonId}" type="submit" value="${escapeHtml(label)}" data-dev-del-tab="${tab}" data-dev-del-panel="${panelId}" data-dev-del-yes="${confirmId}" data-dev-del-has-panel="${String(hasPanel)}"${onclickAttr} />`,
+    `<div id="${panelId}" style="display:none">${panelInner}</div>`,
   ].join('\n      ');
 }
 
@@ -505,12 +528,21 @@ function isRelayControlVisible(state: MockPortalState, relayIndex: number): bool
   return false;
 }
 
-function renderMainPage(state: MockPortalState): string {
+interface SessionDirectorySnapshot {
+  residentRows?: Array<Record<string, unknown>>;
+  vendorRows?: Array<Record<string, unknown>>;
+  residentDevices?: Array<Record<string, unknown>>;
+  vendorDevices?: Array<Record<string, unknown>>;
+}
+
+function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapshot): string {
   const specialKey = `rk'1"2\\3]`;
   const residentDeviceDelete = renderDeviceDeleteControls(
     'resident',
     'tc_tpResidents_btn_Resident_DeviceDelete',
+    'tc_tpResidents_pnlResidentDeviceDeleteNonEnabled',
     'tc_tpResidents_btnNonEnabledDeviceDelete_Yes',
+    'tc_tpResidents_btnNonEnabledDeviceDelete_Cancel',
     'Del Dev',
     'Delete device?',
     state,
@@ -518,10 +550,13 @@ function renderMainPage(state: MockPortalState): string {
   const vendorDeviceDelete = renderDeviceDeleteControls(
     'vendor',
     'tc_tpVendors_btn_Vendor_DeviceDelete',
-    'tc_tpVendors_btnNonEnabledDeviceDelete_Yes',
+    'tc_tpVendors_pnlVendorDeviceDelete',
+    'tc_tpVendors_btnVendorDeviceDeleteNo',
+    'tc_tpVendors_btnVendorDeviceDeleteCancel',
     'Del VDev',
     'Delete vendor device?',
     state,
+    'tc_tpVendors_btnVendorDeviceDeleteYes',
   );
   return `<!DOCTYPE html>
 <html>
@@ -537,7 +572,9 @@ function renderMainPage(state: MockPortalState): string {
   <input id="hdnLocalUser" type="hidden" value="False" />
   <input id="hdnUpdateWarning" type="hidden" value="n" />
   <input id="tvw_SelectedNode" type="hidden" value="" />
-  <input id="hdnEntrySystemID" type="hidden" value="10001" />
+  <input id="hdnEntrySystemID" type="hidden" value="" />
+  <input id="__VIEWSTATE" type="hidden" value="mock-viewstate-payload" />
+  <input id="__EVENTVALIDATION" type="hidden" value="mock-eventvalidation-payload" />
   <button id="imgBtnLogout" type="button" onclick="window.__fireEndRequest(null); setTimeout(() => { location.href = '/'; }, 15);">Logout</button>
 
   <nav id="tvw">
@@ -585,7 +622,7 @@ function renderMainPage(state: MockPortalState): string {
     <button id="btn_Resident_Add" type="button" onclick="window.__startAddOwner(window.__activeTab || 'resident'); fetch('/__action?name=openAddResident'); window.__fireEndRequest(null);">Add</button>
     <button id="btn_Resident_Search" type="button" onclick="document.getElementById('search-panel').style.display='block'; window.__fireEndRequest(null);">Search</button>
     <button id="btn_Resident_Settings" type="button" onclick="window.__fireEndRequest(null);">Settings</button>
-    <button id="btn_Resident_DevAdd" type="button" onclick="window.__fireEndRequest(null);">Add Device</button>
+    <button id="btn_Resident_DevAdd" type="button" onclick="['tc_tpResidents_hdnResidentDeviceID','tc_tpVendors_hdnVendorDeviceID'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = '0'; }); ['tc_tpResidents_txtResident_DeviceAdd','tc_tpResidents_txtResident_DeviceNote','tc_tpVendors_txtVendor_DeviceAdd','tc_tpVendors_txtVendor_DeviceNote'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ''; }); window.__fireEndRequest(null);">Add Device</button>
     <input id="txtResidentHeader" value="Resident" />
     <input id="txtVendorHeader" value="Vendor" />
     <button id="btnResidentSettingsSave" type="button" onclick="window.__fireEndRequest(null);">Save Settings</button>
@@ -593,6 +630,11 @@ function renderMainPage(state: MockPortalState): string {
 
     <div id="tab-resident">
       <span id="tc_tpResidents_lblResidentsMsg"></span>
+      <input id="tc_tpResidents_hdnResidentID" type="hidden" value="0" />
+      <input id="tc_tpResidents_hdnResidentDeviceID" type="hidden" value="0" />
+      <input id="tc_tpResidents_hdnResidentDeviceType" type="hidden" value="" />
+      <input id="tc_tpResidents_hdnResidentDeviceSL" type="hidden" value="" />
+      <input id="tc_tpResidents_hdnResidentDeviceNo" type="hidden" value="" />
       <table id="tc_tpResidents_grdResidents"><tbody data-ig="x:res|mkr:rows"></tbody></table>
       <input id="tc_tpResidents_txtResident_Name" />
       <input id="tc_tpResidents_chkResident_Hide" type="checkbox" />
@@ -610,27 +652,32 @@ function renderMainPage(state: MockPortalState): string {
       ${residentDeviceDelete}
       <button id="tc_tpResidents_btn_Resident_Save" type="button" onclick="if (window.__saveOwner('resident') !== false) { fetch('/__action?name=saveResident'); window.__fireEndRequest(null); } else { window.__fireEndRequest('Security Level is required.'); }">Save</button>
       <button id="tc_tpResidents_btn_Resident_Cancel" type="button" onclick="window.__cancelOwner('resident'); window.__fireEndRequest(null);">Cancel</button>
-      <button id="tc_tpResidents_btn_Resident_Delete" type="button" onclick="if (confirm('Delete resident?')) { window.__delOwner('resident'); fetch('/__action?name=deleteResident'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete</button>
+      <button id="tc_tpResidents_btn_Resident_Delete" type="button" style="display:none" onclick="if (confirm('Delete resident?')) { window.__delOwner('resident'); fetch('/__action?name=deleteResident'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete</button>
       <table id="tc_tpResidents_grdResidentDeviceList"><tbody data-ig="x:rdev|mkr:rows"></tbody></table>
     </div>
 
     <div id="tab-vendor" style="display:none">
       <span id="tc_tpVendors_lblVendorsMsg"></span>
+      <input id="tc_tpVendors_hdnVendorID" type="hidden" value="0" />
+      <input id="tc_tpVendors_hdnVendorDeviceID" type="hidden" value="0" />
+      <input id="tc_tpVendors_hdnVendorDeviceType" type="hidden" value="" />
+      <input id="tc_tpVendors_hdnVendorDeviceSL" type="hidden" value="" />
+      <input id="tc_tpVendors_hdnVendorDeviceNo" type="hidden" value="" />
       <table id="tc_tpVendors_grdVendors"><tbody data-ig="x:ven|mkr:rows"></tbody></table>
-      <input id="tc_tpVendors_txtVendor_Name" />
+      <input id="tc_tpVendors_txtVendor_Name" maxlength="15" />
       <input id="tc_tpVendors_txtVendor_DirectoryCode" maxlength="4" />
-      <input id="tc_tpVendors_txtVendor_EntryCode" />
-      <input id="tc_tpVendors_txtVendor_SecurityLevel" />
+      <input id="tc_tpVendors_txtVendor_EntryCode" maxlength="4" />
+      <input id="tc_tpVendors_txtVendor_SecurityLevel" maxlength="2" />
       <input id="tc_tpVendors_txtVendor_Floor" maxlength="50" />
-      <input id="tc_tpVendors_txtVendor_ElevatorRef" />
-      <input id="tc_tpVendors_txtVendor_Notes" />
+      <input id="tc_tpVendors_txtVendor_ElevatorRef" maxlength="2" />
+      <input id="tc_tpVendors_txtVendor_Notes" maxlength="80" />
       <input id="tc_tpVendors_txtVendor_DeviceAdd" maxlength="5" />
       <input id="tc_tpVendors_txtVendor_DeviceNote" maxlength="80" />
       <button id="tc_tpVendors_btn_Vendor_DeviceAdd" type="button" onclick="window.__addDevice('vendor'); window.__fireEndRequest(null);">Add VDev</button>
       ${vendorDeviceDelete}
       <button id="tc_tpVendors_btn_Vendor_Save" type="button" onclick="if (window.__saveOwner('vendor') !== false) { fetch('/__action?name=saveVendor'); window.__fireEndRequest(null); } else { window.__fireEndRequest('Security Level is required.'); }">Save V</button>
       <button id="tc_tpVendors_btn_Vendor_Cancel" type="button" onclick="window.__cancelOwner('vendor'); window.__fireEndRequest(null);">Cancel V</button>
-      <button id="tc_tpVendors_btn_Vendor_Delete" type="button" onclick="if (confirm('Delete vendor?')) { window.__delOwner('vendor'); fetch('/__action?name=deleteVendor'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete V</button>
+      <button id="tc_tpVendors_btn_Vendor_Delete" type="button" style="display:none" onclick="if (confirm('Delete vendor?')) { window.__delOwner('vendor'); fetch('/__action?name=deleteVendor'); if (window.__postDeleteAlert) { alert(window.__postDeleteAlert); } window.__fireEndRequest(null); }">Delete V</button>
       <table id="tc_tpVendors_grdVendorDeviceList"><tbody data-ig="x:vdev|mkr:rows"></tbody></table>
     </div>
 
@@ -825,20 +872,20 @@ function renderMainPage(state: MockPortalState): string {
 
   <script>
     const SPECIAL_KEY = "${specialKey.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}";
-    window.__residentRows = ${JSON.stringify(state.residentRows ?? null)} || [
+    window.__residentRows = ${JSON.stringify(synced?.residentRows ?? state.residentRows ?? null)} || [
       { ID: 'r1', Name: 'Alice', Hide: false, AreaCode: '555', Phone: '0101', DirectoryCode: '101', EntryCode: '1234', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' },
       { ID: SPECIAL_KEY, Name: 'Special', Hide: false, AreaCode: '555', Phone: '0102', DirectoryCode: '102', EntryCode: '5678', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' }
     ];
-    window.__vendorRows = ${JSON.stringify(state.vendorRows ?? null)} || [
+    window.__vendorRows = ${JSON.stringify(synced?.vendorRows ?? state.vendorRows ?? null)} || [
       { ID: 'v1', Name: 'Acme', DirectoryCode: '900', EntryCode: '4321', SecurityLevel: '02', DeviceType: 'C', Device: '', MultiDevice: ' ', Floor: '', ElevatorRefno: '', Notes: '', ExtraDevices: '' }
     ];
-    window.__residentDevices = ${JSON.stringify(state.residentDevices ?? null)} || [
+    window.__residentDevices = ${JSON.stringify(synced?.residentDevices ?? state.residentDevices ?? null)} || [
       { ResidentID: 'r1', DeviceID: 'rd1', DeviceType: 'C', Device: '12345', Notes: 'Gate card' },
       { ResidentID: 'r1', DeviceID: 'rd2', DeviceType: 'C', Device: '23456', Notes: 'Spare card 1' },
       { ResidentID: 'r1', DeviceID: 'rd3', DeviceType: 'C', Device: '34567', Notes: 'Spare card 2' },
       { ResidentID: SPECIAL_KEY, DeviceID: 'rd4', DeviceType: 'C', Device: '99999', Notes: 'Special card' }
     ];
-    window.__vendorDevices = ${JSON.stringify(state.vendorDevices ?? null)} || [{ VendorID: 'v1', DeviceID: 'vd1', DeviceType: 'C', Device: '54321', Notes: 'Vendor card' }];
+    window.__vendorDevices = ${JSON.stringify(synced?.vendorDevices ?? state.vendorDevices ?? null)} || [{ VendorID: 'v1', DeviceID: 'vd1', DeviceType: 'C', Device: '54321', Notes: 'Vendor card' }];
 
     window.__registerGrid('grdEntrySystemList', ['ID','EntrySystemName','ContactName','ContactPhone','SystemPhone','MasterCode','Permission','Status','OwnerName'], [
       { ID: '10001', EntrySystemName: 'Synthetic Gate', ContactName: 'Ops', ContactPhone: '5550100', SystemPhone: '555-0100', MasterCode: '1234', Permission: 'Full Access', Status: 'Active', OwnerName: 'Owner' }
@@ -851,8 +898,34 @@ function renderMainPage(state: MockPortalState): string {
     window.__selectedOwnerId = { resident: '', vendor: '' };
     window.__selectedDeviceId = { resident: '', vendor: '' };
     window.__addingOwner = { resident: false, vendor: false };
-    window.__ownerSeq = 10;
-    window.__deviceSeq = 10;
+    window.__ownerSeq = Math.max(
+      10,
+      ...window.__residentRows.concat(window.__vendorRows).map((r) => {
+        const m = /(\\d+)$/.exec(String(r.ID || ''));
+        return m ? Number(m[1]) : 0;
+      }),
+    );
+    window.__deviceSeq = Math.max(
+      10,
+      ...window.__residentDevices.concat(window.__vendorDevices).map((d) => {
+        const m = /(\\d+)$/.exec(String(d.DeviceID || ''));
+        return m ? Number(m[1]) : 0;
+      }),
+    );
+
+    function syncDirectoryToServer(overrides) {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/__directory', false);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.send(
+        JSON.stringify({
+          residentRows: overrides && overrides.residentRows ? overrides.residentRows : window.__residentRows,
+          vendorRows: overrides && overrides.vendorRows ? overrides.vendorRows : window.__vendorRows,
+          residentDevices: window.__residentDevices,
+          vendorDevices: window.__vendorDevices,
+        }),
+      );
+    }
 
     function tabMeta(tab) {
       return tab === 'resident'
@@ -933,8 +1006,27 @@ function renderMainPage(state: MockPortalState): string {
     window.__renderDeviceGrid = (tab, ownerId) => {
       const m = tabMeta(tab);
       const visible = ownerId ? m.deviceList.filter((item) => item[m.ownerKey] === ownerId) : m.deviceList.slice();
-      window.__registerGrid(m.deviceGridId, m.deviceCols, visible);
       const tbody = document.querySelector('#' + m.deviceGridId + ' tbody[data-ig*="mkr:rows"]');
+      if (visible.length === 0) {
+        if (tbody) tbody.innerHTML = '';
+        const gridEl = document.getElementById(m.deviceGridId);
+        if (gridEl && !gridEl.querySelector('tbody[data-mock-layout="1"]')) {
+          const layout = document.createElement('tbody');
+          layout.setAttribute('data-mock-layout', '1');
+          const tr = document.createElement('tr');
+          const td = document.createElement('td');
+          tr.appendChild(td);
+          layout.appendChild(tr);
+          gridEl.appendChild(layout);
+        }
+        window.__grids[m.deviceGridId] = {
+          get_columns: () => ({ get_length: () => 0, get_column: () => null }),
+          get_rows: () => ({ get_length: () => -1, get_row: () => null }),
+          get_behaviors: () => ({ get_paging: () => null }),
+        };
+        return;
+      }
+      window.__registerGrid(m.deviceGridId, m.deviceCols, visible);
       if (!tbody) return;
       tbody.innerHTML = '';
       for (const dev of visible) {
@@ -943,7 +1035,14 @@ function renderMainPage(state: MockPortalState): string {
         const td = document.createElement('td');
         td.textContent = dev.Device;
         td.onclick = () => {
+          if (window.__selectedDeviceId[tab] === dev.DeviceID) {
+            return;
+          }
           window.__selectedDeviceId[tab] = dev.DeviceID;
+          const devIdEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentDeviceID' : 'tc_tpVendors_hdnVendorDeviceID');
+          if (devIdEl) devIdEl.value = String(dev.DeviceID);
+          const devNoEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentDeviceNo' : 'tc_tpVendors_hdnVendorDeviceNo');
+          if (devNoEl) devNoEl.value = String(dev.Device);
           const devEl = document.getElementById(m.devId);
           const noteEl = document.getElementById(m.noteId);
           if (devEl) devEl.value = dev.Device;
@@ -960,6 +1059,7 @@ function renderMainPage(state: MockPortalState): string {
     const __sortDirectoryByCode = ${String(Boolean(state.sortDirectoryByCode))};
     const __hideNewOwnersUntilReload = ${String(Boolean(state.hideNewOwnersUntilReload))};
     const __pendingOwners = { resident: [], vendor: [] };
+    const __savedOwnerDevices = { resident: {}, vendor: {} };
     function sortOwnersByCode(list) {
       if (!__sortDirectoryByCode) return;
       list.sort((a, b) => String(a.DirectoryCode || '').localeCompare(String(b.DirectoryCode || ''), undefined, { numeric: true }));
@@ -975,10 +1075,21 @@ function renderMainPage(state: MockPortalState): string {
         const td = document.createElement('td');
         td.textContent = owner.Name;
         td.onclick = () => {
+          if (window.__selectedOwnerId[tab] === owner.ID) {
+            return;
+          }
           window.__addingOwner[tab] = false;
           window.__selectedOwner = owner.ID === SPECIAL_KEY ? 'special' : owner.ID;
           window.__selectedOwnerId[tab] = owner.ID;
           window.__selectedDeviceId[tab] = '';
+          const hiddenEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentID' : 'tc_tpVendors_hdnVendorID');
+          if (hiddenEl) hiddenEl.value = String(owner.ID);
+          const devIdEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentDeviceID' : 'tc_tpVendors_hdnVendorDeviceID');
+          if (devIdEl) devIdEl.value = '0';
+          const devNoEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentDeviceNo' : 'tc_tpVendors_hdnVendorDeviceNo');
+          if (devNoEl) devNoEl.value = '';
+          const delEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_btn_Resident_Delete' : 'tc_tpVendors_btn_Vendor_Delete');
+          if (delEl) delEl.style.display = 'inline-block';
           fillOwnerForm(tab, owner);
           window.__renderDeviceGrid(tab, owner.ID);
           window.__fireEndRequest(null);
@@ -990,6 +1101,16 @@ function renderMainPage(state: MockPortalState): string {
 
     window.__renderOwnerGrid = (tab) => {
       const m = tabMeta(tab);
+      if (m.ownerList.length === 0) {
+        const tbody = document.querySelector('#' + m.ownerGridId + ' tbody[data-ig*="mkr:rows"]');
+        if (tbody) tbody.innerHTML = '';
+        window.__grids[m.ownerGridId] = {
+          get_columns: () => ({ get_length: () => 0, get_column: () => null }),
+          get_rows: () => ({ get_length: () => -1, get_row: () => null }),
+          get_behaviors: () => ({ get_paging: () => null }),
+        };
+        return;
+      }
       const existingGrid = window.__grids[m.ownerGridId];
       const existingPaging = existingGrid && existingGrid.get_behaviors().get_paging();
       const prevPage = existingPaging ? existingPaging.get_pageIndex() : 0;
@@ -1009,32 +1130,60 @@ function renderMainPage(state: MockPortalState): string {
     };
 
     window.__startAddOwner = (tab) => {
+      const m = tabMeta(tab);
       window.__addingOwner[tab] = true;
       window.__selectedOwnerId[tab] = '';
       window.__selectedDeviceId[tab] = '';
       fillOwnerForm(tab, null);
+      const hiddenEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentID' : 'tc_tpVendors_hdnVendorID');
+      if (hiddenEl) hiddenEl.value = '0';
+      const devHiddenEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_hdnResidentDeviceID' : 'tc_tpVendors_hdnVendorDeviceID');
+      if (devHiddenEl) devHiddenEl.value = '0';
+      const delEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_btn_Resident_Delete' : 'tc_tpVendors_btn_Vendor_Delete');
+      if (delEl) delEl.style.display = 'none';
+      const maxCode = m.ownerList.reduce((acc, row) => Math.max(acc, Number(row.DirectoryCode) || 0), 0);
+      const dirEl = document.getElementById(m.prefix + 'DirectoryCode');
+      if (dirEl) dirEl.value = String(maxCode + 1);
+      const secEl = document.getElementById(m.prefix + 'SecurityLevel');
+      if (secEl) secEl.value = '01';
+      const elevEl = document.getElementById(m.prefix + 'ElevatorRef');
+      if (elevEl) elevEl.value = '1';
     };
 
     window.__saveOwner = (tab) => {
       const m = tabMeta(tab);
       const msgEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_lblResidentsMsg' : 'tc_tpVendors_lblVendorsMsg');
-      if (msgEl) msgEl.textContent = '';
       if (window.__addingOwner[tab]) {
         const created = readOwnerForm(tab, null);
         if (__requireSecurityLevel && String(created.SecurityLevel || '').trim() === '') {
           if (msgEl) msgEl.textContent = 'Security Level is required.';
           return false;
         }
+        const savedCopy = Object.assign({}, created, { Device: '' });
         if (__hideNewOwnersUntilReload) {
-          __pendingOwners[tab].push(created);
+          __pendingOwners[tab].push(savedCopy);
         } else {
-          m.ownerList.push(created);
+          // On the live portal, the in-page grid row has Device: null until a fresh reload.
+          __savedOwnerDevices[tab][created.ID] = savedCopy.Device;
+          m.ownerList.push(Object.assign({}, savedCopy, { Device: null }));
           sortOwnersByCode(m.ownerList);
         }
         window.__addingOwner[tab] = false;
         window.__selectedOwnerId[tab] = created.ID;
+        // Server stores Device: '' cleanly (fresh load reads the server copy).
+        const serverRows = (tab === 'resident' ? window.__residentRows : window.__vendorRows).map((r) =>
+          r.ID === created.ID ? savedCopy : r,
+        );
+        syncDirectoryToServer({
+          residentRows: tab === 'resident' ? serverRows : window.__residentRows,
+          vendorRows: tab === 'vendor' ? serverRows : window.__vendorRows,
+        });
         window.__renderOwnerGrid(tab);
         window.__renderDeviceGrid(tab, created.ID);
+        if (msgEl) {
+          msgEl.style.color = 'rgb(255, 0, 0)';
+          msgEl.textContent = tab === 'resident' ? 'Resident Saved' : 'Vendor Saved';
+        }
         return true;
       }
       const ownerId = window.__selectedOwnerId[tab];
@@ -1046,9 +1195,30 @@ function renderMainPage(state: MockPortalState): string {
         if (msgEl) msgEl.textContent = 'Security Level is required.';
         return false;
       }
-      m.ownerList[idx] = updated;
+      if (tab === 'resident' && ${String(Boolean(state.dropResidentUpdateSave))}) {
+        if (msgEl) {
+          msgEl.style.color = 'rgb(255, 0, 0)';
+          msgEl.textContent = 'Resident Saved';
+        }
+        return true;
+      }
+      const savedCopy = Object.assign({}, updated);
+      // On the live portal, the in-page grid row shows Device: null after every Save until reload.
+      __savedOwnerDevices[tab][savedCopy.ID] = savedCopy.Device;
+      m.ownerList[idx] = Object.assign({}, savedCopy, { Device: null });
       sortOwnersByCode(m.ownerList);
+      const serverRows = (tab === 'resident' ? window.__residentRows : window.__vendorRows).map((r) =>
+        r.ID === savedCopy.ID ? savedCopy : r,
+      );
+      syncDirectoryToServer({
+        residentRows: tab === 'resident' ? serverRows : window.__residentRows,
+        vendorRows: tab === 'vendor' ? serverRows : window.__vendorRows,
+      });
       window.__renderOwnerGrid(tab);
+      if (msgEl) {
+        msgEl.style.color = 'rgb(255, 0, 0)';
+        msgEl.textContent = tab === 'resident' ? 'Resident Saved' : 'Vendor Saved';
+      }
       return true;
     };
 
@@ -1069,6 +1239,7 @@ function renderMainPage(state: MockPortalState): string {
       }
       window.__selectedOwnerId[tab] = '';
       window.__selectedDeviceId[tab] = '';
+      syncDirectoryToServer();
       fillOwnerForm(tab, null);
       window.__renderOwnerGrid(tab);
       window.__renderDeviceGrid(tab, '');
@@ -1082,10 +1253,12 @@ function renderMainPage(state: MockPortalState): string {
       owner.Device = cards[0] ? cards[0].Device : '';
       owner.DeviceType = cards[0] ? cards[0].DeviceType : '';
       owner.MultiDevice = cards.length > 1 ? '+' : ' ';
-      owner.ExtraDevices = cards.slice(1).map((c) => (c.DeviceType || 'C') + '\\t\\t' + c.Device + ' ').join('');
+      owner.ExtraDevices = cards.slice(1).map((c) => (c.DeviceType || '') + '\\t\\t' + c.Device + '\\t\\t' + (c.Notes ?? '') + '\\r\\n').join('');
     }
-    for (const o of window.__residentRows) syncOwnerCards('resident', o.ID);
-    for (const o of window.__vendorRows) syncOwnerCards('vendor', o.ID);
+    if (${JSON.stringify(synced === undefined)}) {
+      for (const o of window.__residentRows) syncOwnerCards('resident', o.ID);
+      for (const o of window.__vendorRows) syncOwnerCards('vendor', o.ID);
+    }
 
     window.__registerGrid('grdTransactions', ['SEQ','EntrySystemName','TranDate','TranTime','Event','Device','Name','Access','Relay','APB'], []);
     window.__renderOwnerGrid('resident');
@@ -1111,6 +1284,7 @@ function renderMainPage(state: MockPortalState): string {
           selected.Device = device;
           selected.Notes = notes;
           syncOwnerCards(tab, ownerId);
+          syncDirectoryToServer();
           window.__renderDeviceGrid(tab, ownerId);
           return;
         }
@@ -1119,6 +1293,7 @@ function renderMainPage(state: MockPortalState): string {
       if (existing) {
         existing.Notes = notes;
         syncOwnerCards(tab, ownerId);
+        syncDirectoryToServer();
         window.__renderDeviceGrid(tab, ownerId);
         return;
       }
@@ -1127,7 +1302,13 @@ function renderMainPage(state: MockPortalState): string {
       record[m.ownerKey] = ownerId;
       m.deviceList.push(record);
       syncOwnerCards(tab, ownerId);
+      syncDirectoryToServer();
       window.__renderDeviceGrid(tab, ownerId);
+      const msgEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_lblResidentsMsg' : 'tc_tpVendors_lblVendorsMsg');
+      if (msgEl) {
+        msgEl.style.color = 'rgb(255, 0, 0)';
+        msgEl.textContent = tab === 'resident' ? 'Resident Saved' : 'Vendor Saved';
+      }
     };
     window.__delDevice = (tab) => {
       const m = tabMeta(tab);
@@ -1139,6 +1320,7 @@ function renderMainPage(state: MockPortalState): string {
       m.deviceList.splice(idx, 1);
       window.__selectedDeviceId[tab] = '';
       syncOwnerCards(tab, ownerId);
+      syncDirectoryToServer();
       window.__renderDeviceGrid(tab, ownerId);
     };
 
@@ -1377,6 +1559,21 @@ function renderMainPage(state: MockPortalState): string {
       renderApb('apbRelaysOut', 'chkAntiPassRelayOUT_', __apbRelaysOut);
     }
 
+    for (const delBtn of document.querySelectorAll('input[data-dev-del-tab]')) {
+      if (delBtn.hasAttribute('onclick')) continue;
+      delBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        const tab = delBtn.getAttribute('data-dev-del-tab');
+        const panelId = delBtn.getAttribute('data-dev-del-panel');
+        if (delBtn.getAttribute('data-dev-del-has-panel') === 'true' && panelId) {
+          document.getElementById(panelId).style.display = 'block';
+          window.__fireEndRequest(null);
+          return;
+        }
+        window.__delDevice(tab);
+        window.__fireEndRequest(null);
+      });
+    }
     const views = {
       tvw_0: 'view-entry-systems',
       tvw_1: 'view-sched',
@@ -1391,9 +1588,26 @@ function renderMainPage(state: MockPortalState): string {
       const a = document.getElementById(id);
       a.addEventListener('click', (e) => {
         e.preventDefault();
+        const isTopLevel = id === 'tvw_0' || id === 'tvw_1';
+        const sysEl = document.getElementById('hdnEntrySystemID');
+        if (isTopLevel && (!sysEl || sysEl.value.trim() === '')) {
+          fetch('/EntrySystemManager.aspx', {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: '__EVENTTARGET=tvw&__mockTopLevel=1&hdnEntrySystemID=',
+          }).then(() => {
+            window.__fireEndRequest(
+              'Sys.WebForms.PageRequestManagerServerErrorException: An unknown error occurred while processing the request on the server. The status code returned from the server was: 500',
+            );
+          });
+          return;
+        }
         for (const v of Object.values(views)) document.getElementById(v).style.display = 'none';
         document.getElementById(viewId).style.display = 'block';
         document.getElementById('tvw_SelectedNode').value = id;
+        if (!isTopLevel && sysEl) {
+          sysEl.value = '10001';
+        }
         if (id === 'tvw_4' || id === 'tvw_6') {
           __refreshRelayVisibility().then(() => window.__fireEndRequest(null));
           return;
@@ -1401,10 +1615,31 @@ function renderMainPage(state: MockPortalState): string {
         if (id === 'tvw_2') {
           let flushed = false;
           for (const t of ['resident', 'vendor']) {
+            window.__selectedOwnerId[t] = '';
+            window.__selectedDeviceId[t] = '';
+            for (const hid of t === 'resident'
+              ? ['tc_tpResidents_hdnResidentID', 'tc_tpResidents_hdnResidentDeviceID', 'tc_tpResidents_hdnResidentDeviceNo']
+              : ['tc_tpVendors_hdnVendorID', 'tc_tpVendors_hdnVendorDeviceID', 'tc_tpVendors_hdnVendorDeviceNo']) {
+              const hel = document.getElementById(hid);
+              if (hel) hel.value = hid.endsWith('DeviceNo') ? '' : '0';
+            }
+            const m = tabMeta(t);
+            let tabChanged = false;
             if (__pendingOwners[t].length > 0) {
-              const m = tabMeta(t);
               m.ownerList.push(...__pendingOwners[t]);
               __pendingOwners[t] = [];
+              tabChanged = true;
+            }
+            // Fresh tree load clears the post-Save in-page Device: null quirk.
+            for (const row of m.ownerList) {
+              if (row.Device === null) {
+                const savedDev = __savedOwnerDevices[t][row.ID];
+                row.Device = typeof savedDev === 'string' ? savedDev : '';
+                delete __savedOwnerDevices[t][row.ID];
+                tabChanged = true;
+              }
+            }
+            if (tabChanged) {
               sortOwnersByCode(m.ownerList);
               window.__renderOwnerGrid(t);
               flushed = true;
@@ -1445,12 +1680,13 @@ function renderPopup(
     state.onSessionLogLoad?.(state.sessionLogHits, state);
     const jsonRows = JSON.stringify(
       state.sessionLog.map((e) => ({
-        Date: e.date,
-        Time: e.time,
-        Session: e.session,
-        Event: e.event,
-        Status: e.status,
-        Log: e.log,
+        SessionDate: e.date,
+        SessionTime: e.time,
+        SessionID: e.session,
+        SessionEvent: e.event,
+        SessionEventID: '1',
+        SessionStatus: e.status,
+        SessionLog: e.log,
       })),
     );
     return {
@@ -1459,7 +1695,7 @@ function renderPopup(
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
         <table id="grdSessionLog"><tbody data-ig="x:sl|mkr:rows"></tbody></table>
         <script>
-          window.__registerGrid('grdSessionLog', ['Date','Time','Session','Event','Status','Log'], ${jsonRows});
+          window.__registerGrid('grdSessionLog', ['SessionDate','SessionTime','SessionID','SessionEvent','SessionEventID','SessionStatus','SessionLog'], ${jsonRows});
         </script></body></html>`,
     };
   }
@@ -1471,18 +1707,68 @@ function renderPopup(
     const rememberAction = state.failRememberSelections
       ? `window.__fireEndRequest('RememberSelections postback failed')`
       : `window.__fireEndRequest(null)`;
+    const clearOnclickAttr =
+      state.sendClearOnclick !== undefined
+        ? ` onclick="${escapeHtml(state.sendClearOnclick)}"`
+        : '';
+    const okOnclickAttr =
+      state.sendOkOnclick !== undefined ? ` onclick="${escapeHtml(state.sendOkOnclick)}"` : '';
+    const cols = state.sendGridColumns ?? ['EntrySystemName', 'ResidentCount', 'SendNow'];
+    const rows = state.sendGridRows ?? [
+      { __dataKey: ['10001'], EntrySystemName: 'Synthetic Gate', ResidentCount: 2, SendNow: false },
+    ];
     return {
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <button id="btnClear" type="button" onclick="${clearAction}">Clear</button>
+        <input id="btnClear" type="submit" value="Clear All"${clearOnclickAttr} />
         <input id="chkRememberSelections" type="checkbox" onchange="${rememberAction}" />
-        <table id="grdSendData"><tbody data-ig="x:sd|mkr:rows"><tr data-rowkey="10001"><td>10001</td></tr></tbody></table>
+        <table id="grdSendData"><tbody data-ig="x:sd|mkr:rows"></tbody></table>
         <input id="hdnDataCommSessionID" type="hidden" value="${escapeHtml(state.nextDataCommSessionId)}" />
         <span id="lblMsg"></span>
-        <button id="btnOK" type="button" onclick="fetch('/__action?name=sendOk').then(() => { document.getElementById('lblMsg').textContent = 'Data send queued'; window.__fireEndRequest(null); });">OK</button>
+        <input id="btnOK" type="submit" value="OK"${okOnclickAttr} />
+        <input id="btnExit" type="button" value="Exit" onclick="window.close();" />
         <script>
-          window.__registerGrid('grdSendData', ${JSON.stringify(state.sendGridColumns ?? ['EntrySystemID', 'EntrySystemName', 'SendNow'])}, ${JSON.stringify(state.sendGridRows ?? [{ EntrySystemID: '10001', EntrySystemName: 'Synthetic Gate', SendNow: false }])}, { failCommit: ${String(state.failSendCommit)}, pageSize: ${state.sendGridPageSize ?? 0}, stalledLastPage: ${String(Boolean(state.sendGridStalledLastPage))} });
+          (function () {
+            const cols = ${JSON.stringify(cols)};
+            const rows = ${JSON.stringify(rows)};
+            const tbody = document.querySelector('#grdSendData tbody[data-ig*="mkr:rows"]');
+            const tickSrc = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+            for (let i = 0; i < rows.length; i++) {
+              const row = rows[i];
+              const tr = document.createElement('tr');
+              const dk = Array.isArray(row.__dataKey) ? row.__dataKey[0] : (row.EntrySystemID ?? '');
+              tr.setAttribute('data-rowkey', String(dk));
+              for (const col of cols) {
+                const td = document.createElement('td');
+                if (col === 'SendNow') {
+                  const img = document.createElement('img');
+                  img.src = tickSrc;
+                  img.alt = 'SendNow';
+                  img.setAttribute('data-send-tick', String(i));
+                  img.addEventListener('click', () => {
+                    row.SendNow = !Boolean(row.SendNow);
+                    window.__lastEventTarget = 'grdSendData';
+                    window.__fireEndRequest(null);
+                  });
+                  td.appendChild(img);
+                } else {
+                  td.textContent = row[col] === undefined || row[col] === null ? '' : String(row[col]);
+                }
+                tr.appendChild(td);
+              }
+              tbody.appendChild(tr);
+            }
+            window.__registerGrid('grdSendData', cols, rows, { failCommit: ${String(state.failSendCommit)}, pageSize: ${state.sendGridPageSize ?? 0}, stalledLastPage: ${String(Boolean(state.sendGridStalledLastPage))} });
+            document.getElementById('btnClear').addEventListener('click', (ev) => {
+              ev.preventDefault();
+              ${clearAction}
+            });
+            document.getElementById('btnOK').addEventListener('click', (ev) => {
+              ev.preventDefault();
+              fetch('/__action?name=sendOk').then(() => { document.getElementById('lblMsg').textContent = 'Data send queued'; window.__fireEndRequest(null); });
+            });
+          })();
         </script></body></html>`,
     };
   }
@@ -1566,11 +1852,13 @@ function renderPopup(
   }
 
   if (pathname === '/HolidaySchedule.aspx') {
-    const holidayToggle = `window.__toggleHoliday(this.checked)`;
+    const holidayPrompt =
+      state.holidayToggleWordingOverride ??
+      'Enabling Holidays for Security Levels will make\\nTZ4 the Holiday schedule on All Security Levels.\\nAre you sure?';
     const holidayOnclick =
       state.holidayToggleDialog === false
-        ? holidayToggle
-        : `if (!confirm('Convert TZ4 to holidays?')) return false; ${holidayToggle}`;
+        ? `window.__toggleHoliday(this.checked)`
+        : `securityLevelWarning(this);setTimeout('__doPostBack(\\'chkHolidaysForSecurityLevels\\',\\'\\')', 0)`;
     const h1 = state.holidays.find((h) => h.seq === 1) ?? {
       seq: 1,
       name: 'New Year',
@@ -1611,6 +1899,19 @@ function renderPopup(
         <button id="btnSave" type="button" onclick="window.__saveHolidays()">Save</button>
         <script>
           const __holSeqs = ${JSON.stringify(holidaySeqs)};
+          window.securityLevelWarning = (ctl) => {
+            if (ctl.checked == true) {
+              if (!confirm('${holidayPrompt}')) {
+                ctl.value = 'cancelled';
+              }
+            }
+          };
+          window.__doPostBack = (target) => {
+            if (target === 'chkHolidaysForSecurityLevels') {
+              const el = document.getElementById('chkHolidaysForSecurityLevels');
+              window.__toggleHoliday(Boolean(el && el.checked));
+            }
+          };
           window.__toggleHoliday = async (checked) => {
             await fetch('/__action?name=toggleHolidayMode&enabled=' + (checked ? '1' : '0'));
             window.__fireEndRequest(null);
@@ -2036,6 +2337,13 @@ function applyHoldOpenUpdate(
 /** Starts a local mock DoorKing DK Cloud server on `127.0.0.1:0`. */
 export async function startMockPortal(): Promise<MockPortalServer> {
   const state = createInitialState();
+  const sessionDirs = new Map<string, SessionDirectorySnapshot>();
+  let nextSessionId = 1;
+  const readSessionCookie = (req: http.IncomingMessage): string => {
+    const header = req.headers.cookie ?? '';
+    const match = /(?:^|;\s*)dk_mock_sess=([^;]+)/.exec(header);
+    return match?.[1] ?? 'default';
+  };
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -2263,6 +2571,34 @@ export async function startMockPortal(): Promise<MockPortalServer> {
       return;
     }
 
+    if (pathname === '/__directory' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = JSON.parse(
+          Buffer.concat(chunks).toString('utf8'),
+        ) as SessionDirectorySnapshot;
+        const sessId = readSessionCookie(req);
+        const snap: SessionDirectorySnapshot = {};
+        if (Array.isArray(parsed.residentRows)) {
+          snap.residentRows = parsed.residentRows;
+        }
+        if (Array.isArray(parsed.vendorRows)) {
+          snap.vendorRows = parsed.vendorRows;
+        }
+        if (Array.isArray(parsed.residentDevices)) {
+          snap.residentDevices = parsed.residentDevices;
+        }
+        if (Array.isArray(parsed.vendorDevices)) {
+          snap.vendorDevices = parsed.vendorDevices;
+        }
+        sessionDirs.set(sessId, snap);
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+      });
+      return;
+    }
+
     if (pathname === '/' && req.method === 'POST') {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -2270,7 +2606,11 @@ export async function startMockPortal(): Promise<MockPortalServer> {
         const body = Buffer.concat(chunks).toString('utf8');
         const params = new URLSearchParams(body);
         if (params.get('user') === 'testuser' && params.get('pass') === 'testpass') {
-          res.writeHead(302, { Location: '/EntrySystemManager.aspx' });
+          const sessId = String(nextSessionId++);
+          res.writeHead(302, {
+            Location: '/EntrySystemManager.aspx',
+            'Set-Cookie': `dk_mock_sess=${sessId}; Path=/; HttpOnly; SameSite=Lax`,
+          });
           res.end();
           return;
         }
@@ -2302,9 +2642,55 @@ export async function startMockPortal(): Promise<MockPortalServer> {
       return;
     }
 
-    if (pathname === '/EntrySystemManager.aspx') {
+    if (pathname === '/EntrySystemManager.aspx' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const params = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+        const isTopLevel = params.get('__mockTopLevel') === '1';
+        const hasSys = (params.get('hdnEntrySystemID') ?? '').trim() !== '';
+        if (isTopLevel && !hasSys) {
+          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end(
+            '1|#||4|500|error|500|An unknown error occurred while processing the request on the server.|',
+          );
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('1|#||4|0|updatePanel|upMain||');
+      });
+      return;
+    }
+
+    if (pathname === '/EntrySystemStatistics.aspx') {
+      const sessId = readSessionCookie(req);
+      const synced = sessionDirs.get(sessId);
+      const resRows = synced?.residentRows ?? state.residentRows;
+      const venRows = synced?.vendorRows ?? state.vendorRows;
+      const resDevs = synced?.residentDevices ?? state.residentDevices;
+      const venDevs = synced?.vendorDevices ?? state.vendorDevices;
+      const residentsCount = resRows ? resRows.length : 2;
+      const vendorsCount = venRows ? venRows.length : 1;
+      const devicesCount = (resDevs ? resDevs.length : 4) + (venDevs ? venDevs.length : 1);
       res.writeHead(200, DEFAULT_HEADERS);
-      res.end(renderMainPage(state));
+      res.end(
+        `<!DOCTYPE html><html><head><title>EntrySystemStatistics</title></head><body>` +
+          `<input id="txtResidents" value="${residentsCount}" />` +
+          `<input id="txtVendors" value="${vendorsCount}" />` +
+          `<input id="txtEntryCodes" value="0" />` +
+          `<input id="txtDirectoryCodes" value="${residentsCount + vendorsCount}" />` +
+          `<input id="txtAssignedDevices" value="${devicesCount}" />` +
+          `<input id="txtMassEnabled" value="0" />` +
+          `<input id="txtAreaCodes" value="0" />` +
+          `</body></html>`,
+      );
+      return;
+    }
+
+    if (pathname === '/EntrySystemManager.aspx') {
+      const sessId = readSessionCookie(req);
+      res.writeHead(200, DEFAULT_HEADERS);
+      res.end(renderMainPage(state, sessionDirs.get(sessId)));
       return;
     }
 
@@ -2322,6 +2708,7 @@ export async function startMockPortal(): Promise<MockPortalServer> {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     state,
     reset: () => {
+      sessionDirs.clear();
       for (const key of Object.keys(state) as Array<keyof MockPortalState>) {
         delete state[key];
       }

@@ -13,7 +13,9 @@ import {
 } from 'playwright-core';
 import {
   DkCloudBusyError,
+  DkCloudConflictError,
   DkCloudIncompleteReadError,
+  DkCloudOperationError,
   DkCloudSessionExpiredError,
   DkCloudTimeoutError,
   DkCloudTransportError,
@@ -22,6 +24,7 @@ import {
 import {
   assertPageUsable,
   assertWithinDeadline,
+  contextNewPage,
   dialogAccept,
   dialogDismiss,
   elementHandleDispose,
@@ -33,6 +36,7 @@ import {
   markPageUnusable,
   pageEvaluate,
   pageGoto,
+  pageWaitForFunction,
   pageWaitForSelector,
   raceWithDeadline,
   remainingTimeoutMs,
@@ -43,21 +47,15 @@ import {
 
 export { assertWithinDeadline, isPageUnusable, raceWithDeadline, remainingTimeoutMs };
 
-/** Supported navigation sections in the left `#tvw` TreeView. */
+/** System-scoped navigation sections in the left `#tvw` TreeView (all require an `entrySystemId`). */
 export type TreeSection =
-  | 'EntrySystems'
-  | 'ScheduledTransfers'
-  | 'Resident'
-  | 'SysInfo'
-  | 'HoldOpen'
-  | 'Security'
-  | 'AntiPass'
-  | 'Transactions';
+  'Resident' | 'SysInfo' | 'HoldOpen' | 'Security' | 'AntiPass' | 'Transactions';
 
 /** Result payload stored per correlation ID for an ASP.NET async postback. */
 export interface DkPostBackResult {
   error: string | null;
   missingSlot?: boolean;
+  noBegin?: boolean;
   uncorrelatedEnd?: boolean;
   abortedReason?: 'postback_aborted' | 'missing_aborted_state';
   validationErrors?: string[];
@@ -79,6 +77,11 @@ export interface WaitForAsyncPostBackOptions {
   deadlineAt?: number;
   /** Optional abort signal used to cancel the postback wait immediately (e.g. dismissed dialog). */
   signal?: AbortSignal;
+  /**
+   * Optional shorter wait (ms) for `beginRequest` on read-only selection clicks.
+   * When no `beginRequest` fires in time, cleans up without marking the page unusable.
+   */
+  noBeginTimeoutMs?: number;
 }
 
 /** Write-lifecycle callbacks notifying callers when a portal write crosses the dispatch boundary. */
@@ -128,9 +131,24 @@ export type FormFieldExpectation =
   | { kind: 'checked'; id: string; checked: boolean }
   | { kind: 'editingCore'; gridId: string };
 
+/** Anchored live handler pattern for `#chkHolidaysForSecurityLevels` onclick attribute. */
+export const HOLIDAY_TOGGLE_ONCLICK_PATTERN =
+  /^([A-Za-z_$][A-Za-z0-9_$]*)\(this\);\s*setTimeout\('__doPostBack\(\\'chkHolidaysForSecurityLevels\\',\\'\\'\)',\s*\d+\)$/;
+
+/** Optional new-owner guard re-checked atomically inside {@link dispatchWrite} before Save. */
+export interface NewOwnerPreDispatchGuard {
+  hiddenOwnerId: string;
+  deleteBtnId: string;
+}
+
 /** Final read-only check executed inside {@link dispatchWrite} before `onDispatch` and re-checked atomically with trigger. */
 export type PreDispatchCheck =
-  | { kind: 'form'; screen?: string; fields: readonly FormFieldExpectation[] }
+  | {
+      kind: 'form';
+      screen?: string;
+      fields: readonly FormFieldExpectation[];
+      newOwner?: NewOwnerPreDispatchGuard;
+    }
   | {
       kind: 'gridCell';
       gridId: string;
@@ -138,6 +156,27 @@ export type PreDispatchCheck =
       rowKey: string;
       columnKey: string;
       doCommit: boolean;
+    }
+  | {
+      kind: 'sendSelection';
+      gridId: string;
+      key: GridRowKey;
+      expectedIds: readonly string[];
+    }
+  | {
+      kind: 'holidayToggle';
+      elementId: string;
+      functionName: string;
+      expectedPrompt: string;
+    }
+  | {
+      kind: 'deviceDeletePanel';
+      panelId: string;
+      expectedText: string;
+      confirmButtonId: string;
+      confirmButtonLabel: string;
+      cancelButtonId: string;
+      cancelButtonLabel: string;
     }
   | { kind: 'none' };
 
@@ -156,6 +195,17 @@ export interface DispatchWriteOptions extends WriteDispatchOptions, WriteBudgets
    * When omitted, every dialog is dismissed.
    */
   confirmText?: string;
+  /**
+   * Known exact success text allowed in the portal message label after this write.
+   * Any other non-empty text is treated as indeterminate (`DkCloudTransportError`),
+   * regardless of colour or CSS class.
+   */
+  expectedSuccessMessage?: string | null;
+  /**
+   * When `true`, `dispatchWrite` still validates `Page_IsValid` / `Page_Validators` but leaves
+   * message-label inspection to the caller (for popups like `SendData.aspx` whose `#lblMsg` IS the receipt).
+   */
+  deferMessageCheck?: boolean;
   /**
    * Required read-only check executed inside the per-page FIFO queue after `trial: true`
    * actionability and immediately before `onDispatch()`, then re-verified synchronously in the
@@ -193,6 +243,11 @@ export interface ReadWebDataGridOptions {
   timeoutMs?: number;
   /** Optional absolute epoch-ms deadline bounding grid traversal postbacks. */
   deadlineAt?: number;
+  /**
+   * Accept the exact live unbound-empty grid shape (`columns === 0`, `rows === -1`,
+   * no `<th>`, no `<tbody><tr>`, no text) as `[]`. Anything in between is still refused.
+   */
+  allowUnboundEmpty?: boolean;
 }
 
 /** Options controlling {@link withPopupPage}. */
@@ -209,7 +264,12 @@ export function toDispatchOptions(
   budgets: WriteBudgets,
   options: WriteDispatchOptions | undefined,
   extra: Pick<DispatchWriteOptions, 'finalCheck'> &
-    Partial<Pick<DispatchWriteOptions, 'allowRedirect' | 'confirmText'>>,
+    Partial<
+      Pick<
+        DispatchWriteOptions,
+        'allowRedirect' | 'confirmText' | 'expectedSuccessMessage' | 'deferMessageCheck'
+      >
+    >,
 ): DispatchWriteOptions {
   return {
     action,
@@ -379,7 +439,7 @@ declare global {
     __dkPostBackQueue?: Record<string, Promise<DkPostBackResult>>;
     __dkPostBackCancels?: Record<string, () => void>;
     __dkPostBackSettled?: Record<string, boolean>;
-    __dkPostBackStartTimers?: Record<string, (deadlineAt: number) => void>;
+    __dkPostBackStartTimers?: Record<string, (deadlineAt?: number) => void>;
     Page_IsValid?: boolean;
     Page_Validators?: AspNetValidator[];
     processMonth?: (el: HTMLSelectElement) => void;
@@ -407,15 +467,11 @@ declare global {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const ERROR_MESSAGE_PATTERN =
-  /\b(error|invalid|required|failed|failure|cannot|unable|already exists|duplicate|exceeds|denied|must be|not found|not allowed|not valid|too long|out of range|incorrect)\b/i;
 
 const SINGLE_QUOTE_CONFIRM_PATTERN = /\bconfirm\(\s*'((?:\\'|[^'])*)'\s*\)/;
 const DOUBLE_QUOTE_CONFIRM_PATTERN = /\bconfirm\(\s*"((?:\\"|[^"])*)"\s*\)/;
 
 const TREE_SECTION_MARKERS: Record<TreeSection, string> = {
-  EntrySystems: '#grdEntrySystemList',
-  ScheduledTransfers: '#grdDataTransferSched',
   Resident: '#tc_tpResidents_grdResidents',
   SysInfo: '#ddlSysInfoMemory',
   HoldOpen: '#txtHoldOpenBeginTime_1',
@@ -527,23 +583,25 @@ export async function withCleanup<T>(
  * Reads the literal prompt text from an inline `onclick` `confirm(...)` handler without clicking.
  * Returns `null` when the attribute is absent or contains no literal `confirm(...)` call.
  */
+/** Extracts the first literal `confirm(...)` prompt text from a JS source snippet, or `null`. */
+export function extractConfirmPrompt(source: string): string | null {
+  const single = SINGLE_QUOTE_CONFIRM_PATTERN.exec(source);
+  if (single?.[1] !== undefined) {
+    return single[1].replace(/\\(['\\n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
+  }
+  const dbl = DOUBLE_QUOTE_CONFIRM_PATTERN.exec(source);
+  if (dbl?.[1] !== undefined) {
+    return dbl[1].replace(/\\(["\\n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
+  }
+  return null;
+}
+
 export async function readOnclickConfirmText(
   locator: Locator,
   budget: PageBudget = { timeoutMs: DEFAULT_TIMEOUT_MS, action: 'reading onclick confirm' },
 ): Promise<string | null> {
   const onclick = await locatorGetAttribute(locator, 'onclick', budget);
-  if (onclick === null) {
-    return null;
-  }
-  const single = SINGLE_QUOTE_CONFIRM_PATTERN.exec(onclick);
-  if (single?.[1] !== undefined) {
-    return single[1].replace(/\\(['\\])/g, '$1');
-  }
-  const dbl = DOUBLE_QUOTE_CONFIRM_PATTERN.exec(onclick);
-  if (dbl?.[1] !== undefined) {
-    return dbl[1].replace(/\\(["\\])/g, '$1');
-  }
-  return null;
+  return onclick === null ? null : extractConfirmPrompt(onclick);
 }
 
 function isContextDestroyedMessage(message: string): boolean {
@@ -562,6 +620,7 @@ function normalizePostBackOptions(
   allowRedirect: boolean;
   deadlineAt: number | undefined;
   signal: AbortSignal | undefined;
+  noBeginTimeoutMs: number | undefined;
 } {
   if (typeof timeoutOrOptions === 'number') {
     return {
@@ -569,6 +628,7 @@ function normalizePostBackOptions(
       allowRedirect: false,
       deadlineAt: undefined,
       signal: undefined,
+      noBeginTimeoutMs: undefined,
     };
   }
   return {
@@ -576,6 +636,7 @@ function normalizePostBackOptions(
     allowRedirect: timeoutOrOptions?.allowRedirect ?? false,
     deadlineAt: timeoutOrOptions?.deadlineAt,
     signal: timeoutOrOptions?.signal,
+    noBeginTimeoutMs: timeoutOrOptions?.noBeginTimeoutMs,
   };
 }
 
@@ -682,7 +743,7 @@ async function runAsyncPostBack(
   correlation?: WriteCorrelation,
 ): Promise<{ outcome: PostBackOutcome; answerDeadline: number }> {
   assertPageUsable(page);
-  const { timeoutMs, allowRedirect, deadlineAt, signal } =
+  const { timeoutMs, allowRedirect, deadlineAt, signal, noBeginTimeoutMs } =
     normalizePostBackOptions(timeoutOrOptions);
   const previous = pagePostBackChains.get(page) ?? Promise.resolve();
   const { promise: gate, resolve: releaseChain } = Promise.withResolvers<void>();
@@ -725,6 +786,7 @@ async function runAsyncPostBack(
   let slotArmed = false;
   let slotCleared = false;
   let triggerStarted = false;
+  let noBeginReturned = false;
   let answerTimedOut = false;
   const { promise: domLoadedPromise, resolve: resolveDomLoaded } = Promise.withResolvers<void>();
   const onDomLoaded = (): void => {
@@ -755,7 +817,7 @@ async function runAsyncPostBack(
     };
     const armed = await pageEvaluate(
       page,
-      ({ id, ms, strict, expectedSourceEl, expectedSourceId }) => {
+      ({ id, ms, noBeginMs, strict, expectedSourceEl, expectedSourceId }) => {
         const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance();
         if (!prm) {
           return {
@@ -817,12 +879,14 @@ async function runAsyncPostBack(
           };
 
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let beginTimer: ReturnType<typeof setTimeout> | undefined;
           const settle = (result: DkPostBackResult, fromTimer = false): void => {
             if (settledMap[id]) {
               return;
             }
             settledMap[id] = true;
             clearTimeout(timer);
+            clearTimeout(beginTimer);
             detachListeners();
             if (fromTimer) {
               clearSlot();
@@ -830,14 +894,32 @@ async function runAsyncPostBack(
             resolve(result);
           };
 
-          // Non-write postbacks start a relative timer at arming; writes start an absolute timer in the click turn.
+          // Non-write postbacks start a relative timer at arming; writes and no-begin checks start after dispatch.
           if (ms !== null) {
             timer = setTimeout(() => {
               settle({ error: `ASP.NET async postback timed out after ${ms}ms` }, true);
             }, ms);
+            if (canTrackBegin && noBeginMs !== null) {
+              startTimers[id] = (): void => {
+                if (settledMap[id] || sawBegin || beginTimer !== undefined) {
+                  return;
+                }
+                beginTimer = setTimeout(() => {
+                  if (!sawBegin) {
+                    settle(
+                      {
+                        error: 'Selection click did not trigger an ASP.NET async postback.',
+                        noBegin: true,
+                      },
+                      true,
+                    );
+                  }
+                }, noBeginMs);
+              };
+            }
           } else {
-            startTimers[id] = (deadlineEpochMs: number): void => {
-              if (settledMap[id] || timer !== undefined) {
+            startTimers[id] = (deadlineEpochMs?: number): void => {
+              if (settledMap[id] || timer !== undefined || deadlineEpochMs === undefined) {
                 return;
               }
               timer = setTimeout(
@@ -857,6 +939,7 @@ async function runAsyncPostBack(
               return;
             }
             sawBegin = true;
+            clearTimeout(beginTimer);
             if (!strict) {
               return;
             }
@@ -975,6 +1058,10 @@ async function runAsyncPostBack(
       {
         id: correlationId,
         ms: strictCorrelation ? null : answerTimeoutMs,
+        noBeginMs:
+          !strictCorrelation && noBeginTimeoutMs !== undefined
+            ? Math.max(1, noBeginTimeoutMs)
+            : null,
         strict: strictCorrelation,
         expectedSourceEl: correlation?.expectedSourceEl ?? null,
         expectedSourceId: correlation?.expectedSourceId ?? null,
@@ -1036,7 +1123,13 @@ async function runAsyncPostBack(
 
       result = await pageEvaluate(
         page,
-        async (id: string): Promise<DkPostBackResult> => {
+        async ({
+          id,
+          startNoBegin,
+        }: {
+          id: string;
+          startNoBegin: boolean;
+        }): Promise<DkPostBackResult> => {
           const queue = window.__dkPostBackQueue;
           const cancels = window.__dkPostBackCancels;
           const settledMap = window.__dkPostBackSettled;
@@ -1063,6 +1156,9 @@ async function runAsyncPostBack(
               error: `Pending postback slot "${id}" disappeared before settling.`,
               missingSlot: true,
             };
+          }
+          if (startNoBegin && !alreadySettled) {
+            startTimers?.[id]?.();
           }
 
           const prm = window.Sys?.WebForms?.PageRequestManager?.getInstance();
@@ -1102,7 +1198,10 @@ async function runAsyncPostBack(
           clearMaps();
           return outcome;
         },
-        correlationId,
+        {
+          id: correlationId,
+          startNoBegin: !strictCorrelation && noBeginTimeoutMs !== undefined,
+        },
         {
           deadlineAt: answerDeadline,
           action: 'ASP.NET async postback',
@@ -1131,6 +1230,14 @@ async function runAsyncPostBack(
         return { outcome, answerDeadline };
       }
       throw evalErr;
+    }
+
+    if (result.noBegin) {
+      noBeginReturned = true;
+      throw new DkCloudTransportError(
+        result.error ?? 'Selection click did not trigger an ASP.NET async postback.',
+        { url: safeUrlPath(page.url()), reason: 'selection_no_postback' },
+      );
     }
 
     if (result.missingSlot) {
@@ -1177,6 +1284,12 @@ async function runAsyncPostBack(
     await correlation?.afterSettle?.(answerDeadline);
     return { outcome: 'postback', answerDeadline };
   } catch (err) {
+    if (noBeginReturned) {
+      if (triggerStarted) {
+        markPageUnusable(page);
+      }
+      throw err;
+    }
     if (
       answerTimedOut ||
       isPageUnusable(page) ||
@@ -1244,6 +1357,9 @@ export async function assertPostBackAccepted(
     action: 'checking postback result',
     markOnPreExpiry: true,
   },
+  expectedSuccessMessage?: string | null,
+  deferMessageCheck = false,
+  preClickSlotId?: string,
 ): Promise<void> {
   const deadlineAt = resolvePageDeadline(budget);
   const checkBudget: PageBudget = {
@@ -1260,7 +1376,7 @@ export async function assertPostBackAccepted(
 
   const check = await pageEvaluate(
     page,
-    () => {
+    (slotId: string | null) => {
       const validationErrors: string[] = [];
       if (window.Page_IsValid === false) {
         for (const v of window.Page_Validators ?? []) {
@@ -1295,7 +1411,7 @@ export async function assertPostBackAccepted(
         '#tc_tpResidents_lblResidentsMsg',
         '#tc_tpVendors_lblVendorsMsg',
       ];
-      const messages: Array<{ selector: string; text: string; isErrorStyle: boolean }> = [];
+      const messages: Array<{ selector: string; text: string }> = [];
       for (const selector of msgSelectors) {
         const el = document.querySelector<HTMLElement>(selector);
         if (!el) {
@@ -1305,15 +1421,23 @@ export async function assertPostBackAccepted(
         if (text === '') {
           continue;
         }
-        const className = (el.className || '').toLowerCase();
-        const color = window.getComputedStyle(el).color;
-        const isRed = color === 'rgb(255, 0, 0)' || color === 'rgb(204, 0, 0)';
-        const isErrorStyle = className.includes('error') || className.includes('invalid') || isRed;
-        messages.push({ selector, text, isErrorStyle });
+        messages.push({ selector, text });
       }
 
-      return { validationErrors, messages };
+      const win = window as unknown as {
+        __dkPreClickMessages?: Record<string, Record<string, string>>;
+      };
+      const preClickMessages =
+        slotId !== null && win.__dkPreClickMessages?.[slotId] !== undefined
+          ? win.__dkPreClickMessages[slotId]
+          : null;
+      if (slotId !== null && win.__dkPreClickMessages !== undefined) {
+        delete win.__dkPreClickMessages[slotId];
+      }
+
+      return { validationErrors, messages, preClickMessages };
     },
+    preClickSlotId ?? null,
     checkBudget,
   );
 
@@ -1323,12 +1447,28 @@ export async function assertPostBackAccepted(
     });
   }
 
+  if (deferMessageCheck) {
+    return;
+  }
+  const allowedSuccess =
+    typeof expectedSuccessMessage === 'string' && expectedSuccessMessage.trim() !== ''
+      ? expectedSuccessMessage.trim()
+      : null;
   for (const msg of check.messages) {
-    if (msg.isErrorStyle || ERROR_MESSAGE_PATTERN.test(msg.text)) {
-      throw new DkCloudValidationError(msg.text, {
-        selector: msg.selector,
-      });
+    if (allowedSuccess !== null && msg.text === allowedSuccess) {
+      continue;
     }
+    if (
+      check.preClickMessages !== null &&
+      check.preClickMessages !== undefined &&
+      check.preClickMessages[msg.selector] === msg.text
+    ) {
+      continue;
+    }
+    throw new DkCloudTransportError(
+      `Portal returned an unconfirmed postback message after write: "${msg.text}".`,
+      { selector: msg.selector, reason: 'unexpected_postback_message' },
+    );
   }
 }
 
@@ -1470,6 +1610,12 @@ export async function dispatchWrite(
   target: WriteTarget,
   options: DispatchWriteOptions,
 ): Promise<PostBackOutcome> {
+  if (options.deferMessageCheck !== true && typeof options.expectedSuccessMessage !== 'string') {
+    throw new DkCloudIncompleteReadError(
+      'Portal contract is unverified (missing: acceptedSuccessMessages).',
+      { reason: 'portal_contract_unverified', missing: ['acceptedSuccessMessages'] },
+    );
+  }
   assertPageUsable(page);
   const effectiveAnswerDeadlineAt = options.answerDeadlineAt ?? options.deadlineAt;
   const clickDeadlineAt =
@@ -1523,6 +1669,7 @@ export async function dispatchWrite(
   const dialogState: DialogState = { acceptedCount: 0 };
 
   let admittedAnswerDeadline: number | undefined;
+  let lastCorrelationId: string | undefined;
   let handleDisposed = false;
   const correlation: WriteCorrelation = {
     expectedSourceEl: null,
@@ -1560,11 +1707,17 @@ export async function dispatchWrite(
       if (options.confirmText !== undefined && dialogState.acceptedCount === 0) {
         throw new DkCloudTransportError('Expected portal confirmation dialog did not appear.');
       }
-      await assertPostBackAccepted(page, {
-        deadlineAt: answerDeadline,
-        action: `checking postback result after ${options.action}`,
-        markOnPreExpiry: true,
-      });
+      await assertPostBackAccepted(
+        page,
+        {
+          deadlineAt: answerDeadline,
+          action: `checking postback result after ${options.action}`,
+          markOnPreExpiry: true,
+        },
+        options.expectedSuccessMessage,
+        options.deferMessageCheck === true,
+        lastCorrelationId,
+      );
     },
     releaseSourceHandle: async (deadlineOverride?: number): Promise<void> => {
       const handle = correlation.expectedSourceEl;
@@ -1611,6 +1764,7 @@ export async function dispatchWrite(
     runAsyncPostBack(
       page,
       async (answerDeadline, sourceEl, correlationId) => {
+        lastCorrelationId = correlationId;
         // Keep separate absolute cutoffs: browserStartDeadlineAt gates the mutation itself;
         // answerDeadline bounds the evaluate IPC, page-side waiter, answer, acceptance, and disposal.
         const browserStartDeadlineAt = effectiveClickDeadlineAt ?? answerDeadline;
@@ -2055,6 +2209,7 @@ async function readWebDataGridVisitedPages<
     allPages = true,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     deadlineAt,
+    allowUnboundEmpty = false,
   } = options;
   const requiredCols = Array.from(new Set([...columns, ...nonNullColumns]));
   const nonNullCols = [...nonNullColumns];
@@ -2067,20 +2222,41 @@ async function readWebDataGridVisitedPages<
         reqCols,
         strictCols,
         withDataKey,
+        canBeUnboundEmpty,
       }: {
         id: string;
         reqCols: string[];
         strictCols: string[];
         withDataKey: boolean;
+        canBeUnboundEmpty: boolean;
       }) => {
         const grid = window.$find?.(id);
         if (!grid) {
           return { status: 'missing_grid' as const };
         }
 
-        const cols: string[] = [];
         const colCollection = grid.get_columns();
-        for (let i = 0; i < colCollection.get_length(); i++) {
+        const rowCollection = grid.get_rows();
+        const colLen = colCollection.get_length();
+        const rowLen = rowCollection.get_length();
+        if (canBeUnboundEmpty && colLen === 0 && rowLen === -1) {
+          const gridEl = document.getElementById(id);
+          const hasHeaders = (gridEl?.querySelectorAll('th').length ?? 0) > 0;
+          const hasBodyRows =
+            (gridEl?.querySelectorAll('tbody[data-ig*="mkr:rows"] > tr').length ?? 0) > 0;
+          const hasText = (gridEl?.textContent ?? '').trim() !== '';
+          if (gridEl !== null && !hasHeaders && !hasBodyRows && !hasText) {
+            return {
+              status: 'ok' as const,
+              rows: [],
+              pageIndex: 0,
+              pageCount: 0,
+            };
+          }
+        }
+
+        const cols: string[] = [];
+        for (let i = 0; i < colLen; i++) {
           cols.push(colCollection.get_column(i).get_key());
         }
 
@@ -2092,8 +2268,7 @@ async function readWebDataGridVisitedPages<
 
         const nonNullSet = new Set(strictCols);
         const rows: Array<{ cells: Record<string, unknown>; dataKey: unknown[] }> = [];
-        const rowCollection = grid.get_rows();
-        for (let r = 0; r < rowCollection.get_length(); r++) {
+        for (let r = 0; r < rowLen; r++) {
           const row = rowCollection.get_row(r);
           let dataKey: unknown[] = [];
           if (withDataKey) {
@@ -2124,7 +2299,13 @@ async function readWebDataGridVisitedPages<
 
         return { status: 'ok' as const, rows, pageIndex, pageCount };
       },
-      { id: gridId, reqCols: requiredCols, strictCols: nonNullCols, withDataKey: includeDataKey },
+      {
+        id: gridId,
+        reqCols: requiredCols,
+        strictCols: nonNullCols,
+        withDataKey: includeDataKey,
+        canBeUnboundEmpty: allowUnboundEmpty,
+      },
       { deadlineAt, timeoutMs, action: `reading grid "${gridId}"` },
     );
 
@@ -2533,6 +2714,7 @@ export async function setGridCheckboxCell(
         signal: options.signal,
         deadlineAt: options.deadlineAt,
         onDispatch: options.onDispatch,
+        deferMessageCheck: true,
         finalCheck: { kind: 'gridCell', gridId, key, rowKey, columnKey, doCommit: true },
       },
     );
@@ -2552,10 +2734,21 @@ export async function setGridCheckboxCell(
   );
 }
 
+/** Hidden-input guard indicating a grid row is already selected on the page (no postback on re-click). */
+export interface AlreadySelectedCheck {
+  hiddenId: string;
+  expectedValue: string;
+  nonZeroHiddenId?: string;
+  ownerHiddenId?: string;
+  expectedOwnerValue?: string;
+  allowedSecondaryValues?: readonly string[];
+}
+
 /**
  * Clicks the unique row in an Infragistics WebDataGrid matching {@link GridRowKey} (`column`
  * or single-component `dataKey`), checking all pages (throwing on zero, multiple, or invalid
- * matches) and safely escaping the selector.
+ * matches) and safely escaping the selector. When `alreadySelected` matches the current hidden
+ * selection input(s), returns without clicking so no hanging re-select postback is awaited.
  */
 export async function selectGridRowByKey(
   page: Page,
@@ -2566,12 +2759,71 @@ export async function selectGridRowByKey(
   deadlineAt?: number,
   hintPageIndex?: number,
   hintOnly?: boolean,
+  alreadySelected?: AlreadySelectedCheck,
 ): Promise<number> {
   const match = await findUniqueGridRow(page, gridId, key, rowKey, timeoutMs, {
     deadlineAt,
     hintPageIndex,
     hintOnly,
   });
+  if (alreadySelected !== undefined) {
+    const budget: PageBudget = {
+      deadlineAt,
+      timeoutMs,
+      action: `checking selected state for grid "${gridId}" row "${rowKey}"`,
+    };
+    const isAlreadySelected = await pageEvaluate(
+      page,
+      (check: {
+        hiddenId: string;
+        expectedValue: string;
+        nonZeroHiddenId: string | null;
+        ownerHiddenId: string | null;
+        expectedOwnerValue: string | null;
+        allowedSecondaryValues: string[] | null;
+      }) => {
+        const primaryEl = document.getElementById(check.hiddenId) as HTMLInputElement | null;
+        if (primaryEl === null || primaryEl.value.trim() !== check.expectedValue.trim()) {
+          return false;
+        }
+        if (check.ownerHiddenId !== null && check.expectedOwnerValue !== null) {
+          const ownerEl = document.getElementById(check.ownerHiddenId) as HTMLInputElement | null;
+          if (ownerEl === null || ownerEl.value.trim() !== check.expectedOwnerValue.trim()) {
+            return false;
+          }
+        }
+        if (check.nonZeroHiddenId !== null) {
+          const idEl = document.getElementById(check.nonZeroHiddenId) as HTMLInputElement | null;
+          const idVal = idEl?.value.trim() ?? '';
+          if (idVal === '' || idVal === '0') {
+            return false;
+          }
+          if (
+            check.allowedSecondaryValues !== null &&
+            !check.allowedSecondaryValues.includes(idVal)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+      {
+        hiddenId: alreadySelected.hiddenId,
+        expectedValue: alreadySelected.expectedValue,
+        nonZeroHiddenId: alreadySelected.nonZeroHiddenId ?? null,
+        ownerHiddenId: alreadySelected.ownerHiddenId ?? null,
+        expectedOwnerValue: alreadySelected.expectedOwnerValue ?? null,
+        allowedSecondaryValues:
+          alreadySelected.allowedSecondaryValues !== undefined
+            ? [...alreadySelected.allowedSecondaryValues]
+            : null,
+      },
+      budget,
+    );
+    if (isAlreadySelected) {
+      return match.pageIndex;
+    }
+  }
   const escapedGridSelector = `[id="${escapeCssAttrValue(gridId)}"]`;
   const rowLocator =
     match.rowkeyAttr !== null
@@ -2581,6 +2833,7 @@ export async function selectGridRowByKey(
       : page.locator(`${escapedGridSelector} tbody[data-ig*="mkr:rows"] > tr`).nth(match.rowIndex);
   const cellLocator = rowLocator.locator('td').nth(match.tdIndex);
 
+  const remainingMs = remainingTimeoutMs(deadlineAt, timeoutMs);
   await waitForAsyncPostBack(
     page,
     async () => {
@@ -2592,26 +2845,227 @@ export async function selectGridRowByKey(
       await locatorScrollIntoViewIfNeeded(cellLocator, budget);
       await locatorClick(cellLocator, budget);
     },
-    { timeoutMs: remainingTimeoutMs(deadlineAt, timeoutMs), deadlineAt },
+    {
+      timeoutMs: remainingMs,
+      noBeginTimeoutMs: Math.min(2_500, remainingMs),
+      deadlineAt,
+    },
   );
   return match.pageIndex;
 }
 
 /**
- * Navigates the left `#tvw` TreeView to a section, optionally scoped to an `entrySystemId`.
+ * Reloads `/EntrySystemManager.aspx` via a fresh GET to fetch the entry system list and verify
+ * the session server-side without clicking the top-level `sEntrySys` tree node (which returns
+ * HTTP 500 when `hdnEntrySystemID` is empty). Accepts `beforeunload` prompts during the reload
+ * so an unsaved-changes warning cannot block navigation.
+ */
+export async function reloadEntrySystemsPage(
+  page: Page,
+  baseUrl: string,
+  options: { timeoutMs?: number; deadlineAt?: number } = {},
+): Promise<void> {
+  assertPageUsable(page);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const deadlineAt = resolvePageDeadline({
+    timeoutMs,
+    ...(options.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
+  });
+  const budget: PageBudget = { deadlineAt, action: 'reloading EntrySystemManager.aspx' };
+  const onBeforeUnload = (dialog: Dialog): void => {
+    if (dialog.type() === 'beforeunload') {
+      void dialogAccept(page, dialog, {
+        deadlineAt,
+        action: 'accepting beforeunload dialog',
+      }).catch(() => undefined);
+      return;
+    }
+    void dialogDismiss(page, dialog, { deadlineAt, action: 'dismissing unexpected dialog' }).catch(
+      () => undefined,
+    );
+  };
+  page.on('dialog', onBeforeUnload);
+  try {
+    const managerUrl = `${baseUrl.replace(/\/+$/, '')}/EntrySystemManager.aspx`;
+    await pageGoto(page, managerUrl, { waitUntil: 'domcontentloaded' }, budget);
+    if (await detectLoginRedirect(page, { deadlineAt, action: 'checking login redirect' })) {
+      throw new DkCloudSessionExpiredError(
+        'DK Cloud session expired when reloading entry systems.',
+      );
+    }
+    await pageWaitForSelector(
+      page,
+      '#grdEntrySystemList',
+      { state: 'attached' },
+      { deadlineAt, action: 'waiting for #grdEntrySystemList' },
+    );
+    await pageWaitForFunction(
+      page,
+      () =>
+        Boolean(window.Sys?.WebForms?.PageRequestManager && window.$find?.('grdEntrySystemList')),
+      undefined,
+      { deadlineAt, action: 'waiting for EntrySystemManager initialization' },
+    );
+    const hasSession = await pageEvaluate(
+      page,
+      () => {
+        const userId =
+          (document.getElementById('hdnUser_UserID') as HTMLInputElement | null)?.value ?? '';
+        const guid =
+          (document.getElementById('hdnUser_GUID') as HTMLInputElement | null)?.value ?? '';
+        return userId !== '' && guid !== '';
+      },
+      { deadlineAt, action: 'checking session metadata after reload' },
+    );
+    if (!hasSession) {
+      throw new DkCloudSessionExpiredError(
+        'DK Cloud session metadata is missing after reloading EntrySystemManager.aspx.',
+      );
+    }
+  } finally {
+    page.off('dialog', onBeforeUnload);
+  }
+}
+
+/**
+ * Navigates to `ScheduledTransfers` for `entrySystemId`.
+ * Ensures a system is selected (`hdnEntrySystemID === entrySystemId`) via `SysInfo` before
+ * clicking the top-level `sSchedTrans` tree node, which returns HTTP 500 when no system is selected.
+ */
+export async function navigateScheduledTransfers(
+  page: Page,
+  entrySystemId: string,
+  options: NavigateTreeOptions = {},
+): Promise<void> {
+  const targetSysId = entrySystemId.trim();
+  if (targetSysId === '') {
+    throw new DkCloudIncompleteReadError(
+      'Cannot navigate to "ScheduledTransfers" without an entrySystemId.',
+      { section: 'ScheduledTransfers' },
+    );
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const refresh = options.refresh ?? false;
+  const navBudget: PageBudget = {
+    deadlineAt: options.deadlineAt,
+    timeoutMs,
+    action: 'navigating tree to "ScheduledTransfers"',
+  };
+  await clearUpdateWarning(page, navBudget);
+
+  const currentSysId = await pageEvaluate(
+    page,
+    () => (document.getElementById('hdnEntrySystemID') as HTMLInputElement | null)?.value ?? '',
+    navBudget,
+  );
+  if (currentSysId !== targetSysId) {
+    await navigateTree(page, 'SysInfo', targetSysId, {
+      timeoutMs,
+      deadlineAt: options.deadlineAt,
+    });
+  }
+
+  const check = await pageEvaluate(
+    page,
+    () => {
+      const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('#tvw a[href]'));
+      const target = links.find((a) => (a.getAttribute('href') ?? '').includes("'sSchedTrans'"));
+      if (!target) {
+        return { found: false, alreadyLoaded: false, targetId: '' };
+      }
+      const selectedNode =
+        (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value ?? '';
+      const normalizedTargetId = target.id.replace(/i$/, '');
+      const normalizedSelected = selectedNode.replace(/i$/, '');
+      return {
+        found: true,
+        alreadyLoaded: Boolean(
+          document.querySelector('#grdDataTransferSched') &&
+          normalizedSelected !== '' &&
+          normalizedSelected === normalizedTargetId,
+        ),
+        targetId: target.id,
+      };
+    },
+    navBudget,
+  );
+  if (!check.found) {
+    throw new DkCloudIncompleteReadError('Tree node "ScheduledTransfers" not found.', {
+      section: 'ScheduledTransfers',
+      entrySystemId,
+    });
+  }
+  if (!refresh && check.alreadyLoaded) {
+    return;
+  }
+
+  await waitForAsyncPostBack(
+    page,
+    async () => {
+      await pageEvaluate(
+        page,
+        (arg: { id: string; expectedSysId: string }) => {
+          const activeSysId =
+            (document.getElementById('hdnEntrySystemID') as HTMLInputElement | null)?.value ?? '';
+          if (activeSysId !== arg.expectedSysId) {
+            throw new Error(
+              `hdnEntrySystemID changed before clicking sSchedTrans (expected "${arg.expectedSysId}", got "${activeSysId}")`,
+            );
+          }
+          const el = document.getElementById(arg.id);
+          if (!el) {
+            throw new Error(`Tree link "#${arg.id}" disappeared`);
+          }
+          el.click();
+        },
+        { id: check.targetId, expectedSysId: targetSysId },
+        navBudget,
+      );
+    },
+    {
+      timeoutMs: remainingTimeoutMs(options.deadlineAt, timeoutMs),
+      deadlineAt: options.deadlineAt,
+    },
+  );
+
+  const verified = await pageEvaluate(
+    page,
+    (targetId: string) => {
+      const selectedNode =
+        (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value ?? '';
+      const normalizedTargetId = targetId.replace(/i$/, '');
+      const normalizedSelected = selectedNode.replace(/i$/, '');
+      return {
+        hasMarker: Boolean(document.querySelector('#grdDataTransferSched')),
+        selectedMatches: normalizedSelected !== '' && normalizedSelected === normalizedTargetId,
+      };
+    },
+    check.targetId,
+    navBudget,
+  );
+  if (!verified.hasMarker || !verified.selectedMatches) {
+    const reason = !verified.hasMarker ? 'missing_section_marker' : 'selected_node_mismatch';
+    throw new DkCloudIncompleteReadError(
+      `Tree navigation to "ScheduledTransfers" did not land on the expected view (${reason}).`,
+      { section: 'ScheduledTransfers', entrySystemId, reason },
+    );
+  }
+}
+
+/**
+ * Navigates the left `#tvw` TreeView to a system-scoped section for `entrySystemId`.
  * Pass `{ refresh: true }` to force a server postback even when the section marker is loaded.
  * Asserts the section marker, `hdnEntrySystemID`, and selected node after navigating.
  */
 export async function navigateTree(
   page: Page,
   section: TreeSection,
-  entrySystemId?: string,
+  entrySystemId: string,
   options: NavigateTreeOptions = {},
 ): Promise<void> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const refresh = options.refresh ?? false;
   const markerSelector = TREE_SECTION_MARKERS[section];
-  const isTopLevel = section === 'EntrySystems' || section === 'ScheduledTransfers';
 
   const navBudget: PageBudget = {
     deadlineAt: options.deadlineAt,
@@ -2622,52 +3076,27 @@ export async function navigateTree(
 
   const check = await pageEvaluate(
     page,
-    ({
-      sec,
-      sysId,
-      marker,
-      topLevel,
-    }: {
-      sec: TreeSection;
-      sysId?: string;
-      marker: string;
-      topLevel: boolean;
-    }) => {
+    ({ sec, sysId, marker }: { sec: TreeSection; sysId: string; marker: string }) => {
       const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('#tvw a[href]'));
-      const findByHref = (predicate: (href: string, text: string) => boolean) =>
-        links.find((a) => predicate(a.getAttribute('href') ?? '', a.textContent?.trim() ?? ''));
-
-      let target: HTMLAnchorElement | undefined;
-      if (sec === 'EntrySystems') {
-        target = findByHref((h) => h.includes("'sEntrySys'"));
-      } else if (sec === 'ScheduledTransfers') {
-        target = findByHref((h) => h.includes("'sSchedTrans'"));
-      } else {
-        const prefixMap: Record<
-          Exclude<TreeSection, 'EntrySystems' | 'ScheduledTransfers'>,
-          string
-        > = {
-          Resident: 'Resident_',
-          SysInfo: 'SysInfo_',
-          HoldOpen: 'HoldOpen_',
-          Security: 'Security_',
-          AntiPass: 'AntiPass_',
-          Transactions: 'Transactions_',
-        };
-        const prefix = prefixMap[sec];
-        target = findByHref((h) => {
-          if (!h.includes(prefix)) {
-            return false;
-          }
-          if (sysId !== undefined && !h.includes(`${prefix}${sysId}_`)) {
-            return false;
-          }
-          if (sec === 'SysInfo') {
-            return !h.includes('HoldOpen_') && !h.includes('Security_') && !h.includes('AntiPass_');
-          }
-          return true;
-        });
-      }
+      const prefixMap: Record<TreeSection, string> = {
+        Resident: 'Resident_',
+        SysInfo: 'SysInfo_',
+        HoldOpen: 'HoldOpen_',
+        Security: 'Security_',
+        AntiPass: 'AntiPass_',
+        Transactions: 'Transactions_',
+      };
+      const prefix = prefixMap[sec];
+      const target = links.find((a) => {
+        const h = a.getAttribute('href') ?? '';
+        if (!h.includes(prefix) || !h.includes(`${prefix}${sysId}_`)) {
+          return false;
+        }
+        if (sec === 'SysInfo') {
+          return !h.includes('HoldOpen_') && !h.includes('Security_') && !h.includes('AntiPass_');
+        }
+        return true;
+      });
 
       if (!target) {
         return { found: false, alreadyLoaded: false, targetId: '' };
@@ -2679,26 +3108,25 @@ export async function navigateTree(
       const normalizedTargetId = target.id.replace(/i$/, '');
       const normalizedSelected = selectedNode.replace(/i$/, '');
       const hasMarker = Boolean(document.querySelector(marker));
-      const systemMatches = sysId === undefined || currentSysId === String(sysId);
+      const systemMatches = currentSysId === String(sysId);
       return {
         found: true,
         alreadyLoaded: Boolean(
           hasMarker &&
-          (topLevel ||
-            (systemMatches &&
-              normalizedSelected !== '' &&
-              normalizedSelected === normalizedTargetId)),
+          systemMatches &&
+          normalizedSelected !== '' &&
+          normalizedSelected === normalizedTargetId,
         ),
         targetId: target.id,
       };
     },
-    { sec: section, sysId: entrySystemId, marker: markerSelector, topLevel: isTopLevel },
+    { sec: section, sysId: entrySystemId, marker: markerSelector },
     navBudget,
   );
 
   if (!check.found) {
     throw new DkCloudIncompleteReadError(
-      `Tree node "${section}"${entrySystemId !== undefined ? ` for entry system ${entrySystemId}` : ''} not found.`,
+      `Tree node "${section}" for entry system ${entrySystemId} not found.`,
       { section, entrySystemId },
     );
   }
@@ -2730,17 +3158,7 @@ export async function navigateTree(
 
   const verified = await pageEvaluate(
     page,
-    ({
-      marker,
-      targetId,
-      sysId,
-      topLevel,
-    }: {
-      marker: string;
-      targetId: string;
-      sysId?: string;
-      topLevel: boolean;
-    }) => {
+    ({ marker, targetId, sysId }: { marker: string; targetId: string; sysId: string }) => {
       const selectedNode =
         (document.getElementById('tvw_SelectedNode') as HTMLInputElement | null)?.value ?? '';
       const currentSysId =
@@ -2749,7 +3167,7 @@ export async function navigateTree(
       const normalizedSelected = selectedNode.replace(/i$/, '');
       return {
         hasMarker: Boolean(document.querySelector(marker)),
-        systemMatches: topLevel || sysId === undefined || currentSysId === String(sysId),
+        systemMatches: currentSysId === String(sysId),
         selectedMatches: normalizedSelected !== '' && normalizedSelected === normalizedTargetId,
       };
     },
@@ -2757,7 +3175,6 @@ export async function navigateTree(
       marker: markerSelector,
       targetId: check.targetId,
       sysId: entrySystemId,
-      topLevel: isTopLevel,
     },
     navBudget,
   );
@@ -2769,7 +3186,7 @@ export async function navigateTree(
         ? 'entry_system_mismatch'
         : 'selected_node_mismatch';
     throw new DkCloudIncompleteReadError(
-      `Tree navigation to "${section}"${entrySystemId !== undefined ? ` for entry system ${entrySystemId}` : ''} did not land on the expected view (${reason}).`,
+      `Tree navigation to "${section}" for entry system ${entrySystemId} did not land on the expected view (${reason}).`,
       { section, entrySystemId, reason },
     );
   }
@@ -2806,7 +3223,7 @@ export async function withPopupPage<T>(
   };
 
   assertWithinDeadline(deadlineAt, 'opening popup page');
-  const popup = await context.newPage();
+  const popup = await contextNewPage(context, { deadlineAt, action: 'opening popup page' });
   return withCleanup(
     async () => {
       popup.setDefaultTimeout(remaining('opening popup page'));
@@ -3016,6 +3433,32 @@ type PreDispatchFailure =
         | 'missing_editing_core';
     }
   | {
+      kind: 'sendSelection';
+      gridId: string;
+      reason:
+        | 'missing_grid'
+        | 'multi_page'
+        | 'invalid_data_key'
+        | 'missing_column'
+        | 'invalid_cell_value'
+        | 'selection_mismatch';
+    }
+  | {
+      kind: 'holidayToggle';
+      elementId: string;
+      reason: 'unexpected_confirm_text';
+    }
+  | {
+      kind: 'deviceDeletePanel';
+      panelId: string;
+      reason: 'unexpected_device_delete_panel';
+    }
+  | {
+      kind: 'newOwner';
+      elementId: string;
+      reason: 'owner_selected';
+    }
+  | {
       kind: 'target';
       reason: 'missing_target' | 'disabled_target' | 'target_mismatch';
     }
@@ -3165,6 +3608,37 @@ function throwPreDispatchFailure(failure: PreDispatchFailure, screen?: string): 
       },
     );
   }
+  if (failure.kind === 'sendSelection') {
+    if (failure.reason === 'selection_mismatch') {
+      throw new DkCloudOperationError(
+        'BINDING_MISMATCH',
+        'SendData.aspx selected gates do not match the requested target exactly.',
+        { reason: 'selection_mismatch', gridId: failure.gridId },
+      );
+    }
+    throw new DkCloudIncompleteReadError(
+      `Unable to atomically verify "${failure.gridId}" selection before send (${failure.reason}).`,
+      { gridId: failure.gridId, reason: failure.reason },
+    );
+  }
+  if (failure.kind === 'holidayToggle') {
+    throw new DkCloudIncompleteReadError(
+      'Holiday toggle handler or confirmation wording does not match the portal contract.',
+      { reason: failure.reason, selector: `#${failure.elementId}` },
+    );
+  }
+  if (failure.kind === 'deviceDeletePanel') {
+    throw new DkCloudIncompleteReadError(
+      `Card delete confirmation panel "#${failure.panelId}" no longer matches the portal contract before clicking confirm.`,
+      { reason: failure.reason, selector: `#${failure.panelId}` },
+    );
+  }
+  if (failure.kind === 'newOwner') {
+    throw new DkCloudConflictError(
+      'Add form no longer indicates a new unselected record before Save.',
+      { details: { reason: failure.reason } },
+    );
+  }
   if (failure.kind === 'deadline_exceeded') {
     throw new DkCloudTimeoutError(
       'Deadline exceeded immediately before write mutation in browser.',
@@ -3199,6 +3673,7 @@ async function executePreDispatchInPage(
       action: PreDispatchTrigger;
       startDeadlineAt: number;
       answerDeadlineAt: number;
+      holidayPattern: RegExp;
       timerSlotId?: string;
     },
     {
@@ -3217,6 +3692,7 @@ async function executePreDispatchInPage(
         | { kind: 'editingCoreCommit'; gridId: string };
       startDeadlineAt: number;
       answerDeadlineAt: number;
+      holidayPattern: RegExp;
       timerSlotId?: string;
     }
   >(
@@ -3226,6 +3702,7 @@ async function executePreDispatchInPage(
       action,
       startDeadlineAt: deadline,
       answerDeadlineAt: answerDeadline,
+      holidayPattern,
       timerSlotId: slotId,
     }): PreDispatchFailure | null => {
       const optionLabel = (opt: HTMLOptionElement | undefined): string => {
@@ -3513,7 +3990,204 @@ async function executePreDispatchInPage(
         if (!checkCell.ok) {
           return checkCell.failure;
         }
+      } else if (spec !== null && spec.kind === 'sendSelection') {
+        const grid = window.$find?.(spec.gridId);
+        if (!grid) {
+          return { kind: 'sendSelection', gridId: spec.gridId, reason: 'missing_grid' };
+        }
+        const paging = grid.get_behaviors?.().get_paging?.();
+        if (paging) {
+          const pageCount = paging.get_pageCount();
+          const pageIndex = paging.get_pageIndex();
+          if (!Number.isInteger(pageCount) || pageCount !== 1 || pageIndex !== 0) {
+            return { kind: 'sendSelection', gridId: spec.gridId, reason: 'multi_page' };
+          }
+        }
+        const rows = grid.get_rows();
+        const tickedIds: string[] = [];
+        for (let i = 0; i < rows.get_length(); i++) {
+          const row = rows.get_row(i);
+          const sendCell = row.get_cellByColumnKey('SendNow');
+          if (!sendCell) {
+            return { kind: 'sendSelection', gridId: spec.gridId, reason: 'missing_column' };
+          }
+          const sendVal: unknown = sendCell.get_value();
+          if (typeof sendVal !== 'boolean') {
+            return { kind: 'sendSelection', gridId: spec.gridId, reason: 'invalid_cell_value' };
+          }
+          if (!sendVal) {
+            continue;
+          }
+          let rawKey: unknown;
+          if (spec.key.kind === 'dataKey') {
+            const dk: unknown = row.get_dataKey();
+            if (!Array.isArray(dk) || dk.length !== 1) {
+              return { kind: 'sendSelection', gridId: spec.gridId, reason: 'invalid_data_key' };
+            }
+            rawKey = dk[0];
+            if (
+              typeof rawKey !== 'string' &&
+              typeof rawKey !== 'number' &&
+              typeof rawKey !== 'boolean' &&
+              typeof rawKey !== 'bigint'
+            ) {
+              return { kind: 'sendSelection', gridId: spec.gridId, reason: 'invalid_data_key' };
+            }
+          } else {
+            const keyCell = row.get_cellByColumnKey(spec.key.name);
+            if (!keyCell) {
+              return { kind: 'sendSelection', gridId: spec.gridId, reason: 'missing_column' };
+            }
+            rawKey = keyCell.get_value();
+            if (
+              typeof rawKey !== 'string' &&
+              typeof rawKey !== 'number' &&
+              typeof rawKey !== 'boolean' &&
+              typeof rawKey !== 'bigint'
+            ) {
+              return { kind: 'sendSelection', gridId: spec.gridId, reason: 'invalid_cell_value' };
+            }
+          }
+          tickedIds.push(String(rawKey));
+        }
+        tickedIds.sort();
+        const expected = [...spec.expectedIds].sort();
+        if (
+          tickedIds.length !== expected.length ||
+          tickedIds.some((id, idx) => id !== expected[idx])
+        ) {
+          return { kind: 'sendSelection', gridId: spec.gridId, reason: 'selection_mismatch' };
+        }
+      } else if (spec !== null && spec.kind === 'holidayToggle') {
+        const el = document.getElementById(spec.elementId);
+        const onclick = el?.getAttribute('onclick') ?? null;
+        const match = onclick !== null ? holidayPattern.exec(onclick.trim()) : null;
+        const fn = (window as unknown as Record<string, unknown>)[spec.functionName];
+        const fnSource = typeof fn === 'function' ? Function.prototype.toString.call(fn) : null;
+        let prompt: string | null = null;
+        if (fnSource !== null) {
+          const single = /\bconfirm\(\s*'((?:\\'|[^'])*)'\s*\)/.exec(fnSource);
+          const dbl = /\bconfirm\(\s*"((?:\\"|[^"])*)"\s*\)/.exec(fnSource);
+          if (single?.[1] !== undefined) {
+            prompt = single[1].replace(/\\(['\\n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
+          } else if (dbl?.[1] !== undefined) {
+            prompt = dbl[1].replace(/\\(["\\n])/g, (_m, ch: string) => (ch === 'n' ? '\n' : ch));
+          }
+        }
+        if (
+          match === null ||
+          match[1] !== spec.functionName ||
+          prompt === null ||
+          prompt !== spec.expectedPrompt
+        ) {
+          return {
+            kind: 'holidayToggle',
+            elementId: spec.elementId,
+            reason: 'unexpected_confirm_text',
+          };
+        }
+      } else if (spec !== null && spec.kind === 'deviceDeletePanel') {
+        const isShown = (el: Element | null): boolean => {
+          if (!el || !(el instanceof HTMLElement)) {
+            return false;
+          }
+          if (typeof el.checkVisibility === 'function') {
+            return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          }
+          let cur: HTMLElement | null = el;
+          while (cur !== null) {
+            const st =
+              typeof window.getComputedStyle === 'function'
+                ? window.getComputedStyle(cur)
+                : cur.style;
+            if (st.display === 'none' || st.visibility === 'hidden') {
+              return false;
+            }
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+        const panelEl = document.getElementById(spec.panelId);
+        const confirmEl = document.getElementById(spec.confirmButtonId);
+        const cancelEl = document.getElementById(spec.cancelButtonId);
+        const isSubmitWithLabel = (el: Element | null, expectedLabel: string): boolean =>
+          el instanceof HTMLInputElement &&
+          el.type === 'submit' &&
+          el.value.trim().toLowerCase() === expectedLabel.trim().toLowerCase();
+        const normalizePanelText = (el: Element | null): string => {
+          if (!el) {
+            return '';
+          }
+          const clone = el.cloneNode(true) as Element;
+          for (const br of clone.querySelectorAll('br')) {
+            br.replaceWith(' ');
+          }
+          return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+        };
+        const text = normalizePanelText(panelEl);
+        if (
+          !isShown(panelEl) ||
+          text !== spec.expectedText ||
+          !panelEl ||
+          !confirmEl ||
+          !cancelEl ||
+          !panelEl.contains(confirmEl) ||
+          !panelEl.contains(cancelEl) ||
+          !isShown(confirmEl) ||
+          !isShown(cancelEl) ||
+          !isSubmitWithLabel(confirmEl, spec.confirmButtonLabel) ||
+          !isSubmitWithLabel(cancelEl, spec.cancelButtonLabel)
+        ) {
+          return {
+            kind: 'deviceDeletePanel',
+            panelId: spec.panelId,
+            reason: 'unexpected_device_delete_panel',
+          };
+        }
       } else if (spec !== null && spec.kind === 'form') {
+        if (spec.newOwner !== undefined) {
+          const ownerHidden = document.getElementById(
+            spec.newOwner.hiddenOwnerId,
+          ) as HTMLInputElement | null;
+          if (ownerHidden === null || ownerHidden.value !== '0') {
+            return {
+              kind: 'newOwner',
+              elementId: spec.newOwner.hiddenOwnerId,
+              reason: 'owner_selected',
+            };
+          }
+          const delBtn = document.getElementById(spec.newOwner.deleteBtnId);
+          if (delBtn !== null) {
+            const style = window.getComputedStyle(delBtn);
+            const hiddenByStyle =
+              style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0';
+            const rect = delBtn.getBoundingClientRect();
+            const isVisible = !hiddenByStyle && rect.width > 0 && rect.height > 0;
+            if (isVisible) {
+              return {
+                kind: 'newOwner',
+                elementId: spec.newOwner.deleteBtnId,
+                reason: 'owner_selected',
+              };
+            }
+          }
+        }
+        // Blur any still-focused form control before reading back so pending edits/handlers commit prior to Save.
+        if (action.kind === 'none') {
+          const active = document.activeElement;
+          if (
+            (active instanceof HTMLTextAreaElement ||
+              active instanceof HTMLSelectElement ||
+              (active instanceof HTMLInputElement &&
+                active.type !== 'button' &&
+                active.type !== 'submit' &&
+                active.type !== 'image' &&
+                active.type !== 'reset')) &&
+            typeof active.blur === 'function'
+          ) {
+            active.blur();
+          }
+        }
         for (const field of spec.fields) {
           const fieldFailure = checkFormField(field);
           if (fieldFailure !== null) {
@@ -3528,6 +4202,26 @@ async function executePreDispatchInPage(
       if (Date.now() >= deadline) {
         return { kind: 'deadline_exceeded', deadlineAt: deadline };
       }
+      const clearStatusMessages = (): void => {
+        if (slotId === undefined) {
+          return;
+        }
+        const snap: Record<string, string> = {};
+        for (const msgSel of [
+          '#lblMsg',
+          '#body_lblMsg',
+          '#tc_tpResidents_lblResidentsMsg',
+          '#tc_tpVendors_lblVendorsMsg',
+        ]) {
+          const msgEl = document.querySelector<HTMLElement>(msgSel);
+          snap[msgSel] = (msgEl?.textContent ?? '').replace(/\s+/g, ' ').trim();
+        }
+        const win = window as unknown as {
+          __dkPreClickMessages?: Record<string, Record<string, string>>;
+        };
+        win.__dkPreClickMessages = win.__dkPreClickMessages ?? {};
+        win.__dkPreClickMessages[slotId] = snap;
+      };
       if (action.kind === 'click') {
         const targetEl =
           action.el ??
@@ -3544,6 +4238,7 @@ async function executePreDispatchInPage(
         if (Date.now() >= deadline) {
           return { kind: 'deadline_exceeded', deadlineAt: deadline };
         }
+        clearStatusMessages();
         if (slotId !== undefined) {
           window.__dkPostBackStartTimers?.[slotId]?.(answerDeadline);
         }
@@ -3566,6 +4261,7 @@ async function executePreDispatchInPage(
         if (Date.now() >= deadline) {
           return { kind: 'deadline_exceeded', deadlineAt: deadline };
         }
+        clearStatusMessages();
         if (slotId !== undefined) {
           window.__dkPostBackStartTimers?.[slotId]?.(answerDeadline);
         }
@@ -3586,6 +4282,9 @@ async function executePreDispatchInPage(
       if (Date.now() >= deadline) {
         return { kind: 'deadline_exceeded', deadlineAt: deadline };
       }
+      if (doCommit) {
+        clearStatusMessages();
+      }
       if (slotId !== undefined) {
         window.__dkPostBackStartTimers?.[slotId]?.(answerDeadline);
       }
@@ -3595,7 +4294,14 @@ async function executePreDispatchInPage(
       }
       return null;
     },
-    { spec: check, action: trigger, startDeadlineAt, answerDeadlineAt, timerSlotId },
+    {
+      spec: check,
+      action: trigger,
+      startDeadlineAt,
+      answerDeadlineAt,
+      holidayPattern: HOLIDAY_TOGGLE_ONCLICK_PATTERN,
+      timerSlotId,
+    },
     budget,
   );
   if (failure !== null) {

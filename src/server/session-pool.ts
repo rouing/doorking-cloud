@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { BrowserContext } from 'playwright-core';
 import { raceWithDeadline } from '../sdk/dom-helpers.ts';
 import {
   DkCloudBusyError,
@@ -49,6 +50,8 @@ export interface PoolBrowser<TSession extends ManagedSession> {
   close(): Promise<void>;
   /** Force-terminates the underlying browser process and resolves only once it has exited. */
   kill?(): Promise<void>;
+  /** Resolves only once the underlying browser process has exited. */
+  waitForExit?(): Promise<void>;
   login(credentials: DkCloudCredentials, options?: { signal?: AbortSignal }): Promise<TSession>;
 }
 
@@ -180,6 +183,7 @@ function wrapPlaywrightBrowser(
     },
     close: () => managed.close(),
     kill: () => managed.kill(),
+    waitForExit: () => managed.waitForExit(),
     async login(
       credentials: DkCloudCredentials,
       options?: { signal?: AbortSignal },
@@ -190,14 +194,28 @@ function wrapPlaywrightBrowser(
           ? signal.reason
           : new DkCloudBusyError('Login aborted.');
       }
-      const context = await DoorKingSession.createContext(browser, { baseUrl });
+      let context: BrowserContext | null = null;
       const onAbort = (): void => {
-        void context.close().catch(() => {
-          // Best-effort close on abort; catch block below enforces bounded teardown.
-        });
+        if (context !== null) {
+          void context.close().catch(() => {
+            // Best-effort close on abort; catch block below enforces bounded teardown.
+          });
+        }
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error
+            ? signal.reason
+            : new DkCloudBusyError('Login aborted.');
+        }
+        context = await DoorKingSession.createContext(browser, {
+          baseUrl,
+          signal,
+          onBrowserWedged: () => {
+            onContextCloseTimeout?.(poolBrowser);
+          },
+        });
         if (signal?.aborted) {
           throw signal.reason instanceof Error
             ? signal.reason
@@ -212,18 +230,20 @@ function wrapPlaywrightBrowser(
           signal,
         });
       } catch (error) {
-        const deadlineAt = Date.now() + disposalTimeoutMs;
-        try {
-          await raceWithDeadline(
-            context.close(),
-            deadlineAt,
-            `Context close timed out after ${disposalTimeoutMs}ms.`,
-            { timeoutMs: disposalTimeoutMs },
-          );
-        } catch (closeError) {
-          onDiagnostic?.('context_close_failed', getErrorName(closeError));
-          if (closeError instanceof DkCloudTimeoutError) {
-            onContextCloseTimeout?.(poolBrowser);
+        if (context !== null) {
+          const deadlineAt = Date.now() + disposalTimeoutMs;
+          try {
+            await raceWithDeadline(
+              context.close(),
+              deadlineAt,
+              `Context close timed out after ${disposalTimeoutMs}ms.`,
+              { timeoutMs: disposalTimeoutMs },
+            );
+          } catch (closeError) {
+            onDiagnostic?.('context_close_failed', getErrorName(closeError));
+            if (closeError instanceof DkCloudTimeoutError) {
+              onContextCloseTimeout?.(poolBrowser);
+            }
           }
         }
         throw error;
@@ -314,9 +334,26 @@ async function disposeSession(
   }
 }
 
+async function waitForBrowserExitBounded<TSession extends ManagedSession>(
+  browser: PoolBrowser<TSession>,
+  deadlineAt: number,
+  timeoutMs: number,
+): Promise<void> {
+  if (browser.waitForExit === undefined) {
+    return;
+  }
+  await raceWithDeadline(
+    browser.waitForExit(),
+    deadlineAt,
+    `Timed out waiting for browser process exit after ${timeoutMs}ms.`,
+    { timeoutMs, deadlineAt },
+  );
+}
+
 async function terminateBrowserBounded<TSession extends ManagedSession>(
   browser: PoolBrowser<TSession>,
   closeDeadlineAt: number,
+  killTimeoutMs: number,
   now: () => number,
   onDiagnostic?: SessionPoolDiagnosticFn,
   skipGracefulClose = false,
@@ -332,6 +369,7 @@ async function terminateBrowserBounded<TSession extends ManagedSession>(
         'Browser close exceeded shared disposal deadline.',
         { deadlineAt: closeDeadlineAt },
       );
+      await waitForBrowserExitBounded(browser, closeDeadlineAt, killTimeoutMs);
       return true;
     } catch (error) {
       onDiagnostic?.('browser_close_failed', getErrorName(error));
@@ -341,8 +379,15 @@ async function terminateBrowserBounded<TSession extends ManagedSession>(
     onDiagnostic?.('browser_kill_unavailable', 'NoKillHandle');
     return false;
   }
+  const killDeadlineAt = now() + killTimeoutMs;
   try {
-    await browser.kill();
+    await raceWithDeadline(
+      browser.kill(),
+      killDeadlineAt,
+      `Browser kill timed out after ${killTimeoutMs}ms.`,
+      { timeoutMs: killTimeoutMs },
+    );
+    await waitForBrowserExitBounded(browser, killDeadlineAt, killTimeoutMs);
     onDiagnostic?.('browser_killed', 'ProcessKilled');
     return true;
   } catch (killError) {
@@ -394,7 +439,8 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
   private readonly browserDisposals = new Set<Promise<boolean>>();
   private readonly activeBrowsers = new Map<number, PoolBrowser<TSession>>();
   private readonly retiredBrowsers = new Map<number, RetiredBrowserRecord<TSession>>();
-  private readonly inFlightLoginsByGen = new Map<number, number>();
+  private readonly exitedGenerations = new Set<number>();
+  private readonly inFlightLoginsByGen = new Map<number, Set<LeaseRecord<TSession>>>();
 
   private browser: PoolBrowser<TSession> | null = null;
   private browserGeneration = 0;
@@ -456,6 +502,15 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
         launched.onDisconnected(() => {
           this.handleBrowserDisconnected(generation);
         });
+        // Single exit observer attached once at launch releases retired slots even if a bounded kill timed out earlier.
+        if (launched.waitForExit !== undefined) {
+          void launched.waitForExit().then(
+            () => {
+              this.handleBrowserExited(generation);
+            },
+            () => undefined,
+          );
+        }
         return launched;
       },
       (error: unknown) => {
@@ -639,6 +694,12 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
           break;
         }
         await Promise.allSettled([...this.browserDisposals]);
+      }
+      if (this.retiredBrowsers.size > 0) {
+        throw new DkCloudTimeoutError(
+          'Shutdown ended before all retired browser processes confirmed exit.',
+          { retiredCount: this.retiredBrowsers.size },
+        );
       }
     })();
 
@@ -831,13 +892,14 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
           return record.entry.session;
         } catch (error) {
           const expiredEntry = record.entry;
-          record.entry = null;
-          record.state = 'released';
           if (record.releaseRequested) {
-            await this.detachAndDisposeEntry(expiredEntry);
+            await this.detachLeaseEntry(record, expiredEntry, {
+              dispose: true,
+              awaitDisposal: true,
+            });
             throw error;
           }
-          void this.detachAndDisposeEntry(expiredEntry);
+          void this.detachLeaseEntry(record, expiredEntry, { dispose: true });
           if (!(error instanceof DkCloudSessionExpiredError)) {
             throw error;
           }
@@ -864,13 +926,33 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     }
   }
 
+  private detachLeaseEntry(
+    record: LeaseRecord<TSession>,
+    entry: PoolEntry<TSession>,
+    options: { dispose: boolean; awaitDisposal?: boolean },
+  ): Promise<void> | void {
+    record.entry = null;
+    record.authenticated = false;
+    record.state = 'released';
+    if (entry.leasedBy === record) {
+      entry.leasedBy = null;
+      entry.lastUsedAt = this.now();
+    }
+    const generationRetired = this.retiredBrowsers.has(entry.browserGeneration);
+    const disposal =
+      options.dispose || generationRetired ? this.detachAndDisposeEntry(entry) : null;
+    if (generationRetired) {
+      this.maybeTerminateRetiredBrowser(entry.browserGeneration);
+    }
+    if (options.awaitDisposal && disposal !== null) {
+      return disposal;
+    }
+    return undefined;
+  }
+
   private async reopenEntryAfterExpiry(record: LeaseRecord<TSession>): Promise<TSession> {
     if (record.entry !== null) {
-      const stale = record.entry;
-      record.entry = null;
-      record.authenticated = false;
-      record.state = 'released';
-      await this.detachAndDisposeEntry(stale);
+      await this.detachLeaseEntry(record, record.entry, { dispose: true, awaitDisposal: true });
     }
     this.assertNotShuttingDown();
     await this.reserveSlot(record);
@@ -902,25 +984,13 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     record.detachSignal();
     this.leases.delete(record);
     this.slotLeases.delete(record);
-    const entry = record.entry;
-    record.entry = null;
-    record.authenticated = false;
-    record.state = 'released';
-
-    if (entry !== null) {
-      if (entry.leasedBy === record) {
-        entry.leasedBy = null;
-        entry.lastUsedAt = this.now();
-      }
-      if (
-        record.releaseDisposition === 'discard' ||
-        this.retiredBrowsers.has(entry.browserGeneration)
-      ) {
-        void this.detachAndDisposeEntry(entry);
-      }
-      if (this.retiredBrowsers.has(entry.browserGeneration)) {
-        this.maybeTerminateRetiredBrowser(entry.browserGeneration);
-      }
+    if (record.entry !== null) {
+      void this.detachLeaseEntry(record, record.entry, {
+        dispose: record.releaseDisposition === 'discard',
+      });
+    } else {
+      record.authenticated = false;
+      record.state = 'released';
     }
 
     record.releaseAccountLock();
@@ -929,7 +999,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
   }
 
   private hasActiveLeasesOnGeneration(generation: number): boolean {
-    if ((this.inFlightLoginsByGen.get(generation) ?? 0) > 0) {
+    if ((this.inFlightLoginsByGen.get(generation)?.size ?? 0) > 0) {
       return true;
     }
     for (const entry of this.entries.values()) {
@@ -945,6 +1015,16 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     return false;
   }
 
+  private handleBrowserExited(generation: number): void {
+    if (this.exitedGenerations.has(generation)) {
+      return;
+    }
+    this.exitedGenerations.add(generation);
+    if (this.retiredBrowsers.has(generation)) {
+      this.releaseRetiredGeneration(generation);
+    }
+  }
+
   private releaseRetiredGeneration(generation: number): void {
     const retired = this.retiredBrowsers.get(generation);
     if (retired !== undefined) {
@@ -955,6 +1035,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       this.retiredBrowsers.delete(generation);
     }
     this.activeBrowsers.delete(generation);
+    this.exitedGenerations.delete(generation);
     this.wakeCapacityWaiters();
   }
 
@@ -1006,24 +1087,31 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     if (retired === undefined || retired.terminatePromise !== null) {
       return;
     }
+    if (this.exitedGenerations.has(generation)) {
+      this.releaseRetiredGeneration(generation);
+      return;
+    }
     if (this.hasActiveLeasesOnGeneration(generation)) {
       return;
     }
-    const terminatePromise = this.trackBrowserClose(
+    // Set before trackBrowserClose so synchronous disconnect events inside kill() cannot re-enter.
+    const { promise: guard, resolve: resolveGuard } = Promise.withResolvers<boolean>();
+    retired.terminatePromise = guard;
+    void this.trackBrowserClose(
       retired.browser,
       generation,
       retired.closeDeadlineAt,
       retired.skipGracefulClose,
     ).then((confirmedExited) => {
-      if (confirmedExited) {
+      if (confirmedExited || this.exitedGenerations.has(generation)) {
         this.releaseRetiredGeneration(generation);
-        return true;
+        resolveGuard(true);
+        return;
       }
-      // Keep slots occupied and generation tracked until exit is actually confirmed.
+      // Keep slots occupied and generation tracked until exit is actually confirmed by the launch observer or retry.
       retired.terminatePromise = null;
-      return false;
+      resolveGuard(false);
     });
-    retired.terminatePromise = terminatePromise;
   }
 
   private trackDisposal(
@@ -1042,9 +1130,19 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
       this.onDiagnostic,
     )
       .then(({ timedOut }) => {
-        if (timedOut && generation !== undefined && browser !== undefined) {
-          // Hold the slot in heldRetiredSlots (not sessionDisposals) until the retired process exits.
-          this.retireBrowser(generation, browser, Symbol('retired-slot'), disposalDeadlineAt, true);
+        if (
+          generation !== undefined &&
+          browser !== undefined &&
+          (timedOut || this.retiredBrowsers.has(generation))
+        ) {
+          // Transfer this entry's slot from sessionDisposals to heldRetiredSlots until process exit.
+          this.retireBrowser(
+            generation,
+            browser,
+            Symbol('retired-slot'),
+            timedOut ? disposalDeadlineAt : undefined,
+            true,
+          );
         }
       })
       .finally(() => {
@@ -1065,6 +1163,7 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     const promise = terminateBrowserBounded(
       browser,
       effectiveDeadline,
+      this.browserCloseTimeoutMs,
       this.now,
       this.onDiagnostic,
       skipGracefulClose,
@@ -1102,17 +1201,35 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
   }
 
   private handleBrowserDisconnected(generation: number): void {
+    const crashedBrowser = this.activeBrowsers.get(generation);
     if (generation === this.browserGeneration) {
       this.browser = null;
     }
-    for (const entry of [...this.entries.values()]) {
-      if (entry.browserGeneration === generation) {
-        entry.dead = true;
-        void this.detachAndDisposeEntry(entry);
-      }
+    const crashedEntries = [...this.entries.values()].filter(
+      (entry) => entry.browserGeneration === generation,
+    );
+    const inFlightLogins = this.inFlightLoginsByGen.get(generation)?.size ?? 0;
+    if (
+      crashedBrowser?.waitForExit !== undefined &&
+      !this.retiredBrowsers.has(generation) &&
+      !this.exitedGenerations.has(generation)
+    ) {
+      // Retire before detaching so each entry or in-flight login transfers its own slot; hold 1 only if idle/empty.
+      this.retireBrowser(
+        generation,
+        crashedBrowser,
+        crashedEntries.length === 0 && inFlightLogins === 0 ? Symbol('crashed-slot') : undefined,
+        undefined,
+        true,
+      );
     }
-    if (this.retiredBrowsers.has(generation) && !this.hasActiveLeasesOnGeneration(generation)) {
-      this.releaseRetiredGeneration(generation);
+    for (const entry of crashedEntries) {
+      entry.dead = true;
+      void this.detachAndDisposeEntry(entry);
+    }
+    if (this.retiredBrowsers.has(generation)) {
+      // Wait for explicit exit confirmation before freeing retired slots.
+      this.maybeTerminateRetiredBrowser(generation);
       return;
     }
     this.wakeCapacityWaiters();
@@ -1328,16 +1445,36 @@ export class SessionPool<TSession extends ManagedSession = DoorKingSession> {
     if (record.releaseRequested || record.abortController.signal.aborted) {
       throw new DkCloudBusyError('Lease was released before login.');
     }
-    this.inFlightLoginsByGen.set(generation, (this.inFlightLoginsByGen.get(generation) ?? 0) + 1);
+    let loginSet = this.inFlightLoginsByGen.get(generation);
+    if (loginSet === undefined) {
+      loginSet = new Set();
+      this.inFlightLoginsByGen.set(generation, loginSet);
+    }
+    loginSet.add(record);
     let session: TSession;
+    let loginSucceeded = false;
     try {
       session = await browser.login(record.credentials, { signal: record.abortController.signal });
+      loginSucceeded = true;
     } finally {
-      const remaining = (this.inFlightLoginsByGen.get(generation) ?? 1) - 1;
-      if (remaining <= 0) {
+      const set = this.inFlightLoginsByGen.get(generation);
+      set?.delete(record);
+      if (set !== undefined && set.size === 0) {
         this.inFlightLoginsByGen.delete(generation);
-      } else {
-        this.inFlightLoginsByGen.set(generation, remaining);
+      }
+      if (
+        !loginSucceeded &&
+        this.retiredBrowsers.has(generation) &&
+        !this.exitedGenerations.has(generation)
+      ) {
+        const retired = this.retiredBrowsers.get(generation);
+        if (retired !== undefined && this.slotLeases.has(record)) {
+          // Transfer this failed login's reservation directly to the retired generation until process exit.
+          const slot = Symbol('login-retired-slot');
+          this.heldRetiredSlots.add(slot);
+          retired.heldSlots.add(slot);
+          this.slotLeases.delete(record);
+        }
       }
       if (this.retiredBrowsers.has(generation)) {
         this.maybeTerminateRetiredBrowser(generation);

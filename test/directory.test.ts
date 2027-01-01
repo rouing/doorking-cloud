@@ -23,8 +23,8 @@ import {
   readResidentSettingsFromPage,
   readVendorFormFromPage,
   searchResidents,
-  updateDirectoryDevice,
   updateResident,
+  updateResidentSettings,
 } from '../src/sdk/directory.ts';
 import { verifyGateBinding } from '../src/sdk/entry-systems.ts';
 import {
@@ -172,6 +172,8 @@ function createFakeDirectoryEnv(opts?: {
     tc_tpResidents_txtResident_Floor: { value: '' },
     tc_tpResidents_txtResident_ElevatorRef: { value: '' },
     tc_tpResidents_txtResident_Notes: { value: '' },
+    tc_tpResidents_hdnResidentDeviceID: { value: '0' },
+    tc_tpVendors_hdnVendorDeviceID: { value: '0' },
     tc_tpResidents_txtResident_DeviceAdd: { value: '' },
     tc_tpResidents_txtResident_DeviceNote: { value: '' },
     tc_tpResidents_btn_Resident_DeviceAdd: { type: 'button' },
@@ -235,7 +237,7 @@ function createFakeDirectoryEnv(opts?: {
           Floor: '',
           ElevatorRefno: '',
           Notes: '',
-          ExtraDevices: 'C\t\t23456 ',
+          ExtraDevices: 'C\t\t23456\t\tGate 2/4 12:30\r\n',
         },
         {
           ID: '12345',
@@ -512,37 +514,91 @@ function createFakeDirectoryEnv(opts?: {
     },
   } as unknown as Page;
 
+  const staleTabs = new Set<string>();
   const session = {
     baseUrl: 'https://access.doorking.com',
     timeoutMs: 5_000,
     contract: opts?.contract ?? SYNTHETIC_PORTAL_CONTRACT,
     getPage: () => fakePage,
+    markDirectoryStale: (tab?: string) => {
+      if (tab === undefined) {
+        staleTabs.add('resident');
+        staleTabs.add('vendor');
+        return;
+      }
+      staleTabs.add(tab);
+    },
+    clearDirectoryStale: (tab?: string) => {
+      if (tab === undefined) {
+        staleTabs.clear();
+        return;
+      }
+      staleTabs.delete(tab);
+    },
+    isDirectoryStale: (tab?: string) =>
+      tab === undefined ? staleTabs.size > 0 : staleTabs.has(tab),
   } as unknown as DoorKingSession;
 
   return { session, page: fakePage, clicks, elements };
 }
 
 describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
-  test('W-21: parseGridExtraDevices parses valid pairs and rejects leftovers or empty "+"', () => {
-    const parsed = parseGridExtraDevices('12345', 'C\t\t23456 C\t\t12345 R\t\t00421 ', '+');
+  test('parseGridExtraDevices parses strict CRLF triple-field lines and rejects malformed input', () => {
+    const parsed = parseGridExtraDevices(
+      '12345',
+      'C\t\t23456\t\tMain gate 2/4 09:15\r\n\t\t12345\t\tcard C 99999\r\nR\t\t00421\t\t\r\nC\t\t23456\t\tDuplicate\r\n',
+      '+',
+    );
     assert.deepEqual(parsed, {
       primary: '12345',
-      extra: ['23456', '12345', '00421'],
-      all: ['12345', '23456', '12345', '00421'],
+      extra: ['23456', '12345', '00421', '23456'],
+      all: ['12345', '23456', '12345', '00421', '23456'],
     });
-    assert.deepEqual(parseGridExtraDevices('', 'C\t\t54321 '), {
+    // Empty primary device with an empty-type extra card and alphanumeric code.
+    assert.deepEqual(parseGridExtraDevices('', '\t\tAB123\t\t\r\n', '+'), {
       primary: '',
-      extra: ['54321'],
-      all: ['54321'],
+      extra: ['AB123'],
+      all: ['AB123'],
+    });
+    // Empty ExtraDevices with space or empty MultiDevice.
+    assert.deepEqual(parseGridExtraDevices('12345', '', ' '), {
+      primary: '12345',
+      extra: [],
+      all: ['12345'],
     });
 
-    assert.throws(() => parseGridExtraDevices('12345', ' \t\t23456 '), DkCloudIncompleteReadError);
-    assert.throws(() => parseGridExtraDevices('12345', 'C 23456'), DkCloudIncompleteReadError);
-    assert.throws(
-      () => parseGridExtraDevices('12345', 'C\t\t23456 garbage'),
-      DkCloudIncompleteReadError,
-    );
-    assert.throws(() => parseGridExtraDevices('12345', '', '+'), DkCloudIncompleteReadError);
+    const invalidCases: Array<[string, string, string | undefined, string]> = [
+      ['missing trailing CRLF', 'C\t\t23456\t\tnote', '+', 'missing_line_end'],
+      ['LF only ending', 'C\t\t23456\t\tnote\n', '+', 'missing_line_end'],
+      ['stray LF inside line', 'C\t\t23456\t\ta\nb\r\n', '+', 'stray_line_break'],
+      ['stray CR inside line', 'C\t\t23456\t\ta\rb\r\n', '+', 'stray_line_break'],
+      ['old single-space form', 'C\t\t23456 ', '+', 'missing_line_end'],
+      ['missing note field', 'C\t\t23456\r\n', '+', 'invalid_field_count'],
+      [
+        'card-like note with double tabs',
+        'C\t\t23456\t\tC\t\t99999\t\t\r\n',
+        '+',
+        'invalid_field_count',
+      ],
+      ['single tab in note', 'C\t\t23456\t\tfoo\tbar\r\n', '+', 'unexpected_tab'],
+      ['blank trailing line', 'C\t\t23456\t\tnote\r\n\r\n', '+', 'invalid_field_count'],
+      ['multi-char device type', 'CC\t\t23456\t\t\r\n', '+', 'invalid_device_type'],
+      ['space device type', ' \t\t23456\t\t\r\n', '+', 'invalid_device_type'],
+      ['digit device type', '1\t\t23456\t\t\r\n', '+', 'invalid_device_type'],
+      ['empty device code', 'C\t\t\t\t\r\n', '+', 'invalid_device_code'],
+      ['non-alnum device code', 'C\t\t23-456\t\t\r\n', '+', 'invalid_device_code'],
+      ['plus without lines', '', '+', 'missing_extra_devices'],
+      ['lines with space multiDevice', 'C\t\t23456\t\t\r\n', ' ', 'unexpected_extra_devices'],
+      ['lines with empty multiDevice', 'C\t\t23456\t\t\r\n', '', 'unexpected_extra_devices'],
+    ];
+    for (const [label, extraDevices, multiDevice, expectedReason] of invalidCases) {
+      assert.throws(
+        () => parseGridExtraDevices('12345', extraDevices, multiDevice),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError && err.details?.reason === expectedReason,
+        label,
+      );
+    }
   });
 
   test('W-12: page-level readers throw CLOUD_INCOMPLETE_READ on missing controls', async () => {
@@ -629,15 +685,20 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
 
     await assert.rejects(
       () =>
-        addResident(env.session, '10001', { name: 'New', directoryCode: '202' }, undefined, {
-          onDispatch: () => {
-            dispatched += 1;
+        addResident(
+          env.session,
+          '10001',
+          { name: 'New', directoryCode: '202', securityLevel: '02', elevatorRefno: '1' },
+          {
+            onDispatch: () => {
+              dispatched += 1;
+            },
+            verifyBefore: (rows) => {
+              assert.equal(rows.length, 2);
+              throw new DkCloudConflictError('code already exists');
+            },
           },
-          verifyBefore: (rows) => {
-            assert.equal(rows.length, 2);
-            throw new DkCloudConflictError('code already exists');
-          },
-        }),
+        ),
       DkCloudConflictError,
     );
     assert.equal(dispatched, 0);
@@ -647,12 +708,52 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
     );
   });
 
-  test('W-1 & W-13: addDirectoryDevice forwards dispatch hooks to both write clicks and enforces deadlineAt', async () => {
+  test('W-1 & W-13: addDirectoryDevice saves in one click without owner Save, reads back cards, and enforces deadlineAt', async () => {
     const dispatchedActions: string[] = [];
+    const deviceRows: Array<Record<string, unknown>> = [
+      { ResidentID: 'r1', DeviceID: 'rd1', DeviceType: 'C', Device: '12345', Notes: 'Primary' },
+    ];
     const env = createFakeDirectoryEnv({
+      grids: {
+        tc_tpResidents_grdResidents: {
+          cols: RESIDENT_COLS,
+          rows: [
+            {
+              ID: 'r1',
+              Name: 'Alice',
+              Hide: false,
+              AreaCode: '555',
+              Phone: '0101',
+              DirectoryCode: '101',
+              EntryCode: '1234',
+              SecurityLevel: '02',
+              DeviceType: 'C',
+              Device: '12345',
+              MultiDevice: '',
+              Floor: '',
+              ElevatorRefno: '1',
+              Notes: '',
+              ExtraDevices: '',
+            },
+          ],
+        },
+        tc_tpResidents_grdResidentDeviceList: {
+          cols: ['ResidentID', 'DeviceID', 'DeviceType', 'Device', 'Notes'],
+          rows: deviceRows,
+        },
+      },
       onClick: (selector, trial) => {
         if (!trial) {
           dispatchedActions.push(selector);
+          if (selector === '#tc_tpResidents_btn_Resident_DeviceAdd') {
+            deviceRows.push({
+              ResidentID: 'r1',
+              DeviceID: 'rd2',
+              DeviceType: 'C',
+              Device: '77777',
+              Notes: 'Spare',
+            });
+          }
         }
       },
     });
@@ -670,9 +771,9 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
         },
       },
     );
-    assert.equal(dispatchCalls, 2);
+    assert.equal(dispatchCalls, 1);
     assert.equal(dispatchedActions.includes('#tc_tpResidents_btn_Resident_DeviceAdd'), true);
-    assert.equal(dispatchedActions.includes('#tc_tpResidents_btn_Resident_Save'), true);
+    assert.equal(dispatchedActions.includes('#tc_tpResidents_btn_Resident_Save'), false);
 
     const expiredEnv = createFakeDirectoryEnv();
     let expiredDispatches = 0;
@@ -694,21 +795,47 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
       DkCloudTimeoutError,
     );
     assert.equal(expiredDispatches, 0);
-
-    const missingSaveEnv = createFakeDirectoryEnv({
-      missingIds: ['tc_tpResidents_btn_Resident_Save'],
-    });
-    await assert.rejects(
-      () =>
-        addDirectoryDevice(missingSaveEnv.session, 'resident', '10001', 'r1', {
-          device: '77777',
-        }),
-      DkCloudIncompleteReadError,
-    );
   });
 
   test('W-4: owner and device selection use explicit ID and Device columns', async () => {
+    const devRows: Array<Record<string, unknown>> = [
+      {
+        ResidentID: 'r2',
+        DeviceID: '77777',
+        DeviceType: 'C',
+        Device: '11111',
+        Notes: 'Wrong row if matched by DeviceID',
+      },
+      {
+        ResidentID: 'r2',
+        DeviceID: 'dev-b',
+        DeviceType: 'C',
+        Device: '77777',
+        Notes: 'Target card',
+      },
+    ];
     const env = createFakeDirectoryEnv({
+      contract: {
+        ...SYNTHETIC_PORTAL_CONTRACT,
+        deviceDeletes: {
+          ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes,
+          resident: {
+            confirm: { kind: 'none' },
+            panel: { kind: 'none' },
+          },
+        },
+      },
+      ownerFields: {
+        tc_tpResidents_btn_Resident_DeviceDelete: { type: 'button', onclick: '' },
+      },
+      onClick: (selector, trial) => {
+        if (!trial && selector === '#tc_tpResidents_btn_Resident_DeviceDelete') {
+          const idx = devRows.findIndex((r) => r.DeviceID === 'dev-b');
+          if (idx >= 0) {
+            devRows.splice(idx, 1);
+          }
+        }
+      },
       grids: {
         tc_tpResidents_grdResidents: {
           cols: RESIDENT_COLS,
@@ -751,28 +878,11 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
         },
         tc_tpResidents_grdResidentDeviceList: {
           cols: ['ResidentID', 'DeviceID', 'DeviceType', 'Device', 'Notes'],
-          rows: [
-            {
-              ResidentID: 'r2',
-              DeviceID: '77777',
-              DeviceType: 'C',
-              Device: '11111',
-              Notes: 'Wrong row if matched by DeviceID',
-            },
-            {
-              ResidentID: 'r2',
-              DeviceID: 'dev-b',
-              DeviceType: 'C',
-              Device: '77777',
-              Notes: 'Target card',
-            },
-          ],
+          rows: devRows,
         },
       },
     });
-    await updateDirectoryDevice(env.session, 'resident', '10001', 'r2', '77777', {
-      notes: 'Updated',
-    });
+    await deleteDirectoryDevice(env.session, 'resident', '10001', 'r2', '77777');
     const selectedOwner = env.clicks.find(
       (c) => !c.trial && c.selector.includes('tc_tpResidents_grdResidents'),
     );
@@ -917,7 +1027,16 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
             ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes,
             vendor: {
               confirm: { kind: 'none' },
-              panel: { kind: 'button', id: 'tc_tpVendors_btnNonEnabledDeviceDelete_Yes' },
+              panel: {
+                kind: 'panel',
+                panelId: 'tc_tpVendors_pnlVendorDeviceDelete',
+                expectedText:
+                  "After deleting this entry, do you want to return the device back to the enabled list? Yes - this device number will stay enabled. No - this device number will also be removed from the enabled list. Cancel - do nothing, don't delete this entry.",
+                confirmButtonId: 'tc_tpVendors_btnVendorDeviceDeleteNo',
+                confirmButtonLabel: 'No',
+                cancelButtonId: 'tc_tpVendors_btnVendorDeviceDeleteCancel',
+                cancelButtonLabel: 'Cancel',
+              },
             },
           },
         },
@@ -933,10 +1052,27 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
         expectedReason: 'unexpected_confirm_text',
       },
       {
-        label: 'unset production contract refuses before clicking',
-        contract: PRODUCTION_PORTAL_CONTRACT,
+        label: 'unset deleteConfirmTexts refuses before clicking',
+        contract: {
+          ...SYNTHETIC_PORTAL_CONTRACT,
+          deleteConfirmTexts: { resident: null, vendor: null },
+        },
         run: (s, onDispatch) => deleteResident(s, '10001', 'r1', { onDispatch }),
         buttonSubstring: 'btn_Resident_Delete',
+        expectedReason: 'portal_contract_unverified',
+      },
+      {
+        label: 'unset vendor deviceDeletes refuses before clicking',
+        contract: {
+          ...PRODUCTION_PORTAL_CONTRACT,
+          deviceDeletes: {
+            ...PRODUCTION_PORTAL_CONTRACT.deviceDeletes,
+            vendor: { confirm: { kind: 'none' }, panel: null },
+          },
+        },
+        run: (s, onDispatch) =>
+          deleteDirectoryDevice(s, 'vendor', '10001', 'v1', '54321', { onDispatch }),
+        buttonSubstring: 'btn_Vendor_DeviceDelete',
         expectedReason: 'portal_contract_unverified',
       },
     ];
@@ -1275,7 +1411,7 @@ describe('directory unit regressions (W-1, W-2, W-4, W-12, W-13, W-21)', () => {
                 Floor: '',
                 ElevatorRefno: '',
                 Notes: '',
-                ExtraDevices: 'C\t\t23456 C\t\t34567',
+                ExtraDevices: 'C\t\t23456\t\t\r\nC\t\t34567\t\t\r\n',
               },
             ],
           },
@@ -1471,21 +1607,27 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
         portal.state.deviceDeleteDialog = mode.deviceDeleteDialog;
         portal.state.deviceDeletePanel = mode.deviceDeletePanel;
 
-        const contract: PortalContract = mode.deviceDeleteDialog
-          ? SYNTHETIC_PORTAL_CONTRACT
-          : {
-              ...SYNTHETIC_PORTAL_CONTRACT,
-              deviceDeletes: {
-                resident: {
-                  ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.resident,
-                  confirm: { kind: 'none' },
-                },
-                vendor: {
-                  ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.vendor,
-                  confirm: { kind: 'none' },
-                },
-              },
-            };
+        const contract: PortalContract = {
+          ...SYNTHETIC_PORTAL_CONTRACT,
+          deviceDeletes: {
+            resident: {
+              confirm: mode.deviceDeleteDialog
+                ? { kind: 'dialog', text: 'Delete device?' }
+                : { kind: 'none' },
+              panel: mode.deviceDeletePanel
+                ? SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.resident.panel
+                : { kind: 'none' },
+            },
+            vendor: {
+              confirm: mode.deviceDeleteDialog
+                ? { kind: 'dialog', text: 'Delete vendor device?' }
+                : { kind: 'none' },
+              panel: mode.deviceDeletePanel
+                ? SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.vendor.panel
+                : { kind: 'none' },
+            },
+          },
+        };
 
         const session = await openMockSession(browser, portal.baseUrl, 5000, contract);
         try {
@@ -1517,6 +1659,18 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
               initialCards,
               `${tab} ${mode.name} remaining card`,
             );
+            const keptEnabled =
+              tab === 'vendor' && mode.deviceDeletePanel
+                ? await session
+                    .getPage()
+                    .evaluate(() =>
+                      Boolean(
+                        (window as unknown as { __vendorDeleteKeptEnabled?: boolean })
+                          .__vendorDeleteKeptEnabled,
+                      ),
+                    )
+                : false;
+            assert.equal(keptEnabled, false, `${tab} ${mode.name} must click No, not Yes`);
           }
         } finally {
           await session.close();
@@ -1526,21 +1680,27 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
       for (const mode of modes) {
         portal.state.deviceDeleteDialog = mode.deviceDeleteDialog;
         portal.state.deviceDeletePanel = mode.deviceDeletePanel;
-        const contract: PortalContract = mode.deviceDeleteDialog
-          ? SYNTHETIC_PORTAL_CONTRACT
-          : {
-              ...SYNTHETIC_PORTAL_CONTRACT,
-              deviceDeletes: {
-                resident: {
-                  ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.resident,
-                  confirm: { kind: 'none' },
-                },
-                vendor: {
-                  ...SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.vendor,
-                  confirm: { kind: 'none' },
-                },
-              },
-            };
+        const contract: PortalContract = {
+          ...SYNTHETIC_PORTAL_CONTRACT,
+          deviceDeletes: {
+            resident: {
+              confirm: mode.deviceDeleteDialog
+                ? { kind: 'dialog', text: 'Delete device?' }
+                : { kind: 'none' },
+              panel: mode.deviceDeletePanel
+                ? SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.resident.panel
+                : { kind: 'none' },
+            },
+            vendor: {
+              confirm: mode.deviceDeleteDialog
+                ? { kind: 'dialog', text: 'Delete vendor device?' }
+                : { kind: 'none' },
+              panel: mode.deviceDeletePanel
+                ? SYNTHETIC_PORTAL_CONTRACT.deviceDeletes.vendor.panel
+                : { kind: 'none' },
+            },
+          },
+        };
         const session = await openMockSession(browser, portal.baseUrl, 5000, contract);
         try {
           for (const tab of ['resident', 'vendor'] as const) {
@@ -1632,7 +1792,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
           const yesId =
             tab === 'resident'
               ? 'tc_tpResidents_btnNonEnabledDeviceDelete_Yes'
-              : 'tc_tpVendors_btnNonEnabledDeviceDelete_Yes';
+              : 'tc_tpVendors_btnVendorDeviceDeleteNo';
           await addDirectoryDevice(noPanelSession, tab, '10001', ownerId, {
             device: '88882',
             notes: 'no panel',
@@ -1680,7 +1840,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
           notes: 'panel fail',
         });
         await session.getPage().evaluate(() => {
-          const yes = document.getElementById('tc_tpVendors_btnNonEnabledDeviceDelete_Yes');
+          const yes = document.getElementById('tc_tpVendors_btnVendorDeviceDeleteNo');
           if (yes) {
             yes.setAttribute('onclick', 'window.Page_IsValid = false;');
           }
@@ -1700,8 +1860,8 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
         await session.close();
       }
     } finally {
-      portal.state.deviceDeleteDialog = true;
-      portal.state.deviceDeletePanel = false;
+      delete portal.state.deviceDeleteDialog;
+      delete portal.state.deviceDeletePanel;
     }
   });
 
@@ -1719,9 +1879,6 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
         });
         const afterAdd = await getDirectoryDevices(session, tab, '10001', ownerId);
         assert.equal(afterAdd.length, initialCount + 1);
-        await updateDirectoryDevice(session, tab, '10001', ownerId, '77777', {
-          notes: 'Updated',
-        });
         await deleteDirectoryDevice(session, tab, '10001', ownerId, '77777');
         const afterDelete = await getDirectoryDevices(session, tab, '10001', ownerId);
         assert.equal(afterDelete.length, initialCount);
@@ -1731,7 +1888,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
     }
   });
 
-  test('non-last-row device edit and delete operate on the selected record in both tabs', async () => {
+  test('non-last-row device delete operates on the selected record in both tabs', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     try {
       for (const tab of ['resident', 'vendor'] as const) {
@@ -1748,14 +1905,6 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
           [...initialCards, '77777'],
         );
 
-        await updateDirectoryDevice(session, tab, '10001', ownerId, firstCard, {
-          notes: 'First updated',
-        });
-        const afterEdit = await getDirectoryDevices(session, tab, '10001', ownerId);
-        assert.equal(afterEdit.length, initialCards.length + 1);
-        assert.equal(afterEdit.find((d) => d.device === firstCard)?.notes, 'First updated');
-        assert.equal(afterEdit.find((d) => d.device === '77777')?.notes, 'Second card');
-
         await deleteDirectoryDevice(session, tab, '10001', ownerId, firstCard);
         const afterDelete = await getDirectoryDevices(session, tab, '10001', ownerId);
         assert.deepEqual(
@@ -1766,6 +1915,189 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
       }
     } finally {
       await session.close();
+    }
+  });
+
+  test('red Resident Saved message with unchanged read-back fails instead of reporting success', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await page.evaluate(() => {
+        const w = window as unknown as { __saveOwner?: (tab: string) => boolean };
+        w.__saveOwner = () => {
+          const msgEl = document.getElementById('tc_tpResidents_lblResidentsMsg');
+          if (msgEl) {
+            msgEl.style.color = 'rgb(255, 0, 0)';
+            msgEl.textContent = 'Resident Saved';
+          }
+          return true;
+        };
+      });
+      await assert.rejects(
+        () =>
+          addResident(session, '10001', {
+            name: 'Ghost Res',
+            directoryCode: '888',
+            securityLevel: '00',
+            elevatorRefno: '1',
+          }),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'owner_add_not_confirmed',
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('updateResidentSettings enforces residentSettingsSaved contract before clicking', async () => {
+    const prodEnv = createFakeDirectoryEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
+    let prodDispatched = 0;
+    await assert.rejects(
+      () =>
+        updateResidentSettings(
+          prodEnv.session,
+          '10001',
+          { residentHeader: 'Owner' },
+          {
+            onDispatch: () => {
+              prodDispatched += 1;
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'portal_contract_unverified' &&
+        Array.isArray(err.details?.missing) &&
+        err.details.missing.includes('acceptedSuccessMessages.residentSettingsSaved'),
+    );
+    assert.equal(prodDispatched, 0);
+    assert.equal(prodEnv.clicks.length, 0);
+
+    const synEnv = createFakeDirectoryEnv({ contract: SYNTHETIC_PORTAL_CONTRACT });
+    let synDispatched = 0;
+    await updateResidentSettings(
+      synEnv.session,
+      '10001',
+      { residentHeader: 'Owner' },
+      {
+        onDispatch: () => {
+          synDispatched += 1;
+        },
+      },
+    );
+    assert.equal(synDispatched, 1);
+  });
+
+  test('deleteDirectoryDevice accepts unchanged stale label across actions and cancels unknown panels naming person and card', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    try {
+      const page = session.getPage();
+      await addDirectoryDevice(session, 'resident', '10001', 'r1', {
+        device: '77665',
+        notes: 'Stale test',
+      });
+      // Delete succeeds even though #tc_tpResidents_lblResidentsMsg keeps 'Resident Saved' unchanged.
+      await deleteDirectoryDevice(session, 'resident', '10001', 'r1', '77665');
+
+      // Unknown panel text clicks Cancel, reloads, and names directory code + card in the error.
+      await addDirectoryDevice(session, 'resident', '10001', 'r1', {
+        device: '77666',
+        notes: 'Panel mismatch',
+      });
+      await page.evaluate(() => {
+        const pnl = document.getElementById('tc_tpResidents_pnlResidentDeviceDeleteNonEnabled');
+        const p = pnl?.querySelector('p');
+        if (p) {
+          p.textContent = 'Unexpected different confirmation text?';
+        }
+      });
+      await assert.rejects(
+        () => deleteDirectoryDevice(session, 'resident', '10001', 'r1', '77666'),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'unexpected_device_delete_panel' &&
+          err.message.includes('101') &&
+          err.message.includes('77666'),
+      );
+      const after = await getDirectoryDevices(session, 'resident', '10001', 'r1');
+      assert.equal(
+        after.some((d) => d.device === '77666'),
+        true,
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('deleteDirectoryDevice refuses vendor confirm button with wrong label or input type', async () => {
+    for (const mutation of [
+      { name: 'wrong label', attr: 'value', val: 'Yes' },
+      { name: 'wrong type', attr: 'type', val: 'button' },
+    ]) {
+      const session = await openMockSession(browser, portal.baseUrl);
+      try {
+        const page = session.getPage();
+        await addDirectoryDevice(session, 'vendor', '10001', 'v1', {
+          device: '88776',
+          notes: mutation.name,
+        });
+        await page.evaluate(
+          ({ attr, val }: { attr: string; val: string }) => {
+            const btn = document.getElementById('tc_tpVendors_btnVendorDeviceDeleteNo');
+            if (btn) {
+              btn.setAttribute(attr, val);
+            }
+          },
+          { attr: mutation.attr, val: mutation.val },
+        );
+        await assert.rejects(
+          () => deleteDirectoryDevice(session, 'vendor', '10001', 'v1', '88776'),
+          (err: unknown) =>
+            err instanceof DkCloudIncompleteReadError &&
+            err.details?.reason === 'unexpected_device_delete_panel' &&
+            err.message.includes('88776'),
+        );
+        const after = await getDirectoryDevices(session, 'vendor', '10001', 'v1');
+        assert.equal(
+          after.some((d) => d.device === '88776'),
+          true,
+          `card should remain after ${mutation.name}`,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+  });
+
+  test('addDirectoryDevice refuses stale card form fields before saving', async () => {
+    for (const dirty of [
+      { id: 'tc_tpResidents_hdnResidentDeviceID', value: 'rd9' },
+      { id: 'tc_tpResidents_txtResident_DeviceAdd', value: '99999' },
+      { id: 'tc_tpResidents_txtResident_DeviceNote', value: 'stale' },
+    ] as const) {
+      const env = createFakeDirectoryEnv({
+        ownerFields: { [dirty.id]: { value: dirty.value } },
+      });
+      let dispatched = 0;
+      await assert.rejects(
+        () =>
+          addDirectoryDevice(
+            env.session,
+            'resident',
+            '10001',
+            'r1',
+            { device: '77777', notes: 'Fresh' },
+            {
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudConflictError && err.details?.reason === 'unexpected_form_default',
+      );
+      assert.equal(dispatched, 0, dirty.id);
     }
   });
 
@@ -1859,7 +2191,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
           notes: 'dd1 confirm abort',
         });
         await session.getPage().evaluate(() => {
-          const yes = document.getElementById('tc_tpVendors_btnNonEnabledDeviceDelete_Yes');
+          const yes = document.getElementById('tc_tpVendors_btnVendorDeviceDeleteNo');
           if (yes) {
             yes.addEventListener('click', () => {
               document.body.dataset.dd1ConfirmClicked = 'true';
@@ -1888,8 +2220,8 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
         await session.close();
       }
     } finally {
-      portal.state.deviceDeleteDialog = true;
-      portal.state.deviceDeletePanel = false;
+      delete portal.state.deviceDeleteDialog;
+      delete portal.state.deviceDeletePanel;
     }
   });
 
@@ -1959,9 +2291,8 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
     const session = await openMockSession(browser, portal.baseUrl);
     try {
       const page = session.getPage();
-      await page.goto(`${portal.baseUrl}/EntrySystemManager.aspx`, {
-        waitUntil: 'domcontentloaded',
-      });
+      // Pre-load the Resident view so a click on #tvw_2 proves an explicit refresh happened.
+      await getResidents(session, '10001');
       await page.evaluate(() => {
         const win = window as unknown as { __mm3Refreshes?: number };
         win.__mm3Refreshes = 0;
@@ -1977,8 +2308,7 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
       await addResident(
         session,
         '10001',
-        { name: 'Refresh Check', directoryCode: '701', securityLevel: '02' },
-        undefined,
+        { name: 'Refresh Check', directoryCode: '701', securityLevel: '02', elevatorRefno: '1' },
         {
           verifyBefore: () => {
             verifyCalled = true;
@@ -1989,17 +2319,18 @@ describe('directory & entry-systems (D-12, D-13, D-15, extraDevices, binding)', 
       const refreshesWithVerify = await page.evaluate(
         () => (window as unknown as { __mm3Refreshes?: number }).__mm3Refreshes ?? 0,
       );
-      assert.equal(refreshesWithVerify, 1);
+      assert.equal(refreshesWithVerify, 2);
 
       await addResident(session, '10001', {
-        name: 'No Refresh',
+        name: 'No Pre-Refresh',
         directoryCode: '702',
         securityLevel: '02',
+        elevatorRefno: '1',
       });
       const refreshesWithoutVerify = await page.evaluate(
         () => (window as unknown as { __mm3Refreshes?: number }).__mm3Refreshes ?? 0,
       );
-      assert.equal(refreshesWithoutVerify, 1);
+      assert.equal(refreshesWithoutVerify, 3);
     } finally {
       await session.close();
     }

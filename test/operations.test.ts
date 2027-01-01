@@ -282,6 +282,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       30_000,
       settleDeadline,
     );
@@ -391,6 +392,7 @@ describe('OperationManager', () => {
           SECOND_BINDING,
           NO_OWNERS,
           makeSteps(1),
+          'delta',
           30_000,
           deadline + 60_000,
         ),
@@ -404,6 +406,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -448,6 +451,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -481,6 +485,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -512,6 +517,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -547,6 +553,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -622,7 +629,7 @@ describe('OperationManager', () => {
         err instanceof DkCloudOperationError && err.code === 'OPERATION_PAYLOAD_MISMATCH',
     );
 
-    manager.startApply('op-idem', CREDS, BINDING, NO_OWNERS, steps, 10_000, d1 + 60_000);
+    manager.startApply('op-idem', CREDS, BINDING, NO_OWNERS, steps, 'delta', 10_000, d1 + 60_000);
     await manager.waitForIdle();
 
     const preflightApplied = await manager.startPreflight('op-idem', altCreds, BINDING, 50_000, d2);
@@ -639,6 +646,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       steps,
+      'delta',
       99_000,
       d2 + 60_000,
     );
@@ -654,7 +662,16 @@ describe('OperationManager', () => {
 
     assert.throws(
       () =>
-        manager.startApply('op-idem', CREDS, BINDING, NO_OWNERS, makeSteps(2), 10_000, d1 + 60_000),
+        manager.startApply(
+          'op-idem',
+          CREDS,
+          BINDING,
+          NO_OWNERS,
+          makeSteps(2),
+          'delta',
+          10_000,
+          d1 + 60_000,
+        ),
       (err: unknown) =>
         err instanceof DkCloudOperationError && err.code === 'OPERATION_PAYLOAD_MISMATCH',
     );
@@ -687,6 +704,42 @@ describe('OperationManager', () => {
     );
   });
 
+  it('refuses unsupported delta transferMode during apply before the first portal write', async () => {
+    const { manager } = createHarness({
+      backendOverrides: {
+        async runApplyPlan(_s, _id, _owners, _steps, opts) {
+          assert.equal(opts.transferMode, 'delta');
+          throw new DkCloudIncompleteReadError(
+            'Portal contract is unverified (missing: sendSessionEvents.delta).',
+            {
+              reason: 'portal_contract_unverified',
+              missing: ['sendSessionEvents.delta'],
+            },
+          );
+        },
+      },
+    });
+    const d = Date.now() + 60_000;
+    await manager.startPreflight('op-delta-refused', CREDS, BINDING, 5_000, d);
+    await manager.waitForIdle();
+    manager.startApply(
+      'op-delta-refused',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      'delta',
+      5_000,
+      d + 60_000,
+    );
+    await manager.waitForIdle();
+    const state = manager.getOperation('op-delta-refused');
+    assert.equal(state.phase, 'failed');
+    assert.equal(state.appliedSteps.length, 0);
+    assert.equal(state.error?.code, 'CLOUD_INCOMPLETE_READ');
+    assert.deepEqual(state.error?.details?.missing, ['sendSessionEvents.delta']);
+  });
+
   it('W-8 & W-14: keeps sendTriggered false on pre-dispatch failure and separates click deadlineAt from settleDeadlineAt', async () => {
     let clock = 1_000;
     let seenSettle = 0;
@@ -707,6 +760,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       d + 60_000,
     );
@@ -729,7 +783,16 @@ describe('OperationManager', () => {
     });
     await settleMgr.startPreflight('op-settle', CREDS, BINDING, 1_000, 2_000);
     await settleMgr.waitForIdle();
-    settleMgr.startApply('op-settle', CREDS, BINDING, NO_OWNERS, makeSteps(1), 1_000, 5_000);
+    settleMgr.startApply(
+      'op-settle',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      'delta',
+      1_000,
+      5_000,
+    );
     await settleMgr.waitForIdle();
     settleMgr.startTransmit('op-settle', CREDS, BINDING, 'delta', 2_000, 900_000, 900_000);
     await settleMgr.waitForIdle();
@@ -755,6 +818,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -792,7 +856,16 @@ describe('OperationManager', () => {
 
     await manager.startPreflight('op-abandon-app', CREDS, BINDING, 1_000, 4_000);
     await manager.waitForIdle();
-    manager.startApply('op-abandon-app', CREDS, BINDING, NO_OWNERS, makeSteps(1), 2_000, 5_000);
+    manager.startApply(
+      'op-abandon-app',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(1),
+      'delta',
+      2_000,
+      5_000,
+    );
     await manager.waitForIdle();
     assert.equal(manager.getOperation('op-abandon-app').phase, 'applied');
 
@@ -930,6 +1003,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -1053,6 +1127,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'full',
       30_000,
       deadline + 60_000,
     );
@@ -1104,7 +1179,16 @@ describe('OperationManager', () => {
 
     await manager.startPreflight('op-deadline-apply', CREDS, BINDING, 1_000, 2_000);
     await manager.waitForIdle();
-    manager.startApply('op-deadline-apply', CREDS, BINDING, NO_OWNERS, makeSteps(2), 1_000, 4_000);
+    manager.startApply(
+      'op-deadline-apply',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      'delta',
+      1_000,
+      4_000,
+    );
     await manager.waitForIdle();
 
     // BB-1: sidecar never self-extends past grantUntil (4_000), so step 2 never starts.
@@ -1127,7 +1211,7 @@ describe('OperationManager', () => {
     });
     await txManager.startPreflight('op-tx', CREDS, BINDING, 4_000, 5_000);
     await txManager.waitForIdle();
-    txManager.startApply('op-tx', CREDS, BINDING, NO_OWNERS, makeSteps(1), 4_000, 10_000);
+    txManager.startApply('op-tx', CREDS, BINDING, NO_OWNERS, makeSteps(1), 'delta', 4_000, 10_000);
     await txManager.waitForIdle();
     clock = 3_000;
     txManager.startTransmit('op-tx', CREDS, BINDING, 'delta', 2_000, 900_000, 900_000);
@@ -1250,7 +1334,16 @@ describe('OperationManager', () => {
     try {
       await manager.startPreflight('op-y1-app', CREDS, BINDING, 40, Date.now() + 60);
       await manager.waitForIdle();
-      manager.startApply('op-y1-app', CREDS, BINDING, NO_OWNERS, makeSteps(1), 40, Date.now() + 60);
+      manager.startApply(
+        'op-y1-app',
+        CREDS,
+        BINDING,
+        NO_OWNERS,
+        makeSteps(1),
+        'delta',
+        40,
+        Date.now() + 60,
+      );
 
       // No getOperation / getProjection call — wait purely on real timers for lease release.
       const disposition = await Promise.race([
@@ -1330,6 +1423,7 @@ describe('OperationManager', () => {
         BINDING,
         NO_OWNERS,
         makeSteps(1),
+        'delta',
         30_000,
         deadline + 60_000,
       );
@@ -1347,6 +1441,7 @@ describe('OperationManager', () => {
         BINDING,
         NO_OWNERS,
         makeSteps(1),
+        'delta',
         30_000,
         deadline + 60_000,
       );
@@ -1411,6 +1506,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       30_000,
       deadline + 60_000,
     );
@@ -1456,6 +1552,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'full',
       30_000,
       deadline + 60_000,
     );
@@ -1510,6 +1607,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       5_000,
       preDeadline + 60_000,
     );
@@ -1545,6 +1643,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       5_000,
       preDeadline + 60_000,
     );
@@ -1657,7 +1756,8 @@ describe('OperationManager', () => {
       DkCloudBusyError,
     );
     assert.throws(
-      () => manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 2_000, nowMs + 2_000),
+      () =>
+        manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 'delta', 2_000, nowMs + 2_000),
       DkCloudBusyError,
     );
 
@@ -1715,7 +1815,7 @@ describe('OperationManager', () => {
     assert.equal(manager.getCardNotes('op-cn').completed, 2);
 
     // Moving to applied clears stale card-notes; startCardNotes works in applied and blocks transmit while running.
-    manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 5_000, nowMs + 5_000);
+    manager.startApply('op-cn', CREDS, BINDING, NO_OWNERS, [], 'delta', 5_000, nowMs + 5_000);
     await manager.waitForIdle();
     assert.equal(manager.getOperation('op-cn').phase, 'applied');
     assert.throws(
@@ -1868,7 +1968,16 @@ describe('OperationManager', () => {
     await waitMgr.startPreflight('op-bb1-wait', CREDS, BINDING, 1_000, 11_000);
     await waitMgr.waitForIdle();
     // Initial grant allows step 1 (10_000 + 1_000 <= 11_200) but not step 2 (10_600 + 1_000 > 11_200).
-    waitMgr.startApply('op-bb1-wait', CREDS, BINDING, NO_OWNERS, makeSteps(2), 1_000, 11_200);
+    waitMgr.startApply(
+      'op-bb1-wait',
+      CREDS,
+      BINDING,
+      NO_OWNERS,
+      makeSteps(2),
+      'delta',
+      1_000,
+      11_200,
+    );
     await step2Entered.promise;
     await delay(10);
     assert.equal(waitMgr.getOperation('op-bb1-wait').phase, 'applying');
@@ -2146,6 +2255,7 @@ describe('OperationManager', () => {
           BINDING,
           NO_OWNERS,
           makeSteps(1),
+          'delta',
           STEP_MS,
           clock + GRID_MS - 1,
         ),
@@ -2160,6 +2270,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(1),
+      'delta',
       STEP_MS,
       clock + GRANT_MS,
     );
@@ -2342,6 +2453,7 @@ describe('OperationManager', () => {
           data: { name: 'Two', directoryCode: '102', securityLevel: '02' },
         },
       ],
+      'delta',
       8_000,
       Date.now() + 10_000,
     );
@@ -2437,6 +2549,7 @@ describe('OperationManager', () => {
           data: { name: 'A', directoryCode: '101', securityLevel: '02' },
         },
       ],
+      'delta',
       5_000,
       grant,
     );
@@ -2505,7 +2618,7 @@ describe('OperationManager', () => {
     await manager.startPreflight('op-gg3', CREDS, BINDING, 5_000, grant);
     await manager.waitForIdle();
 
-    manager.startApply('op-gg3', CREDS, BINDING, NO_OWNERS, makeSteps(2), 5_000, grant);
+    manager.startApply('op-gg3', CREDS, BINDING, NO_OWNERS, makeSteps(2), 'delta', 5_000, grant);
     await step1Dispatched.promise;
 
     // Snapshot during apply shows only step-1 indeterminate and applyCompleted=false.
@@ -2543,6 +2656,7 @@ describe('OperationManager', () => {
       BINDING,
       NO_OWNERS,
       makeSteps(2),
+      'delta',
       5_000,
       grant + 20_000,
     );
@@ -2686,6 +2800,135 @@ describe('OperationManager', () => {
       const op = manager.getOperation('op-mm1-sd');
       assert.equal(op.phase, 'failed');
       assert.equal(op.error?.code, 'SIDECAR_BUSY');
+    }
+  });
+
+  it('preserves structured cancelled card-delete, mid-plan conflicts, and statistics counts through CLOUD_PARTIAL_APPLY', async () => {
+    // 1) Cancelled unexpected card-delete panel preserves reason, target, stillPresent, and conflicts.
+    {
+      const { manager } = createHarness({
+        backendOverrides: {
+          async runApplyPlan(_s, _id, _o, _steps, opts) {
+            opts.onDispatch?.({
+              stepId: 'del-1',
+              kind: 'delete_device',
+              tab: 'resident',
+              directoryCode: '101',
+              device: '77666',
+            });
+            throw new DkCloudIncompleteReadError('Unexpected confirmation panel.', {
+              reason: 'unexpected_device_delete_panel',
+              tab: 'resident',
+              directoryCode: '101',
+              deviceNumber: '77666',
+              stillPresent: true,
+              conflicts: [{ kind: 'card', directoryCode: '101', fields: ['device'] }],
+            });
+          },
+        },
+      });
+      await manager.startPreflight('op-panel', CREDS, BINDING, 20, Date.now() + 5_000);
+      await manager.waitForIdle();
+      manager.startApply(
+        'op-panel',
+        CREDS,
+        BINDING,
+        [],
+        [
+          {
+            stepId: 'del-1',
+            kind: 'delete_device',
+            tab: 'resident',
+            directoryCode: '101',
+            device: '77666',
+          },
+        ],
+        'full',
+        20,
+        Date.now() + 5_000,
+      );
+      await manager.waitForIdle();
+      const op = manager.getOperation('op-panel');
+      assert.equal(op.phase, 'failed');
+      assert.equal(op.error?.code, 'CLOUD_PARTIAL_APPLY');
+      assert.equal(op.error?.details?.reason, 'unexpected_device_delete_panel');
+      assert.equal(op.error?.details?.tab, 'resident');
+      assert.equal(op.error?.details?.directoryCode, '101');
+      assert.equal(op.error?.details?.deviceNumber, '77666');
+      assert.equal(op.error?.details?.stillPresent, true);
+      assert.deepEqual(op.error?.details?.conflicts, [
+        { kind: 'card', directoryCode: '101', fields: ['device'] },
+      ]);
+      await manager.shutdown();
+    }
+
+    // 2) Statistics mismatch preserves all 6 counts after apply.
+    {
+      let projectionReads = 0;
+      const { manager } = createHarness({
+        backendOverrides: {
+          async runApplyPlan(_s, _id, _o, _steps, opts) {
+            const step = {
+              stepId: 'upd-1',
+              kind: 'update_resident' as const,
+              directoryCode: '101',
+              data: { notes: 'x' },
+            };
+            opts.onDispatch?.(step);
+            opts.onStepComplete?.(step, 'applied');
+          },
+          async readProjection() {
+            projectionReads += 1;
+            if (projectionReads === 1) {
+              return {
+                projection: makeProjection('preflight'),
+                activeSendSlots: [],
+                directoryIndex: EMPTY_DIRECTORY_INDEX,
+              };
+            }
+            throw new DkCloudIncompleteReadError('Counts differ.', {
+              reason: 'statistics_count_mismatch',
+              actualResidents: 10,
+              expectedResidents: 11,
+              actualVendors: 2,
+              expectedVendors: 2,
+              actualDevices: 20,
+              expectedDevices: 21,
+            });
+          },
+        },
+      });
+      await manager.startPreflight('op-stats', CREDS, BINDING, 20, Date.now() + 5_000);
+      await manager.waitForIdle();
+      manager.startApply(
+        'op-stats',
+        CREDS,
+        BINDING,
+        [],
+        [
+          {
+            stepId: 'upd-1',
+            kind: 'update_resident',
+            directoryCode: '101',
+            data: { notes: 'x' },
+          },
+        ],
+        'full',
+        20,
+        Date.now() + 5_000,
+      );
+      await manager.waitForIdle();
+      const op = manager.getOperation('op-stats');
+      assert.equal(op.phase, 'failed');
+      assert.equal(op.error?.code, 'CLOUD_PARTIAL_APPLY');
+      assert.equal(op.error?.details?.reason, 'statistics_count_mismatch');
+      assert.equal(op.error?.details?.actualResidents, 10);
+      assert.equal(op.error?.details?.expectedResidents, 11);
+      assert.equal(op.error?.details?.actualVendors, 2);
+      assert.equal(op.error?.details?.expectedVendors, 2);
+      assert.equal(op.error?.details?.actualDevices, 20);
+      assert.equal(op.error?.details?.expectedDevices, 21);
+      await manager.shutdown();
     }
   });
 });

@@ -232,7 +232,10 @@ function applyPlanBeforeToMock(
     Notes: r.notes,
     ExtraDevices: r.cards
       .slice(1)
-      .map((c) => `C\t\t${c.device} `)
+      .map(
+        (c) =>
+          `C\t\t${c.device}\t\t${lookupSeededCardNote(beforeCardNotes, 'resident', r.directoryCode, c.device, c.notes)}\r\n`,
+      )
       .join(''),
   }));
   state.residentDevices = before.residents.flatMap((r, rIdx) =>
@@ -258,7 +261,10 @@ function applyPlanBeforeToMock(
     Notes: v.notes,
     ExtraDevices: v.cards
       .slice(1)
-      .map((c) => `C\t\t${c.device} `)
+      .map(
+        (c) =>
+          `C\t\t${c.device}\t\t${lookupSeededCardNote(beforeCardNotes, 'vendor', v.directoryCode, c.device, c.notes)}\r\n`,
+      )
       .join(''),
   }));
   state.vendorDevices = before.vendors.flatMap((v, vIdx) =>

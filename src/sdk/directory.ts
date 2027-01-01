@@ -35,7 +35,11 @@ import {
   type MutatorOptions,
   type WriteDispatchOptions,
 } from './dom-helpers.ts';
-import { DkCloudIncompleteReadError, DkCloudValidationError } from './errors.ts';
+import {
+  DkCloudConflictError,
+  DkCloudIncompleteReadError,
+  DkCloudValidationError,
+} from './errors.ts';
 import {
   locatorClick,
   locatorCount,
@@ -47,8 +51,14 @@ import {
   pageWaitForResponse,
   type PageBudget,
 } from './page-io.ts';
+import { getStatistics } from './entry-systems.ts';
 import { assertElevatorRef, assertMaxLength, FIELD_LIMITS } from './limits.ts';
-import { assertPortalContractVerified, type ConfirmDialogContract } from './portal-contract.ts';
+import {
+  assertDeleteConfirmContract,
+  assertDeviceDeleteContract,
+  assertSuccessMessageContract,
+  type ConfirmDialogContract,
+} from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
   DirectoryDevice,
@@ -93,12 +103,26 @@ export interface DirectoryReadOptions {
   deadlineAt?: number;
 }
 
+/** Options extending {@link MutatorOptions} for owner add mutations. */
+export interface AddOwnerOptions<TBefore> extends MutatorOptions<TBefore> {
+  /**
+   * When `false`, skips the immediate post-Save owner-list read-back because the caller
+   * batches a full-tab reload right after the final add on this tab.
+   */
+  verifyAfter?: boolean;
+}
+
 /** Options extending {@link MutatorOptions} with a cached grid page hint for direct lookup. */
 export interface DirectoryMutatorOptions<TBefore> extends MutatorOptions<TBefore> {
   hintPageIndex?: number;
   /** When `true`, search only the hinted page and its two immediate neighbors (`±1`). */
   hintOnly?: boolean;
   onRowPageResolved?: (pageIndex: number) => void;
+  /**
+   * When `false`, skips the immediate full owner-list read-back after the write (used by
+   * batched multi-page plans that verify state once via `reloadTabIndex` / post-apply read-back).
+   */
+  verifyAfter?: boolean;
 }
 
 /** Directory listing paired with each row's observed 0-based grid page and slot index. */
@@ -130,11 +154,45 @@ interface TabSelectors {
   deviceDeleteBtnId: string;
   directoryCodeId: string;
   screen: string;
+  ownerIdHiddenId: string;
+  deviceIdHiddenId: string;
+  deviceNoHiddenId: string;
   saveBtnId: string;
   deleteBtnId: string;
   cancelBtnId: string;
   fields: readonly OwnerFieldDef[];
 }
+
+type AddOwnerDefault = '' | false | 'required';
+
+/**
+ * Expected initial state of each owner field after clicking Add.
+ * Fields the live portal prefills (`directoryCode`, `securityLevel: '01'`, `elevatorRefno: '1'`)
+ * are marked `'required'` so they are never saved silently.
+ */
+const ADD_OWNER_DEFAULTS: Record<DirectoryTab, Readonly<Record<string, AddOwnerDefault>>> = {
+  resident: {
+    name: '',
+    hide: false,
+    areaCode: '',
+    phone: '',
+    directoryCode: 'required',
+    entryCode: '',
+    securityLevel: 'required',
+    floor: '',
+    elevatorRefno: 'required',
+    notes: '',
+  },
+  vendor: {
+    name: '',
+    directoryCode: 'required',
+    entryCode: '',
+    securityLevel: 'required',
+    floor: '',
+    elevatorRefno: 'required',
+    notes: '',
+  },
+};
 
 const OWNER_KEY: GridRowKey = { kind: 'column', name: 'ID' };
 const DEVICE_KEY: GridRowKey = { kind: 'column', name: 'Device' };
@@ -264,6 +322,9 @@ const TAB_SELECTORS: Record<DirectoryTab, TabSelectors> = {
     deviceDeleteBtnId: 'tc_tpResidents_btn_Resident_DeviceDelete',
     directoryCodeId: 'tc_tpResidents_txtResident_DirectoryCode',
     screen: 'ResidentForm',
+    ownerIdHiddenId: 'tc_tpResidents_hdnResidentID',
+    deviceIdHiddenId: 'tc_tpResidents_hdnResidentDeviceID',
+    deviceNoHiddenId: 'tc_tpResidents_hdnResidentDeviceNo',
     saveBtnId: 'tc_tpResidents_btn_Resident_Save',
     deleteBtnId: 'tc_tpResidents_btn_Resident_Delete',
     cancelBtnId: 'tc_tpResidents_btn_Resident_Cancel',
@@ -284,6 +345,9 @@ const TAB_SELECTORS: Record<DirectoryTab, TabSelectors> = {
     deviceDeleteBtnId: 'tc_tpVendors_btn_Vendor_DeviceDelete',
     directoryCodeId: 'tc_tpVendors_txtVendor_DirectoryCode',
     screen: 'VendorForm',
+    ownerIdHiddenId: 'tc_tpVendors_hdnVendorID',
+    deviceIdHiddenId: 'tc_tpVendors_hdnVendorDeviceID',
+    deviceNoHiddenId: 'tc_tpVendors_hdnVendorDeviceNo',
     saveBtnId: 'tc_tpVendors_btn_Vendor_Save',
     deleteBtnId: 'tc_tpVendors_btn_Vendor_Delete',
     cancelBtnId: 'tc_tpVendors_btn_Vendor_Cancel',
@@ -307,13 +371,18 @@ const SEARCH_FIELD_MAP: ReadonlyArray<readonly [keyof ResidentSearchQuery, strin
 
 const CSV_CONTENT_TYPES = ['text/csv', 'application/csv', 'application/octet-stream', 'text/plain'];
 
+const EXTRA_DEVICE_TYPE_PATTERN = /^[A-Za-z]?$/;
+const EXTRA_DEVICE_CODE_PATTERN = /^[A-Za-z0-9]+$/;
+
 /**
- * Parses a directory grid row's primary device and `extraDevices` string
- * (`<1-char-type>\t+<device>` pairs separated by spaces/newlines), preserving
- * duplicate card entries as a multiset.
+ * Parses a directory grid row's primary device and `extraDevices` string.
+ * Each extra card occupies one CRLF-terminated line: `<type>\t\t<device>\t\t<note>\r\n`,
+ * where `<type>` is empty or one ASCII letter, `<device>` is non-empty alphanumeric,
+ * and `<note>` is free text containing no tabs or line breaks. Duplicate cards are
+ * preserved as a multiset.
  *
- * Throws {@link DkCloudIncompleteReadError} if any character in `extraDevices`
- * is left unconsumed or if `multiDevice` is `'+'` with no extra cards parsed.
+ * Throws {@link DkCloudIncompleteReadError} on any structural mismatch, including
+ * `multiDevice === '+'` with no extra lines or extra lines without `multiDevice === '+'`.
  */
 export function parseGridExtraDevices(
   primaryDevice: string,
@@ -322,35 +391,66 @@ export function parseGridExtraDevices(
 ): ParsedGridCards {
   const primary = primaryDevice.trim();
   const extra: string[] = [];
-  const skipSep = /[ \r\n]+/y;
-  const pairPattern = /([^ \t\r\n])\t+([A-Za-z0-9]+)(?=[ \r\n]|$)/y;
 
-  let cursor = 0;
-  while (cursor < extraDevices.length) {
-    skipSep.lastIndex = cursor;
-    if (skipSep.test(extraDevices)) {
-      cursor = skipSep.lastIndex;
-      if (cursor >= extraDevices.length) {
-        break;
-      }
-    }
-    pairPattern.lastIndex = cursor;
-    const match = pairPattern.exec(extraDevices);
-    const code = match?.[2]?.trim() ?? '';
-    if (!match || code === '') {
-      throw new DkCloudIncompleteReadError(`Unparseable extraDevices token at offset ${cursor}.`, {
-        offset: cursor,
+  if (extraDevices.length > 0) {
+    if (!extraDevices.endsWith('\r\n')) {
+      throw new DkCloudIncompleteReadError('extraDevices must end with CRLF ("\\r\\n").', {
+        reason: 'missing_line_end',
         length: extraDevices.length,
       });
     }
-    extra.push(code);
-    cursor = pairPattern.lastIndex;
+    const lines = extraDevices.slice(0, -2).split('\r\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? '';
+      if (line.includes('\r') || line.includes('\n')) {
+        throw new DkCloudIncompleteReadError(
+          `extraDevices line ${i} contains a stray CR or LF character.`,
+          { reason: 'stray_line_break', lineIndex: i },
+        );
+      }
+      const fields = line.split('\t\t');
+      if (fields.length !== 3) {
+        throw new DkCloudIncompleteReadError(
+          `extraDevices line ${i} must have exactly 3 double-tab-separated fields.`,
+          { reason: 'invalid_field_count', lineIndex: i, fieldCount: fields.length },
+        );
+      }
+      const deviceType = fields[0] ?? '';
+      const code = fields[1] ?? '';
+      const note = fields[2] ?? '';
+      if (deviceType.includes('\t') || code.includes('\t') || note.includes('\t')) {
+        throw new DkCloudIncompleteReadError(
+          `extraDevices line ${i} contains an unexpected tab character.`,
+          { reason: 'unexpected_tab', lineIndex: i },
+        );
+      }
+      if (!EXTRA_DEVICE_TYPE_PATTERN.test(deviceType)) {
+        throw new DkCloudIncompleteReadError(`extraDevices line ${i} has invalid device type.`, {
+          reason: 'invalid_device_type',
+          lineIndex: i,
+        });
+      }
+      if (!EXTRA_DEVICE_CODE_PATTERN.test(code)) {
+        throw new DkCloudIncompleteReadError(`extraDevices line ${i} has invalid device code.`, {
+          reason: 'invalid_device_code',
+          lineIndex: i,
+        });
+      }
+      extra.push(code);
+    }
   }
 
-  if (multiDevice?.trim() === '+' && extra.length === 0) {
+  const isMulti = multiDevice === '+';
+  if (isMulti && extra.length === 0) {
     throw new DkCloudIncompleteReadError(
       'Directory row indicates multiple devices ("+") but extraDevices contained no cards.',
       { reason: 'missing_extra_devices' },
+    );
+  }
+  if (extra.length > 0 && multiDevice !== undefined && !isMulti) {
+    throw new DkCloudIncompleteReadError(
+      'Directory row contains extraDevices lines but multiDevice is not "+".',
+      { reason: 'unexpected_extra_devices' },
     );
   }
 
@@ -466,6 +566,76 @@ function isMultisetAfterDelete(
   return expected.every((card, i) => card === actual[i]);
 }
 
+function isMultisetAfterAdd(
+  before: readonly DirectoryDevice[],
+  after: readonly DirectoryDevice[],
+  addedDevice: string,
+  addedNotes: string,
+): boolean {
+  if (after.length !== before.length + 1) {
+    return false;
+  }
+  const addIdx = after.findIndex((d) => d.device === addedDevice && (d.notes ?? '') === addedNotes);
+  if (addIdx < 0) {
+    return false;
+  }
+  const remaining = after
+    .filter((_d, i) => i !== addIdx)
+    .map((d) => d.device)
+    .sort();
+  const expected = before.map((d) => d.device).sort();
+  return expected.every((card, i) => card === remaining[i]);
+}
+
+function normalizeOwnerCode(code: string): string {
+  const trimmed = code.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return trimmed.replace(/^0+(?=\d)/, '');
+  }
+  return trimmed;
+}
+
+function ownerFieldMismatches(
+  tab: DirectoryTab,
+  row: Resident | Vendor,
+  input: ResidentInput,
+): string[] {
+  const mismatches: string[] = [];
+  const checkStr = (key: keyof ResidentInput, actual: string): void => {
+    const expected = input[key];
+    if (typeof expected === 'string' && actual.trim() !== expected.trim()) {
+      mismatches.push(key);
+    }
+  };
+  checkStr('name', row.name);
+  if (
+    typeof input.directoryCode === 'string' &&
+    normalizeOwnerCode(row.directoryCode) !== normalizeOwnerCode(input.directoryCode)
+  ) {
+    mismatches.push('directoryCode');
+  }
+  checkStr('entryCode', row.entryCode);
+  checkStr('securityLevel', row.securityLevel);
+  checkStr('floor', row.floor);
+  if (input.elevatorRefno !== undefined) {
+    const actualElev = String(row.elevatorRefno ?? '').trim();
+    const expectedElev = String(input.elevatorRefno).trim();
+    if (actualElev !== expectedElev) {
+      mismatches.push('elevatorRefno');
+    }
+  }
+  checkStr('notes', row.notes);
+  if (tab === 'resident') {
+    const res = row as Resident;
+    if (input.hide !== undefined && res.hide !== input.hide) {
+      mismatches.push('hide');
+    }
+    checkStr('areaCode', res.areaCode);
+    checkStr('phone', res.phone);
+  }
+  return mismatches;
+}
+
 async function ensureDirectoryTab(
   session: DoorKingSession,
   tab: DirectoryTab,
@@ -516,25 +686,26 @@ async function assertLiveInputMaxLength(
 function validateOwnerInput(
   tab: DirectoryTab,
   input: ResidentInput,
-  initialDevice?: ResidentDeviceInput,
+  requireDefaults = false,
 ): void {
+  const defaults = ADD_OWNER_DEFAULTS[tab];
   for (const [key, , , maxLength, flag] of TAB_SELECTORS[tab].fields) {
     const value = input[key];
+    if (
+      requireDefaults &&
+      defaults[key] === 'required' &&
+      (value === undefined || String(value) === '')
+    ) {
+      throw new DkCloudValidationError(
+        `${tab}.${key} must be explicitly supplied when adding a ${tab}.`,
+        { fieldName: `${tab}.${key}`, reason: 'required_on_add' },
+      );
+    }
     if (flag === 'elevatorRef' && (typeof value === 'string' || typeof value === 'number')) {
       assertElevatorRef(value);
     } else if (maxLength !== undefined && typeof value === 'string') {
       assertMaxLength(`${tab}.${key}`, value, maxLength);
     }
-  }
-  if (initialDevice !== undefined) {
-    const limits = FIELD_LIMITS[tab];
-    const prefix = tab === 'resident' ? 'device' : 'vendor';
-    assertMaxLength(`${prefix}.device`, initialDevice.device, limits.device);
-    assertMaxLength(
-      tab === 'resident' ? 'device.notes' : 'vendor.deviceNotes',
-      initialDevice.notes,
-      limits.deviceNotes,
-    );
   }
 }
 
@@ -585,36 +756,139 @@ function formString(values: Record<string, string | boolean>, key: string): stri
   return typeof value === 'string' ? value : '';
 }
 
-async function readResidentsFromPage(
-  page: Page,
-  timeoutMs?: number,
-  deadlineAt?: number,
-): Promise<Resident[]> {
-  const sel = TAB_SELECTORS.resident;
-  const rows = await readWebDataGrid(page, sel.gridId, {
-    columns: sel.gridColumns,
-    nonNullColumns: sel.gridNonNullColumns,
-    allPages: true,
-    timeoutMs,
-    deadlineAt,
+async function ensureFreshDirectoryTree(
+  session: DoorKingSession,
+  entrySystemId: string,
+  options?: { refresh?: boolean; deadlineAt?: number },
+): Promise<void> {
+  const shouldRefresh = options?.refresh === true || session.isDirectoryStale();
+  await navigateTree(session.getPage(), 'Resident', entrySystemId, {
+    timeoutMs: session.timeoutMs,
+    ...(shouldRefresh ? { refresh: true } : {}),
+    deadlineAt: options?.deadlineAt,
   });
-  return rows.map(mapResidentRow);
+  if (shouldRefresh) {
+    session.clearDirectoryStale();
+  }
 }
 
-async function readVendorsFromPage(
-  page: Page,
-  timeoutMs?: number,
-  deadlineAt?: number,
-): Promise<Vendor[]> {
-  const sel = TAB_SELECTORS.vendor;
-  const rows = await readWebDataGrid(page, sel.gridId, {
+async function ensureFreshOwnerPanel(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  entrySystemId: string,
+  ownerId: string,
+  options?: {
+    deadlineAt?: number;
+    hintPageIndex?: number;
+    hintOnly?: boolean;
+    onRowPageResolved?: (pageIndex: number) => void;
+  },
+): Promise<number> {
+  const page = session.getPage();
+  const sel = TAB_SELECTORS[tab];
+  // Clicking an already-selected owner row emits no postback on the live portal, and skipping
+  // the click would read stale DOM state. Force a tree refresh so the selection is cleared and
+  // the subsequent row click performs a fresh server round-trip.
+  let forceRefresh = session.isDirectoryStale();
+  if (!forceRefresh) {
+    const selectedId = await pageEvaluate(
+      page,
+      (hiddenId: string) => {
+        const el = document.getElementById(hiddenId) as HTMLInputElement | null;
+        return el?.value.trim() ?? '';
+      },
+      sel.ownerIdHiddenId,
+      {
+        deadlineAt: options?.deadlineAt,
+        timeoutMs: session.timeoutMs,
+        action: `checking selected ${tab} owner`,
+      },
+    );
+    forceRefresh = selectedId === ownerId;
+  }
+  await ensureFreshDirectoryTree(session, entrySystemId, {
+    refresh: forceRefresh,
+    deadlineAt: options?.deadlineAt,
+  });
+  await ensureDirectoryTab(session, tab, options?.deadlineAt);
+  const resolvedPage = await selectGridRowByKey(
+    page,
+    sel.gridId,
+    OWNER_KEY,
+    ownerId,
+    session.timeoutMs,
+    options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
+    { hiddenId: sel.ownerIdHiddenId, expectedValue: ownerId },
+  );
+  options?.onRowPageResolved?.(resolvedPage);
+  return resolvedPage;
+}
+
+function withStaleOnDispatch(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  options?: WriteDispatchOptions,
+): WriteDispatchOptions {
+  const prevOnDispatch = options?.onDispatch;
+  return {
+    ...(options ?? {}),
+    onDispatch: () => {
+      session.markDirectoryStale(tab);
+      prevOnDispatch?.();
+    },
+  };
+}
+
+async function readDirectoryTabWithPages<TRow extends Resident | Vendor>(
+  session: DoorKingSession,
+  tab: DirectoryTab,
+  entrySystemId: string,
+  options?: DirectoryReadOptions,
+): Promise<DirectoryRowsWithPages<TRow>> {
+  const page = session.getPage();
+  const sel = TAB_SELECTORS[tab];
+  await ensureFreshDirectoryTree(session, entrySystemId, {
+    refresh: true,
+    deadlineAt: options?.deadlineAt,
+  });
+  await ensureDirectoryTab(session, tab, options?.deadlineAt);
+  const result = await readWebDataGridWithPages(page, sel.gridId, {
     columns: sel.gridColumns,
     nonNullColumns: sel.gridNonNullColumns,
     allPages: true,
-    timeoutMs,
-    deadlineAt,
+    allowUnboundEmpty: true,
+    timeoutMs: session.timeoutMs,
+    deadlineAt: options?.deadlineAt,
   });
-  return rows.map(mapVendorRow);
+  if (result.rows.length === 0) {
+    const stats = await getStatistics(session, entrySystemId, {
+      deadlineAt: options?.deadlineAt,
+    });
+    const expectedCount = tab === 'resident' ? stats.residents : stats.vendors;
+    if (expectedCount !== 0) {
+      throw new DkCloudIncompleteReadError(
+        `Directory ${tab} list appeared empty, but EntrySystemStatistics reported ${expectedCount}.`,
+        {
+          reason: 'statistics_count_mismatch',
+          tab,
+          ...(tab === 'resident'
+            ? { actualResidents: 0, expectedResidents: stats.residents }
+            : { actualVendors: 0, expectedVendors: stats.vendors }),
+        },
+      );
+    }
+  }
+  const mapper = tab === 'resident' ? mapResidentRow : mapVendorRow;
+  return {
+    rows: result.rows.map((entry) => ({
+      row: mapper(entry.row) as TRow,
+      pageIndex: entry.pageIndex,
+      rowIndex: entry.rowIndex,
+    })),
+    pageSize: result.pageSize,
+  };
 }
 
 async function readDirectoryDevicesFromPage(
@@ -622,15 +896,100 @@ async function readDirectoryDevicesFromPage(
   tab: DirectoryTab,
   timeoutMs?: number,
   deadlineAt?: number,
+  expectedOwnerId?: string,
 ): Promise<DirectoryDevice[]> {
   const sel = TAB_SELECTORS[tab];
   const rows = await readWebDataGrid(page, sel.deviceGridId, {
     columns: sel.deviceGridColumns,
     nonNullColumns: sel.deviceGridNonNullColumns,
     allPages: true,
+    allowUnboundEmpty: true,
     timeoutMs,
     deadlineAt,
   });
+  if (rows.length === 0) {
+    const ownerCheck = await pageEvaluate(
+      page,
+      ({
+        gridId,
+        hiddenId,
+        expectedId,
+      }: {
+        gridId: string;
+        hiddenId: string;
+        expectedId: string | null;
+      }) => {
+        const hiddenEl = document.getElementById(hiddenId) as HTMLInputElement | null;
+        const ownerId = hiddenEl?.value.trim() ?? '';
+        if (ownerId === '' || ownerId === '0') {
+          return 'missing_owner_id';
+        }
+        if (expectedId !== null && ownerId !== expectedId) {
+          return 'owner_id_mismatch';
+        }
+        const grid = window.$find?.(gridId);
+        if (!grid) {
+          return 'missing_owner_grid';
+        }
+        const toText = (value: unknown): string =>
+          typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+        const ownerRows = grid.get_rows();
+        for (let i = 0; i < ownerRows.get_length(); i++) {
+          const row = ownerRows.get_row(i);
+          const idCell = row.get_cellByColumnKey('ID');
+          if (!idCell) {
+            return 'missing_id_column';
+          }
+          const idVal = idCell.get_value();
+          if (typeof idVal !== 'string' && typeof idVal !== 'number') {
+            return 'unreadable_id_cell';
+          }
+          if (String(idVal) !== ownerId) {
+            continue;
+          }
+          const devCell = row.get_cellByColumnKey('Device');
+          const extraCell = row.get_cellByColumnKey('ExtraDevices');
+          if (!devCell || !extraCell) {
+            return 'missing_card_columns';
+          }
+          const devVal = devCell.get_value();
+          const extraVal = extraCell.get_value();
+          if (
+            (typeof devVal !== 'string' && typeof devVal !== 'number') ||
+            (typeof extraVal !== 'string' && typeof extraVal !== 'number')
+          ) {
+            return 'unreadable_card_cells';
+          }
+          const dev = toText(devVal).trim();
+          const extra = toText(extraVal).trim();
+          return dev !== '' || extra !== '' ? 'owner_lists_cards' : 'confirmed_empty';
+        }
+        return 'owner_row_not_found';
+      },
+      {
+        gridId: sel.gridId,
+        hiddenId: sel.ownerIdHiddenId,
+        expectedId: expectedOwnerId ?? null,
+      },
+      deadlineAt !== undefined
+        ? { deadlineAt, timeoutMs, action: `cross-checking empty ${sel.deviceGridId}` }
+        : { timeoutMs: timeoutMs ?? 30_000, action: `cross-checking empty ${sel.deviceGridId}` },
+    );
+    if (ownerCheck !== 'confirmed_empty') {
+      throw new DkCloudIncompleteReadError(
+        ownerCheck === 'owner_lists_cards'
+          ? `Device grid "${sel.deviceGridId}" was empty although the selected ${tab} row lists cards.`
+          : `Device grid "${sel.deviceGridId}" was empty and could not be confirmed against the selected ${tab} row (${ownerCheck}).`,
+        {
+          gridId: sel.deviceGridId,
+          reason:
+            ownerCheck === 'owner_lists_cards'
+              ? 'device_grid_empty_mismatch'
+              : 'device_grid_empty_unconfirmed',
+        },
+      );
+    }
+  }
   return rows.map((r) => ({
     residentId: cellString(r[sel.deviceOwnerColumn]),
     deviceId: cellString(r.DeviceID),
@@ -645,6 +1004,7 @@ async function readOwnerDevicesSnapshotFromPage(
   tab: DirectoryTab,
   timeoutMs: number,
   deadlineAt?: number,
+  expectedOwnerId?: string,
 ): Promise<OwnerDevicesSnapshot> {
   const sel = TAB_SELECTORS[tab];
   const { directoryCode } = await readControls(
@@ -652,7 +1012,13 @@ async function readOwnerDevicesSnapshotFromPage(
     { directoryCode: { id: sel.directoryCodeId, kind: 'value' } },
     { screen: sel.screen, deadlineAt, timeoutMs },
   );
-  const devices = await readDirectoryDevicesFromPage(page, tab, timeoutMs, deadlineAt);
+  const devices = await readDirectoryDevicesFromPage(
+    page,
+    tab,
+    timeoutMs,
+    deadlineAt,
+    expectedOwnerId,
+  );
   return { directoryCode, devices };
 }
 
@@ -733,65 +1099,53 @@ async function readVendorSnapshotFromPage(
 
 async function commitDirectoryDeviceModal(
   page: Page,
+  tab: DirectoryTab,
   sel: TabSelectors,
+  expectedSuccessMessage: string | null,
   timeoutMs: number,
   options?: WriteDispatchOptions,
   expectedFields: readonly FormFieldExpectation[] = [],
 ): Promise<void> {
   const budgets = { startTimeoutMs: timeoutMs, answerTimeoutMs: timeoutMs };
-  const deviceCheck = {
-    finalCheck:
-      expectedFields.length > 0
-        ? { kind: 'form' as const, screen: sel.screen, fields: expectedFields }
-        : NO_FIELD_FINAL_CHECK,
-  };
   await dispatchWrite(
     page,
     { kind: 'click', locator: page.locator(`#${sel.deviceAddBtnId}`) },
-    toDispatchOptions(`clicking #${sel.deviceAddBtnId}`, budgets, options, deviceCheck),
-  );
-  const saveBtn = page.locator(`#${sel.saveBtnId}`);
-  if (
-    (await locatorCount(saveBtn, {
-      deadlineAt: options?.deadlineAt,
-      timeoutMs,
-      action: `checking #${sel.saveBtnId}`,
-    })) === 0
-  ) {
-    throw new DkCloudIncompleteReadError(`Save button "#${sel.saveBtnId}" was not found.`, {
-      missingIds: [sel.saveBtnId],
-    });
-  }
-  await dispatchWrite(
-    page,
-    { kind: 'click', locator: saveBtn },
-    toDispatchOptions(`clicking #${sel.saveBtnId}`, budgets, options, {
-      finalCheck: NO_FIELD_FINAL_CHECK,
+    toDispatchOptions(`clicking #${sel.deviceAddBtnId} (${tab})`, budgets, options, {
+      expectedSuccessMessage,
+      finalCheck:
+        expectedFields.length > 0
+          ? { kind: 'form' as const, screen: sel.screen, fields: expectedFields }
+          : NO_FIELD_FINAL_CHECK,
     }),
   );
 }
 
-async function addOwner<TRow>(
+async function addOwner<TRow extends Resident | Vendor>(
   session: DoorKingSession,
   tab: DirectoryTab,
   entrySystemId: string,
   input: ResidentInput,
-  readRows: (page: Page, timeoutMs: number, deadlineAt?: number) => Promise<TRow[]>,
-  initialDevice?: ResidentDeviceInput,
-  options?: MutatorOptions<TRow[]>,
+  options?: AddOwnerOptions<TRow[]>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
-  validateOwnerInput(tab, input, initialDevice);
+  const defaults = ADD_OWNER_DEFAULTS[tab];
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    tab === 'resident' ? 'residentSaved' : 'vendorSaved',
+  );
+  validateOwnerInput(tab, input, true);
 
   const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    ...(options?.verifyBefore !== undefined ? { refresh: true } : {}),
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
   if (options?.verifyBefore !== undefined) {
-    await options.verifyBefore(await readRows(page, session.timeoutMs, options.deadlineAt));
+    const before = await readDirectoryTabWithPages<TRow>(session, tab, entrySystemId, {
+      deadlineAt: options.deadlineAt,
+    });
+    await options.verifyBefore(before.rows.map((entry) => entry.row));
+  } else {
+    await ensureFreshDirectoryTree(session, entrySystemId, {
+      deadlineAt: options?.deadlineAt,
+    });
+    await ensureDirectoryTab(session, tab, options?.deadlineAt);
   }
   const formBudget: PageBudget = {
     deadlineAt: options?.deadlineAt,
@@ -802,33 +1156,121 @@ async function addOwner<TRow>(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
-  const expectedFields = await fillOwnerForm(tab, page, input, formBudget);
-  if (initialDevice !== undefined) {
-    await setInputValue(page, sel.deviceInputId, initialDevice.device, formBudget);
-    expectedFields.push({ kind: 'value', id: sel.deviceInputId, value: initialDevice.device });
-    if (initialDevice.notes !== undefined) {
-      await setInputValue(page, sel.deviceNoteId, initialDevice.notes, formBudget);
-      expectedFields.push({ kind: 'value', id: sel.deviceNoteId, value: initialDevice.notes });
+
+  // Verify the Add form opened on a new, unselected record with unsupplied fields at their defaults.
+  const addStartState = await readControls(
+    page,
+    {
+      ownerId: { id: sel.ownerIdHiddenId, kind: 'value' },
+      deviceId: { id: sel.deviceIdHiddenId, kind: 'value' },
+      deviceAdd: { id: sel.deviceInputId, kind: 'value' },
+      deviceNote: { id: sel.deviceNoteId, kind: 'value' },
+    },
+    { screen: sel.screen, deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
+  );
+  if (addStartState.ownerId !== '0') {
+    throw new DkCloudConflictError(
+      `Add ${tab} form did not open as a new record (${sel.ownerIdHiddenId} was not "0").`,
+      { details: { reason: 'owner_selected' } },
+    );
+  }
+  if (
+    addStartState.deviceId !== '0' ||
+    addStartState.deviceAdd !== '' ||
+    addStartState.deviceNote !== ''
+  ) {
+    throw new DkCloudConflictError(`Add ${tab} form left stale card fields before Save.`, {
+      details: { reason: 'unexpected_form_default' },
+    });
+  }
+  const delBtn = page.locator(`#${sel.deleteBtnId}`);
+  const delCheckBudget: PageBudget = {
+    deadlineAt: options?.deadlineAt,
+    timeoutMs: session.timeoutMs,
+    action: `checking #${sel.deleteBtnId} is hidden`,
+  };
+  if (
+    (await locatorCount(delBtn, delCheckBudget)) > 0 &&
+    (await locatorIsVisible(delBtn, delCheckBudget))
+  ) {
+    throw new DkCloudConflictError(`Add ${tab} form left the delete button visible before Save.`, {
+      details: { reason: 'owner_selected' },
+    });
+  }
+
+  const unsuppliedFields = sel.fields.filter(([key]) => input[key] === undefined);
+  const unsuppliedValues =
+    unsuppliedFields.length > 0
+      ? await readFormFields(
+          page,
+          unsuppliedFields,
+          sel.screen,
+          options?.deadlineAt,
+          session.timeoutMs,
+        )
+      : {};
+  for (const [key] of unsuppliedFields) {
+    const expectedDefault = defaults[key];
+    if (expectedDefault === 'required') {
+      throw new DkCloudValidationError(
+        `${tab}.${key} must be explicitly supplied when adding a ${tab}.`,
+        { fieldName: `${tab}.${key}`, reason: 'required_on_add' },
+      );
+    }
+    const actual = unsuppliedValues[key];
+    if (actual !== expectedDefault) {
+      throw new DkCloudConflictError(
+        `Add ${tab} form field "${key}" was not at its expected default before Save.`,
+        { details: { fieldName: `${tab}.${key}`, reason: 'unexpected_form_default' } },
+      );
     }
   }
+
+  const expectedFields = await fillOwnerForm(tab, page, input, formBudget);
   await dispatchWrite(
     page,
     { kind: 'click', locator: page.locator(`#${sel.saveBtnId}`) },
     toDispatchOptions(
       `clicking #${sel.saveBtnId}`,
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
-      options,
+      withStaleOnDispatch(session, tab, options),
       {
-        finalCheck:
-          expectedFields.length > 0
-            ? { kind: 'form', screen: sel.screen, fields: expectedFields }
-            : NO_FIELD_FINAL_CHECK,
+        expectedSuccessMessage,
+        finalCheck: {
+          kind: 'form',
+          screen: sel.screen,
+          fields: expectedFields,
+          newOwner: { hiddenOwnerId: sel.ownerIdHiddenId, deleteBtnId: sel.deleteBtnId },
+        },
       },
     ),
   );
+
+  if (options?.verifyAfter !== false) {
+    const afterRows = (
+      await readDirectoryTabWithPages<TRow>(session, tab, entrySystemId, {
+        deadlineAt: options?.deadlineAt,
+      })
+    ).rows.map((entry) => entry.row);
+    const targetCode = normalizeOwnerCode(input.directoryCode ?? '');
+    const matches = afterRows.filter((row) => normalizeOwnerCode(row.directoryCode) === targetCode);
+    if (matches.length !== 1 || matches[0] === undefined) {
+      throw new DkCloudIncompleteReadError(
+        `Added ${tab} with directoryCode "${input.directoryCode ?? ''}" was not confirmed in the owner list (matches: ${matches.length}).`,
+        { reason: 'owner_add_not_confirmed' },
+      );
+    }
+    const mismatches = ownerFieldMismatches(tab, matches[0], input);
+    if (mismatches.length > 0) {
+      throw new DkCloudIncompleteReadError(
+        `Added ${tab} read-back did not match supplied field(s): ${mismatches.join(', ')}.`,
+        { reason: 'owner_add_not_confirmed' },
+      );
+    }
+  }
 }
 
-async function updateOwner<TSnapshot>(
+async function updateOwner<TSnapshot, TRow extends Resident | Vendor>(
   session: DoorKingSession,
   tab: DirectoryTab,
   entrySystemId: string,
@@ -838,25 +1280,14 @@ async function updateOwner<TSnapshot>(
   options?: DirectoryMutatorOptions<TSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    tab === 'resident' ? 'residentSaved' : 'vendorSaved',
+  );
   validateOwnerInput(tab, patch);
 
   const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  const resolvedPage = await selectGridRowByKey(
-    page,
-    sel.gridId,
-    OWNER_KEY,
-    ownerId,
-    session.timeoutMs,
-    options?.deadlineAt,
-    options?.hintPageIndex,
-    options?.hintOnly,
-  );
-  options?.onRowPageResolved?.(resolvedPage);
+  await ensureFreshOwnerPanel(session, tab, entrySystemId, ownerId, options);
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(await readSnapshot(page, options.deadlineAt));
   }
@@ -872,8 +1303,9 @@ async function updateOwner<TSnapshot>(
     toDispatchOptions(
       `clicking #${sel.saveBtnId}`,
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
-      options,
+      withStaleOnDispatch(session, tab, options),
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedFields.length > 0
             ? { kind: 'form', screen: sel.screen, fields: expectedFields }
@@ -881,9 +1313,31 @@ async function updateOwner<TSnapshot>(
       },
     ),
   );
+
+  if (options?.verifyAfter !== false) {
+    const afterRows = (
+      await readDirectoryTabWithPages<TRow>(session, tab, entrySystemId, {
+        deadlineAt: options?.deadlineAt,
+      })
+    ).rows.map((entry) => entry.row);
+    const updated = afterRows.find((row) => row.id === ownerId);
+    if (updated === undefined) {
+      throw new DkCloudIncompleteReadError(
+        `Updated ${tab} "${ownerId}" was not found in the owner list read-back.`,
+        { reason: 'owner_update_not_confirmed' },
+      );
+    }
+    const mismatches = ownerFieldMismatches(tab, updated, patch);
+    if (mismatches.length > 0) {
+      throw new DkCloudIncompleteReadError(
+        `Updated ${tab} read-back did not match supplied field(s): ${mismatches.join(', ')}.`,
+        { reason: 'owner_update_not_confirmed' },
+      );
+    }
+  }
 }
 
-async function deleteDirectoryOwner<TSnapshot>(
+async function deleteDirectoryOwner<TSnapshot, TRow extends Resident | Vendor>(
   session: DoorKingSession,
   tab: DirectoryTab,
   entrySystemId: string,
@@ -892,24 +1346,13 @@ async function deleteDirectoryOwner<TSnapshot>(
   options?: DirectoryMutatorOptions<TSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
-  const expectedConfirm = assertPortalContractVerified(session.contract).deleteConfirmTexts[tab];
-  const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  const resolvedPage = await selectGridRowByKey(
-    page,
-    sel.gridId,
-    OWNER_KEY,
-    ownerId,
-    session.timeoutMs,
-    options?.deadlineAt,
-    options?.hintPageIndex,
-    options?.hintOnly,
+  const expectedConfirm = assertDeleteConfirmContract(session.contract, tab);
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    tab === 'resident' ? 'residentDeleted' : 'vendorDeleted',
   );
-  options?.onRowPageResolved?.(resolvedPage);
+  const page = session.getPage();
+  await ensureFreshOwnerPanel(session, tab, entrySystemId, ownerId, options);
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(await readSnapshot(page, options.deadlineAt));
   }
@@ -926,10 +1369,24 @@ async function deleteDirectoryOwner<TSnapshot>(
     toDispatchOptions(
       `clicking #${sel.deleteBtnId}`,
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
-      options,
-      { confirmText, finalCheck: NO_FIELD_FINAL_CHECK },
+      withStaleOnDispatch(session, tab, options),
+      { confirmText, expectedSuccessMessage, finalCheck: NO_FIELD_FINAL_CHECK },
     ),
   );
+
+  if (options?.verifyAfter !== false) {
+    const afterRows = (
+      await readDirectoryTabWithPages<TRow>(session, tab, entrySystemId, {
+        deadlineAt: options?.deadlineAt,
+      })
+    ).rows.map((entry) => entry.row);
+    if (afterRows.some((row) => row.id === ownerId)) {
+      throw new DkCloudIncompleteReadError(
+        `Deleted ${tab} "${ownerId}" is still present in the owner list read-back.`,
+        { reason: 'owner_delete_not_confirmed' },
+      );
+    }
+  }
 }
 
 /** Reads all residents along with each row's observed grid page and slot index. */
@@ -938,29 +1395,7 @@ export async function getResidentsWithPages(
   entrySystemId: string,
   options?: DirectoryReadOptions,
 ): Promise<DirectoryRowsWithPages<Resident>> {
-  const page = session.getPage();
-  const sel = TAB_SELECTORS.resident;
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    refresh: true,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, 'resident', options?.deadlineAt);
-  const result = await readWebDataGridWithPages(page, sel.gridId, {
-    columns: sel.gridColumns,
-    nonNullColumns: sel.gridNonNullColumns,
-    allPages: true,
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  return {
-    rows: result.rows.map((entry) => ({
-      row: mapResidentRow(entry.row),
-      pageIndex: entry.pageIndex,
-      rowIndex: entry.rowIndex,
-    })),
-    pageSize: result.pageSize,
-  };
+  return readDirectoryTabWithPages<Resident>(session, 'resident', entrySystemId, options);
 }
 
 /** Reads all residents for an entry system including parsed card multisets from `extraDevices`. */
@@ -969,14 +1404,9 @@ export async function getResidents(
   entrySystemId: string,
   options?: DirectoryReadOptions,
 ): Promise<Resident[]> {
-  const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    refresh: true,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, 'resident', options?.deadlineAt);
-  return readResidentsFromPage(page, session.timeoutMs, options?.deadlineAt);
+  return (
+    await readDirectoryTabWithPages<Resident>(session, 'resident', entrySystemId, options)
+  ).rows.map((entry) => entry.row);
 }
 
 /** Reads all vendors along with each row's observed grid page and slot index. */
@@ -985,29 +1415,7 @@ export async function getVendorsWithPages(
   entrySystemId: string,
   options?: DirectoryReadOptions,
 ): Promise<DirectoryRowsWithPages<Vendor>> {
-  const page = session.getPage();
-  const sel = TAB_SELECTORS.vendor;
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    refresh: true,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, 'vendor', options?.deadlineAt);
-  const result = await readWebDataGridWithPages(page, sel.gridId, {
-    columns: sel.gridColumns,
-    nonNullColumns: sel.gridNonNullColumns,
-    allPages: true,
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  return {
-    rows: result.rows.map((entry) => ({
-      row: mapVendorRow(entry.row),
-      pageIndex: entry.pageIndex,
-      rowIndex: entry.rowIndex,
-    })),
-    pageSize: result.pageSize,
-  };
+  return readDirectoryTabWithPages<Vendor>(session, 'vendor', entrySystemId, options);
 }
 
 /** Reads all vendors for an entry system including parsed card multisets from `extraDevices`. */
@@ -1016,14 +1424,9 @@ export async function getVendors(
   entrySystemId: string,
   options?: DirectoryReadOptions,
 ): Promise<Vendor[]> {
-  const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    refresh: true,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, 'vendor', options?.deadlineAt);
-  return readVendorsFromPage(page, session.timeoutMs, options?.deadlineAt);
+  return (
+    await readDirectoryTabWithPages<Vendor>(session, 'vendor', entrySystemId, options)
+  ).rows.map((entry) => entry.row);
 }
 
 async function withOwnerDevicePanel<T>(
@@ -1043,22 +1446,7 @@ async function withOwnerDevicePanel<T>(
 ): Promise<T> {
   const page = session.getPage();
   const sel = TAB_SELECTORS[tab];
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  const resolvedPage = await selectGridRowByKey(
-    page,
-    sel.gridId,
-    OWNER_KEY,
-    ownerId,
-    session.timeoutMs,
-    options?.deadlineAt,
-    options?.hintPageIndex,
-    options?.hintOnly,
-  );
-  options?.onRowPageResolved?.(resolvedPage);
+  await ensureFreshOwnerPanel(session, tab, entrySystemId, ownerId, options);
 
   return withCleanup(
     () => read(page),
@@ -1104,7 +1492,7 @@ export async function getDirectoryDevicesSnapshot(
   },
 ): Promise<OwnerDevicesSnapshot> {
   return withOwnerDevicePanel(session, tab, entrySystemId, ownerId, options, (page) =>
-    readOwnerDevicesSnapshotFromPage(page, tab, session.timeoutMs, options?.deadlineAt),
+    readOwnerDevicesSnapshotFromPage(page, tab, session.timeoutMs, options?.deadlineAt, ownerId),
   );
 }
 
@@ -1137,9 +1525,13 @@ export async function getOwnerFullSnapshot(
         tab,
         session.timeoutMs,
         options?.deadlineAt,
+        ownerId,
       );
     } catch (err) {
-      if (!(err instanceof DkCloudIncompleteReadError)) {
+      if (
+        !(err instanceof DkCloudIncompleteReadError) ||
+        err.details?.reason === 'device_grid_empty_mismatch'
+      ) {
         throw err;
       }
       devices = null;
@@ -1161,7 +1553,7 @@ export async function getDirectoryDevices(
   },
 ): Promise<DirectoryDevice[]> {
   return withOwnerDevicePanel(session, tab, entrySystemId, ownerId, options, (page) =>
-    readDirectoryDevicesFromPage(page, tab, session.timeoutMs, options?.deadlineAt),
+    readDirectoryDevicesFromPage(page, tab, session.timeoutMs, options?.deadlineAt, ownerId),
   );
 }
 
@@ -1177,29 +1569,23 @@ export async function addDirectoryDevice(
   const limits = FIELD_LIMITS[tab];
   assertMaxLength('device.device', device.device, limits.device);
   assertMaxLength('device.notes', device.notes, limits.deviceNotes);
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    tab === 'resident' ? 'residentDeviceSaved' : 'vendorDeviceSaved',
+  );
 
   const page = session.getPage();
   const sel = TAB_SELECTORS[tab];
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  const resolvedPage = await selectGridRowByKey(
+  await ensureFreshOwnerPanel(session, tab, entrySystemId, ownerId, options);
+  const beforeSnapshot = await readOwnerDevicesSnapshotFromPage(
     page,
-    sel.gridId,
-    OWNER_KEY,
-    ownerId,
+    tab,
     session.timeoutMs,
     options?.deadlineAt,
-    options?.hintPageIndex,
-    options?.hintOnly,
+    ownerId,
   );
-  options?.onRowPageResolved?.(resolvedPage);
   if (options?.verifyBefore !== undefined) {
-    await options.verifyBefore(
-      await readOwnerDevicesSnapshotFromPage(page, tab, session.timeoutMs, options.deadlineAt),
-    );
+    await options.verifyBefore(beforeSnapshot);
   }
   const devBudget: PageBudget = {
     deadlineAt: options?.deadlineAt,
@@ -1210,6 +1596,21 @@ export async function addDirectoryDevice(
     timeoutMs: session.timeoutMs,
     deadlineAt: options?.deadlineAt,
   });
+  const devStart = await readControls(
+    page,
+    {
+      deviceId: { id: sel.deviceIdHiddenId, kind: 'value' },
+      deviceAdd: { id: sel.deviceInputId, kind: 'value' },
+      deviceNote: { id: sel.deviceNoteId, kind: 'value' },
+    },
+    { screen: sel.screen, deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
+  );
+  if (devStart.deviceId !== '0' || devStart.deviceAdd !== '' || devStart.deviceNote !== '') {
+    throw new DkCloudConflictError(
+      `Add ${tab} device form did not start empty and unselected before Save.`,
+      { details: { reason: 'unexpected_form_default' } },
+    );
+  }
   const expectedFields: FormFieldExpectation[] = [
     { kind: 'value', id: sel.deviceInputId, value: device.device },
   ];
@@ -1218,27 +1619,19 @@ export async function addDirectoryDevice(
     await setInputValue(page, sel.deviceNoteId, device.notes, devBudget);
     expectedFields.push({ kind: 'value', id: sel.deviceNoteId, value: device.notes });
   }
-  await commitDirectoryDeviceModal(page, sel, session.timeoutMs, options, expectedFields);
-}
+  await commitDirectoryDeviceModal(
+    page,
+    tab,
+    sel,
+    expectedSuccessMessage,
+    session.timeoutMs,
+    withStaleOnDispatch(session, tab, options),
+    expectedFields,
+  );
 
-/** Updates an existing card/device on a resident or vendor matched by the `Device` column. */
-export async function updateDirectoryDevice(
-  session: DoorKingSession,
-  tab: DirectoryTab,
-  entrySystemId: string,
-  ownerId: string,
-  deviceNumber: string,
-  patch: Partial<ResidentDeviceInput>,
-  options?: WriteDispatchOptions,
-): Promise<void> {
-  const limits = FIELD_LIMITS[tab];
-  assertMaxLength('device.device', patch.device, limits.device);
-  assertMaxLength('device.notes', patch.notes, limits.deviceNotes);
-
-  const page = session.getPage();
-  const sel = TAB_SELECTORS[tab];
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
+  // Confirm from a freshly loaded owner list so stale rows on the page cannot mask a failed write.
+  await ensureFreshDirectoryTree(session, entrySystemId, {
+    refresh: true,
     deadlineAt: options?.deadlineAt,
   });
   await ensureDirectoryTab(session, tab, options?.deadlineAt);
@@ -1249,30 +1642,29 @@ export async function updateDirectoryDevice(
     ownerId,
     session.timeoutMs,
     options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
   );
-  await selectGridRowByKey(
+  const afterDevices = await readDirectoryDevicesFromPage(
     page,
-    sel.deviceGridId,
-    DEVICE_KEY,
-    deviceNumber,
+    tab,
     session.timeoutMs,
     options?.deadlineAt,
+    ownerId,
   );
-  const devBudget: PageBudget = {
-    deadlineAt: options?.deadlineAt,
-    timeoutMs: session.timeoutMs,
-    action: `updating ${tab} device`,
-  };
-  const expectedFields: FormFieldExpectation[] = [];
-  if (patch.device !== undefined) {
-    await setInputValue(page, sel.deviceInputId, patch.device, devBudget);
-    expectedFields.push({ kind: 'value', id: sel.deviceInputId, value: patch.device });
+  if (
+    !isMultisetAfterAdd(beforeSnapshot.devices, afterDevices, device.device, device.notes ?? '')
+  ) {
+    throw new DkCloudIncompleteReadError(
+      `Device add on ${tab} tab did not confirm exactly one added card "${device.device}" with matching notes.`,
+      {
+        reason: 'device_add_not_confirmed',
+        tab,
+        expectedCount: beforeSnapshot.devices.length + 1,
+        actualCount: afterDevices.length,
+      },
+    );
   }
-  if (patch.notes !== undefined) {
-    await setInputValue(page, sel.deviceNoteId, patch.notes, devBudget);
-    expectedFields.push({ kind: 'value', id: sel.deviceNoteId, value: patch.notes });
-  }
-  await commitDirectoryDeviceModal(page, sel, session.timeoutMs, options, expectedFields);
 }
 
 /**
@@ -1290,33 +1682,27 @@ export async function deleteDirectoryDevice(
   options?: DirectoryMutatorOptions<OwnerDevicesSnapshot>,
 ): Promise<void> {
   const sel = TAB_SELECTORS[tab];
-  const { confirm, panel } = assertPortalContractVerified(session.contract).deviceDeletes[tab];
-  const page = session.getPage();
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
-  await ensureDirectoryTab(session, tab, options?.deadlineAt);
-  const resolvedPage = await selectGridRowByKey(
-    page,
-    sel.gridId,
-    OWNER_KEY,
-    ownerId,
-    session.timeoutMs,
-    options?.deadlineAt,
-    options?.hintPageIndex,
-    options?.hintOnly,
+  const { confirm, panel } = assertDeviceDeleteContract(session.contract, tab);
+  const deleteSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    tab === 'resident' ? 'residentDeviceDeleted' : 'vendorDeviceDeleted',
   );
-  options?.onRowPageResolved?.(resolvedPage);
+  const page = session.getPage();
+  await ensureFreshOwnerPanel(session, tab, entrySystemId, ownerId, options);
   const beforeSnapshot = await readOwnerDevicesSnapshotFromPage(
     page,
     tab,
     session.timeoutMs,
     options?.deadlineAt,
+    ownerId,
   );
   if (options?.verifyBefore !== undefined) {
     await options.verifyBefore(beforeSnapshot);
   }
+  const matchingDeviceIds = beforeSnapshot.devices
+    .filter((d) => d.device === deviceNumber)
+    .map((d) => d.deviceId)
+    .filter((id) => id !== '');
   await selectGridRowByKey(
     page,
     sel.deviceGridId,
@@ -1324,6 +1710,16 @@ export async function deleteDirectoryDevice(
     deviceNumber,
     session.timeoutMs,
     options?.deadlineAt,
+    undefined,
+    undefined,
+    {
+      hiddenId: sel.deviceNoHiddenId,
+      expectedValue: deviceNumber,
+      nonZeroHiddenId: sel.deviceIdHiddenId,
+      ownerHiddenId: sel.ownerIdHiddenId,
+      expectedOwnerValue: ownerId,
+      ...(matchingDeviceIds.length > 0 ? { allowedSecondaryValues: matchingDeviceIds } : {}),
+    },
   );
 
   const deleteBtn = page.locator(`#${sel.deviceDeleteBtnId}`);
@@ -1339,44 +1735,282 @@ export async function deleteDirectoryDevice(
     toDispatchOptions(
       `clicking #${sel.deviceDeleteBtnId}`,
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
-      options,
+      withStaleOnDispatch(session, tab, options),
       {
+        expectedSuccessMessage: panel.kind === 'panel' ? '' : deleteSuccessMessage,
         finalCheck: NO_FIELD_FINAL_CHECK,
         ...(confirmText !== undefined ? { confirmText } : {}),
       },
     ),
   );
 
-  if (panel.kind === 'button') {
-    const confirmYes = page.locator(`[id="${escapeCssAttrValue(panel.id)}"]`);
+  if (panel.kind === 'panel') {
     const confirmBudget: PageBudget = {
       deadlineAt: options?.deadlineAt,
       timeoutMs: session.timeoutMs,
-      action: `checking #${panel.id}`,
+      action: `checking #${panel.panelId}`,
     };
-    if (
-      (await locatorCount(confirmYes, confirmBudget)) > 0 &&
-      (await locatorIsVisible(confirmYes, confirmBudget))
-    ) {
+    const panelCheck = await pageEvaluate(
+      page,
+      ({
+        panelId,
+        expectedText,
+        confirmButtonId,
+        confirmButtonLabel,
+        cancelButtonId,
+        cancelButtonLabel,
+      }: {
+        panelId: string;
+        expectedText: string;
+        confirmButtonId: string;
+        confirmButtonLabel: string;
+        cancelButtonId: string;
+        cancelButtonLabel: string;
+      }) => {
+        const isVisible = (el: Element | null): boolean => {
+          if (!el || !(el instanceof HTMLElement)) {
+            return false;
+          }
+          if (typeof el.checkVisibility === 'function') {
+            return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          }
+          let cur: HTMLElement | null = el;
+          while (cur !== null) {
+            const style =
+              typeof window.getComputedStyle === 'function'
+                ? window.getComputedStyle(cur)
+                : cur.style;
+            if (style.display === 'none' || style.visibility === 'hidden') {
+              return false;
+            }
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+        const normalizePanelText = (el: Element | null): string => {
+          if (!el) {
+            return '';
+          }
+          const clone = el.cloneNode(true) as Element;
+          for (const br of clone.querySelectorAll('br')) {
+            br.replaceWith(' ');
+          }
+          return (clone.textContent ?? '').replace(/\s+/g, ' ').trim();
+        };
+        const isSubmitWithLabel = (el: Element | null, expectedLabel: string): boolean =>
+          el instanceof HTMLInputElement &&
+          el.type === 'submit' &&
+          el.value.trim().toLowerCase() === expectedLabel.trim().toLowerCase();
+        const panelEl = document.getElementById(panelId);
+        const confirmEl = document.getElementById(confirmButtonId);
+        const cancelEl = document.getElementById(cancelButtonId);
+        const rawText = normalizePanelText(panelEl);
+        const panelVisible = isVisible(panelEl);
+        const confirmVisible = Boolean(
+          panelEl && confirmEl && panelEl.contains(confirmEl) && isVisible(confirmEl),
+        );
+        const cancelVisible = Boolean(
+          panelEl && cancelEl && panelEl.contains(cancelEl) && isVisible(cancelEl),
+        );
+        const confirmMatches = isSubmitWithLabel(confirmEl, confirmButtonLabel);
+        const cancelMatches = isSubmitWithLabel(cancelEl, cancelButtonLabel);
+        if (
+          panelVisible &&
+          rawText === expectedText &&
+          confirmVisible &&
+          cancelVisible &&
+          confirmMatches &&
+          cancelMatches
+        ) {
+          return {
+            matched: true as const,
+            cancelSelector: null as string | null,
+            cancelIsSubmit: false,
+          };
+        }
+        if (cancelVisible && cancelMatches) {
+          return {
+            matched: false as const,
+            cancelSelector: `#${cancelButtonId}`,
+            cancelIsSubmit: true,
+          };
+        }
+        const fallbackCancel = Array.from(
+          document.querySelectorAll(
+            '[id*="DeviceDelete"] input[type="submit"], [id*="DeviceDelete"] input[type="button"]',
+          ),
+        ).find((el) => {
+          if (!(el instanceof HTMLInputElement) || !isVisible(el)) {
+            return false;
+          }
+          return el.value.trim().toLowerCase() === 'cancel';
+        });
+        return {
+          matched: false as const,
+          cancelSelector: fallbackCancel?.id ? `#${fallbackCancel.id}` : null,
+          cancelIsSubmit:
+            fallbackCancel instanceof HTMLInputElement && fallbackCancel.type === 'submit',
+        };
+      },
+      {
+        panelId: panel.panelId,
+        expectedText: panel.expectedText,
+        confirmButtonId: panel.confirmButtonId,
+        confirmButtonLabel: panel.confirmButtonLabel,
+        cancelButtonId: panel.cancelButtonId,
+        cancelButtonLabel: panel.cancelButtonLabel,
+      },
+      confirmBudget,
+    );
+    const cancelUnexpectedPanelAndReport = async (
+      cancelSelector: string | null,
+      cancelIsSubmit: boolean,
+    ): Promise<never> => {
+      let stillPresent: boolean | null = null;
+      let recheckError: string | undefined;
+      try {
+        if (cancelSelector !== null && !isPageUnusable(page)) {
+          if (cancelIsSubmit) {
+            await waitForAsyncPostBack(page, () => pageClick(page, cancelSelector, confirmBudget), {
+              timeoutMs: session.timeoutMs,
+              deadlineAt: options?.deadlineAt,
+            });
+          } else {
+            await pageClick(page, cancelSelector, confirmBudget);
+          }
+        }
+        await ensureFreshDirectoryTree(session, entrySystemId, {
+          refresh: true,
+          deadlineAt: options?.deadlineAt,
+        });
+        await ensureDirectoryTab(session, tab, options?.deadlineAt);
+        await selectGridRowByKey(
+          page,
+          sel.gridId,
+          OWNER_KEY,
+          ownerId,
+          session.timeoutMs,
+          options?.deadlineAt,
+          options?.hintPageIndex,
+          options?.hintOnly,
+        );
+        const afterCancelDevices = await readDirectoryDevicesFromPage(
+          page,
+          tab,
+          session.timeoutMs,
+          options?.deadlineAt,
+          ownerId,
+        );
+        stillPresent =
+          afterCancelDevices.filter((d) => d.device === deviceNumber).length ===
+          beforeSnapshot.devices.filter((d) => d.device === deviceNumber).length;
+      } catch (err) {
+        recheckError = err instanceof Error ? err.message : String(err);
+      }
+      const presenceText = stillPresent === null ? 'unknown' : String(stillPresent);
+      throw new DkCloudIncompleteReadError(
+        `Card delete for ${tab} directory code "${beforeSnapshot.directoryCode}" card "${deviceNumber}" did not show the expected confirmation panel "#${panel.panelId}" (card still present: ${presenceText}). Delete it manually in DK Cloud if needed.`,
+        {
+          reason: 'unexpected_device_delete_panel',
+          tab,
+          directoryCode: beforeSnapshot.directoryCode,
+          deviceNumber,
+          stillPresent,
+          ...(recheckError !== undefined ? { recheckError } : {}),
+          conflicts: [
+            {
+              kind: 'card',
+              directoryCode: beforeSnapshot.directoryCode,
+              fields: ['device'],
+            },
+          ],
+        },
+      );
+    };
+    if (!panelCheck.matched) {
+      await cancelUnexpectedPanelAndReport(panelCheck.cancelSelector, panelCheck.cancelIsSubmit);
+    }
+    const confirmBtn = page.locator(`[id="${escapeCssAttrValue(panel.confirmButtonId)}"]`);
+    try {
       await dispatchWrite(
         page,
-        { kind: 'click', locator: confirmYes },
+        { kind: 'click', locator: confirmBtn },
         toDispatchOptions(
-          `clicking #${panel.id}`,
+          `clicking #${panel.confirmButtonId}`,
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
-          options,
-          { finalCheck: NO_FIELD_FINAL_CHECK },
+          withStaleOnDispatch(session, tab, options),
+          {
+            expectedSuccessMessage: deleteSuccessMessage,
+            finalCheck: {
+              kind: 'deviceDeletePanel',
+              panelId: panel.panelId,
+              expectedText: panel.expectedText,
+              confirmButtonId: panel.confirmButtonId,
+              confirmButtonLabel: panel.confirmButtonLabel,
+              cancelButtonId: panel.cancelButtonId,
+              cancelButtonLabel: panel.cancelButtonLabel,
+            },
+          },
         ),
       );
+    } catch (err) {
+      if (
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'unexpected_device_delete_panel' &&
+        !isPageUnusable(page) &&
+        (options?.deadlineAt === undefined || Date.now() < options.deadlineAt)
+      ) {
+        const fallback = await pageEvaluate(
+          page,
+          (cancelBtnId: string) => {
+            const btn = document.getElementById(cancelBtnId);
+            if (btn instanceof HTMLInputElement && btn.value.trim().toLowerCase() === 'cancel') {
+              return { selector: `#${cancelBtnId}`, isSubmit: btn.type === 'submit' };
+            }
+            const alt = Array.from(
+              document.querySelectorAll(
+                '[id*="DeviceDelete"] input[type="submit"], [id*="DeviceDelete"] input[type="button"]',
+              ),
+            ).find(
+              (el): el is HTMLInputElement =>
+                el instanceof HTMLInputElement && el.value.trim().toLowerCase() === 'cancel',
+            );
+            return alt?.id
+              ? { selector: `#${alt.id}`, isSubmit: alt.type === 'submit' }
+              : { selector: null, isSubmit: false };
+          },
+          panel.cancelButtonId,
+          confirmBudget,
+        );
+        await cancelUnexpectedPanelAndReport(fallback.selector, fallback.isSubmit);
+      }
+      throw err;
     }
   }
 
+  // Confirm from a freshly loaded owner list so a stale owner row cannot block last-card delete or mask drift.
+  await ensureFreshDirectoryTree(session, entrySystemId, {
+    refresh: true,
+    deadlineAt: options?.deadlineAt,
+  });
+  await ensureDirectoryTab(session, tab, options?.deadlineAt);
+  await selectGridRowByKey(
+    page,
+    sel.gridId,
+    OWNER_KEY,
+    ownerId,
+    session.timeoutMs,
+    options?.deadlineAt,
+    options?.hintPageIndex,
+    options?.hintOnly,
+  );
   // A timeout here happens after dispatch, so the step stays indeterminate.
   const afterDevices = await readDirectoryDevicesFromPage(
     page,
     tab,
     session.timeoutMs,
     options?.deadlineAt,
+    ownerId,
   );
   if (!isMultisetAfterDelete(beforeSnapshot.devices, afterDevices, deviceNumber)) {
     throw new DkCloudIncompleteReadError(
@@ -1420,18 +2054,9 @@ export async function addResident(
   session: DoorKingSession,
   entrySystemId: string,
   input: ResidentInput,
-  initialDevice?: ResidentDeviceInput,
-  options?: MutatorOptions<Resident[]>,
+  options?: AddOwnerOptions<Resident[]>,
 ): Promise<void> {
-  await addOwner(
-    session,
-    'resident',
-    entrySystemId,
-    input,
-    readResidentsFromPage,
-    initialDevice,
-    options,
-  );
+  await addOwner(session, 'resident', entrySystemId, input, options);
 }
 
 /** Validates inputs and updates an existing resident record matched by `ID`. */
@@ -1574,10 +2199,7 @@ export async function getResidentSettings(
     timeoutMs: session.timeoutMs,
     action: 'reading resident settings',
   };
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
+  await ensureFreshDirectoryTree(session, entrySystemId, { deadlineAt: options?.deadlineAt });
   await waitForAsyncPostBack(
     page,
     () => pageClick(page, '#btn_Resident_Settings', settingsBudget),
@@ -1614,6 +2236,10 @@ export async function updateResidentSettings(
   patch: Partial<ResidentSettings>,
   options?: WriteDispatchOptions,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'residentSettingsSaved',
+  );
   assertMaxLength(
     'residentSettings.residentHeader',
     patch.residentHeader,
@@ -1630,10 +2256,7 @@ export async function updateResidentSettings(
     timeoutMs: session.timeoutMs,
     action: 'updating resident settings',
   };
-  await navigateTree(page, 'Resident', entrySystemId, {
-    timeoutMs: session.timeoutMs,
-    deadlineAt: options?.deadlineAt,
-  });
+  await ensureFreshDirectoryTree(session, entrySystemId, { deadlineAt: options?.deadlineAt });
   await waitForAsyncPostBack(
     page,
     () => pageClick(page, '#btn_Resident_Settings', settingsBudget),
@@ -1656,6 +2279,7 @@ export async function updateResidentSettings(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedFields.length > 0
             ? { kind: 'form', screen: 'ResidentSettings', fields: expectedFields }
@@ -1670,18 +2294,9 @@ export async function addVendor(
   session: DoorKingSession,
   entrySystemId: string,
   input: VendorInput,
-  initialDevice?: ResidentDeviceInput,
-  options?: MutatorOptions<Vendor[]>,
+  options?: AddOwnerOptions<Vendor[]>,
 ): Promise<void> {
-  await addOwner(
-    session,
-    'vendor',
-    entrySystemId,
-    input,
-    readVendorsFromPage,
-    initialDevice,
-    options,
-  );
+  await addOwner(session, 'vendor', entrySystemId, input, options);
 }
 
 /** Validates inputs and updates an existing vendor record matched by `ID`. */

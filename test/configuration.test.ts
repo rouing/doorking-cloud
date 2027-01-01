@@ -313,7 +313,8 @@ function createFakeConfigEnv(opts?: {
     new FakeInput('chkHolidaysForSecurityLevels', {
       type: 'checkbox',
       checked: false,
-      onclick: "if (!confirm('Convert TZ4 to holidays?')) return false;",
+      onclick:
+        "securityLevelWarning(this);setTimeout('__doPostBack(\\'chkHolidaysForSecurityLevels\\',\\'\\')', 0)",
     }),
     new FakeInput('txtHoliday_1', { value: 'New Year' }),
     new FakeSelect('ddlMonth_1', { value: '01' }),
@@ -386,6 +387,12 @@ function createFakeConfigEnv(opts?: {
   const fakeWindow = {
     Page_IsValid: true,
     Page_Validators: [],
+    securityLevelWarning: function securityLevelWarning(ctl: { checked: boolean; value: string }) {
+      // prettier-ignore
+      if (ctl.checked && !confirm('Enabling Holidays for Security Levels will make\nTZ4 the Holiday schedule on All Security Levels.\nAre you sure?')) {
+        ctl.value = 'cancelled';
+      }
+    },
     addEventListener: () => {},
     removeEventListener: () => {},
     getComputedStyle: () => ({ display: 'block', visibility: 'visible', color: 'rgb(0,0,0)' }),
@@ -542,6 +549,7 @@ function createFakeConfigEnv(opts?: {
       clicks.push({ selector, trial: false });
       opts?.onClick?.(selector, false);
       if (id && el instanceof FakeInput && el.type === 'checkbox') {
+        el.checked = !el.checked;
         if (el.onclick && /confirm\('([^']*)'\)/.test(el.onclick)) {
           const match = /confirm\('([^']*)'\)/.exec(el.onclick);
           dialogListener?.({
@@ -550,8 +558,19 @@ function createFakeConfigEnv(opts?: {
             accept: async () => {},
             dismiss: async () => {},
           });
+        } else if (
+          el.checked &&
+          el.onclick?.includes('securityLevelWarning(this)') &&
+          dialogListener !== null
+        ) {
+          dialogListener({
+            type: () => 'confirm',
+            message: () =>
+              'Enabling Holidays for Security Levels will make\nTZ4 the Holiday schedule on All Security Levels.\nAre you sure?',
+            accept: async () => {},
+            dismiss: async () => {},
+          });
         }
-        el.checked = !el.checked;
       }
       fireEndRequest(el);
     };
@@ -1311,8 +1330,8 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
       expectedReason: string;
     }> = [
       {
-        label: 'unset production contract refuses toggle',
-        contract: PRODUCTION_PORTAL_CONTRACT,
+        label: 'unset holidayToggleConfirm refuses toggle',
+        contract: { ...SYNTHETIC_PORTAL_CONTRACT, holidayToggleConfirm: null },
         onclick: "if (!confirm('Convert TZ4 to holidays?')) return false;",
         expectedReason: 'portal_contract_unverified',
       },
@@ -1404,8 +1423,29 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
     );
     assert.equal(noneDispatched, 2);
 
-    // Unchanged toggle skips contract check even on PRODUCTION_PORTAL_CONTRACT.
-    const unchangedEnv = createFakeConfigEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
+    // Unproven holidayScheduleSaved refuses before clicking on PRODUCTION_PORTAL_CONTRACT.
+    const prodEnv = createFakeConfigEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
+    await assert.rejects(
+      () =>
+        updateHolidaySchedule(prodEnv.session, '10001', {
+          holidaysForSecurityLevels: false,
+          holidays: [],
+        }),
+      (err: unknown) =>
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'portal_contract_unverified',
+    );
+
+    // Once holidayScheduleSaved is proven, an unchanged toggle still skips holidayToggleConfirm.
+    const unchangedEnv = createFakeConfigEnv({
+      contract: {
+        ...PRODUCTION_PORTAL_CONTRACT,
+        acceptedSuccessMessages: {
+          ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+          holidayScheduleSaved: '',
+        },
+      },
+    });
     await updateHolidaySchedule(unchangedEnv.session, '10001', {
       holidaysForSecurityLevels: false,
       holidays: [],
@@ -1882,7 +1922,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
   test('W-12 & Y-6: missing screens time out with TIMEOUT and ScheduledTransfers renders all controls', async () => {
     const session = await openMockSession(browser, portal.baseUrl, 500);
     try {
-      const sched = await getScheduledTransfers(session);
+      const sched = await getScheduledTransfers(session, '10001');
       assert.equal(sched.slots.length, 4);
       assert.deepEqual(getActiveSendSlots(sched, '10001'), ['A']);
 
@@ -1915,6 +1955,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         SYNTHETIC_PORTAL_CONTRACT,
       );
       try {
+        // ON asks with TZ4 wording and reads back checked = true.
         let dispatched = 0;
         await updateHolidaySchedule(
           dialogSession,
@@ -1927,8 +1968,99 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
           },
         );
         assert.equal(dispatched, 2);
+        assert.equal(portal.state.holidaysForSecurityLevels, true);
+
+        // OFF asks no dialog and reads back checked = false.
+        await updateHolidaySchedule(
+          dialogSession,
+          '10001',
+          { holidaysForSecurityLevels: false, holidays: [] },
+          {
+            onDispatch: () => {
+              dispatched += 1;
+            },
+          },
+        );
+        assert.equal(dispatched, 4);
+        assert.equal(portal.state.holidaysForSecurityLevels, false);
+
+        // Changed wording is detected before clicking (zero dispatch, zero toggle).
+        portal.state.holidayToggleWordingOverride = 'Changed holiday prompt?';
+        let wordingDispatched = 0;
+        await assert.rejects(
+          () =>
+            updateHolidaySchedule(
+              dialogSession,
+              '10001',
+              { holidaysForSecurityLevels: true, holidays: [] },
+              {
+                onDispatch: () => {
+                  wordingDispatched += 1;
+                },
+              },
+            ),
+          (err: unknown) =>
+            err instanceof DkCloudIncompleteReadError &&
+            err.details?.reason === 'unexpected_confirm_text',
+        );
+        assert.equal(wordingDispatched, 0);
+        assert.equal(portal.state.holidaysForSecurityLevels, false);
+        portal.state.holidayToggleWordingOverride = undefined;
       } finally {
+        portal.state.holidayToggleWordingOverride = undefined;
         await dialogSession.close();
+      }
+
+      // Missing handler fails closed before clicking.
+      portal.state.holidaysForSecurityLevels = false;
+      portal.state.holidayToggleDialog = false;
+      const missingHandlerSession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        5000,
+        SYNTHETIC_PORTAL_CONTRACT,
+      );
+      try {
+        await assert.rejects(
+          () =>
+            updateHolidaySchedule(missingHandlerSession, '10001', {
+              holidaysForSecurityLevels: true,
+              holidays: [],
+            }),
+          DkCloudIncompleteReadError,
+        );
+      } finally {
+        await missingHandlerSession.close();
+      }
+
+      // Missing dialog with the live handler intact fails closed after click.
+      portal.state.holidaysForSecurityLevels = false;
+      portal.state.holidayToggleDialog = true;
+      const suppressedDialogSession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        5000,
+        SYNTHETIC_PORTAL_CONTRACT,
+      );
+      try {
+        await suppressedDialogSession
+          .getPage()
+          .context()
+          .addInitScript(() => {
+            window.confirm = () => true;
+          });
+        await assert.rejects(
+          () =>
+            updateHolidaySchedule(suppressedDialogSession, '10001', {
+              holidaysForSecurityLevels: true,
+              holidays: [],
+            }),
+          (err: unknown) =>
+            err instanceof DkCloudTransportError &&
+            /Expected portal confirmation dialog did not appear/.test(err.message),
+        );
+      } finally {
+        await suppressedDialogSession.close();
       }
 
       portal.state.holidaysForSecurityLevels = false;
@@ -2085,6 +2217,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         () =>
           updateScheduledTransfers(
             session,
+            '10001',
             { systems: [{ entrySystemId: '10001', enabled: true }] },
             {
               onDispatch: () => {

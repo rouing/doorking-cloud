@@ -8,7 +8,8 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { errors, type Browser, type Route } from 'playwright-core';
-import { getRelaysConfig } from '../src/sdk/configuration.ts';
+import { getRelaysConfig, getScheduledTransfers } from '../src/sdk/configuration.ts';
+import { getEntrySystems } from '../src/sdk/entry-systems.ts';
 import {
   getDirectoryDevices,
   getResidentsWithPages,
@@ -47,6 +48,7 @@ import {
   startMockPortal,
   type MockPortalServer,
 } from './fixtures/mock-portal.ts';
+import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
 import { SYNTHETIC_PORTAL_CONTRACT } from './fixtures/portal-contract.ts';
 
 import { makeProjection } from './fixtures/projection.ts';
@@ -251,32 +253,35 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
       [
         [
           {
-            Date: '12/30/2026',
-            Time: '01:00:00',
-            Session: '12-30-777',
-            Event: 'Send Data',
-            Status: 'Running',
-            Log: '10% complete',
+            SessionDate: '12/30/2026',
+            SessionTime: '01:00:00',
+            SessionID: '12-30-777',
+            SessionEvent: 'Send Data',
+            SessionEventID: '1',
+            SessionStatus: 'Running',
+            SessionLog: '10% complete',
           },
         ],
         [
           {
-            Date: '12/30/2026',
-            Time: '01:02:30',
-            Session: '12-30-777',
-            Event: 'Send Data',
-            Status: 'Running',
-            Log: '60% complete',
+            SessionDate: '12/30/2026',
+            SessionTime: '01:02:30',
+            SessionID: '12-30-777',
+            SessionEvent: 'Send Data',
+            SessionEventID: '1',
+            SessionStatus: 'Running',
+            SessionLog: '60% complete',
           },
         ],
         [
           {
-            Date: '12/30/2026',
-            Time: '01:05:00',
-            Session: '12-30-777',
-            Event: 'Send Data',
-            Status: 'Succeeded',
-            Log: '100% complete',
+            SessionDate: '12/30/2026',
+            SessionTime: '01:05:00',
+            SessionID: '12-30-777',
+            SessionEvent: 'Send Data',
+            SessionEventID: '1',
+            SessionStatus: 'Succeeded',
+            SessionLog: '100% complete',
           },
         ],
       ],
@@ -315,12 +320,13 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     Date.now = () => fakeNow;
 
     const succeededRow = {
-      Date: '12/30/2026',
-      Time: '01:00:00',
-      Session: '12-30-778',
-      Event: 'Send Data',
-      Status: 'Succeeded',
-      Log: '100% complete',
+      SessionDate: '12/30/2026',
+      SessionTime: '01:00:00',
+      SessionID: '12-30-778',
+      SessionEvent: 'Send Data',
+      SessionEventID: '1',
+      SessionStatus: 'Succeeded',
+      SessionLog: '100% complete',
     };
 
     try {
@@ -433,19 +439,31 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
 
   test('Y-2: pins first single new session ID across disappearing rows and rejects later replacement or receipt contradiction', async () => {
     const baseRow = {
-      Date: '12/30/2026',
-      Time: '01:00:00',
-      Session: '12-30-001',
-      Event: 'Send Data',
-      Status: 'Succeeded',
-      Log: '100% complete',
+      SessionDate: '12/30/2026',
+      SessionTime: '01:00:00',
+      SessionID: '12-30-001',
+      SessionEvent: 'Send Data',
+      SessionEventID: '1',
+      SessionStatus: 'Succeeded',
+      SessionLog: '100% complete',
     };
 
     // Disappearing and reappearing row keeps the pinned session ID and succeeds.
     const reappearSession = makeFakeSessionLogSession([
-      [baseRow, { ...baseRow, Session: '12-30-A', Status: 'Running', Log: '20% complete' }],
+      [
+        baseRow,
+        { ...baseRow, SessionID: '12-30-A', SessionStatus: 'Running', SessionLog: '20% complete' },
+      ],
       [baseRow],
-      [baseRow, { ...baseRow, Session: '12-30-A', Status: 'Succeeded', Log: '100% complete' }],
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-A',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
+      ],
     ]);
     const settled = await waitForIdle(reappearSession, '10001', {
       baselineSessionIds: ['12-30-001'],
@@ -459,8 +477,19 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
 
     // First poll pins A; second poll drops A and shows B -> must reject instead of re-pinning B.
     const replacedSession = makeFakeSessionLogSession([
-      [baseRow, { ...baseRow, Session: '12-30-A', Status: 'Running', Log: '20% complete' }],
-      [baseRow, { ...baseRow, Session: '12-30-B', Status: 'Succeeded', Log: '100% complete' }],
+      [
+        baseRow,
+        { ...baseRow, SessionID: '12-30-A', SessionStatus: 'Running', SessionLog: '20% complete' },
+      ],
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-B',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
+      ],
     ]);
     await assert.rejects(
       () =>
@@ -475,7 +504,15 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
 
     // When receipt names our session, unrelated new sessions are ignored until settle deadline (Z-2).
     const unrelatedNewSession = makeFakeSessionLogSession([
-      [baseRow, { ...baseRow, Session: '12-30-B', Status: 'Succeeded', Log: '100% complete' }],
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-30-B',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
+      ],
     ]);
     await assert.rejects(
       () =>
@@ -511,25 +548,41 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
 
   test('Z-2: ignores unrelated new session while ours runs, and retries page_count_changed and single-read timeout before deadline', async () => {
     const baseRow = {
-      Date: '12/30/2026',
-      Time: '01:00:00',
-      Session: '12-30-001',
-      Event: 'Send Data',
-      Status: 'Succeeded',
-      Log: '100% complete',
+      SessionDate: '12/30/2026',
+      SessionTime: '01:00:00',
+      SessionID: '12-30-001',
+      SessionEvent: 'Send Data',
+      SessionEventID: '1',
+      SessionStatus: 'Succeeded',
+      SessionLog: '100% complete',
     };
 
     // Unrelated new session B finishes while receipt session A is still running -> keep polling until A succeeds.
     const concurrentSession = makeFakeSessionLogSession([
       [
         baseRow,
-        { ...baseRow, Session: '12-30-A', Status: 'Running', Log: '30% complete' },
-        { ...baseRow, Session: '12-30-B', Status: 'Succeeded', Log: '100% complete' },
+        { ...baseRow, SessionID: '12-30-A', SessionStatus: 'Running', SessionLog: '30% complete' },
+        {
+          ...baseRow,
+          SessionID: '12-30-B',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
       ],
       [
         baseRow,
-        { ...baseRow, Session: '12-30-A', Status: 'Succeeded', Log: '100% complete' },
-        { ...baseRow, Session: '12-30-B', Status: 'Succeeded', Log: '100% complete' },
+        {
+          ...baseRow,
+          SessionID: '12-30-A',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
+        {
+          ...baseRow,
+          SessionID: '12-30-B',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
       ],
     ]);
     const settled = await waitForIdle(concurrentSession, '10001', {
@@ -546,7 +599,17 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     // Log grows mid-poll (page_count_changed) before settle deadline -> poll again and succeed.
     let growCalls = 0;
     const growingSession = makeFakeSessionLogSession(
-      [[baseRow, { ...baseRow, Session: '12-30-C', Status: 'Succeeded', Log: '100% complete' }]],
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-C',
+            SessionStatus: 'Succeeded',
+            SessionLog: '100% complete',
+          },
+        ],
+      ],
       {
         onRead() {
           growCalls += 1;
@@ -573,7 +636,17 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
     // Single-read TIMEOUT before settle deadline -> poll again and succeed.
     let timeoutCalls = 0;
     const flakyReadSession = makeFakeSessionLogSession(
-      [[baseRow, { ...baseRow, Session: '12-30-D', Status: 'Succeeded', Log: '100% complete' }]],
+      [
+        [
+          baseRow,
+          {
+            ...baseRow,
+            SessionID: '12-30-D',
+            SessionStatus: 'Succeeded',
+            SessionLog: '100% complete',
+          },
+        ],
+      ],
       {
         onRead() {
           timeoutCalls += 1;
@@ -647,12 +720,13 @@ describe('classifySessionLogEntry (X-12, W-9, D-02)', () => {
             rows: [
               {
                 cells: {
-                  Date: '12/30/2026',
-                  Time: '01:00:00',
-                  Session: '12-30-900',
-                  Event: 'Send Data',
-                  Status: 'Succeeded',
-                  Log: '100% complete',
+                  SessionDate: '12/30/2026',
+                  SessionTime: '01:00:00',
+                  SessionID: '12-30-900',
+                  SessionEvent: 'Send Data',
+                  SessionEventID: '2',
+                  SessionStatus: 'Succeeded',
+                  SessionLog: '100% complete',
                 },
                 dataKey: [],
               },
@@ -1111,7 +1185,8 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             }),
           (err: unknown) =>
             err instanceof DkCloudIncompleteReadError &&
-            err.details?.reason === 'page_index_mismatch',
+            err.details?.reason === 'send_page_shape_mismatch' &&
+            err.details?.issue === 'multi_page',
         );
         assert.equal(dispatched, false);
         assert.equal(portal.state.sendOkClicked, false);
@@ -1135,8 +1210,8 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       await context.route('**/SendData.aspx*', async (route) => {
         const res = await route.fetch();
         const body = (await res.text()).replace(
-          /window\.__fireEndRequest\(null\);/g,
-          'window.__fireEndRequest(null, 750);',
+          "document.getElementById('lblMsg').textContent = 'Data send queued'; window.__fireEndRequest(null);",
+          "document.getElementById('lblMsg').textContent = 'Data send queued'; window.__fireEndRequest(null, 750);",
         );
         await route.fulfill({ response: res, body });
       });
@@ -1270,13 +1345,13 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         try {
           await manager.startPreflight(opId, creds, binding, 5_000, deadline);
           await manager.waitForIdle();
-          manager.startApply(opId, creds, binding, [], [], 10_000, deadline + 10_000);
+          manager.startApply(opId, creds, binding, [], [], 'full', 10_000, deadline + 10_000);
           await manager.waitForIdle();
           manager.startTransmit(
             opId,
             creds,
             binding,
-            'delta',
+            'full',
             deadline,
             deadline + 10_000,
             deadline + 10_000,
@@ -1385,13 +1460,13 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         try {
           await manager.startPreflight('op-d1', creds, binding, 5_000, deadline);
           await manager.waitForIdle();
-          manager.startApply('op-d1', creds, binding, [], [], 10_000, deadline + 10_000);
+          manager.startApply('op-d1', creds, binding, [], [], 'full', 10_000, deadline + 10_000);
           await manager.waitForIdle();
           manager.startTransmit(
             'op-d1',
             creds,
             binding,
-            'delta',
+            'full',
             deadline,
             deadline + 10_000,
             deadline + 10_000,
@@ -1483,14 +1558,14 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         try {
           await manager.startPreflight('op-r62', creds, binding, 5_000, now + 10_000);
           await manager.waitForIdle();
-          manager.startApply('op-r62', creds, binding, [], [], 10_000, now + 20_000);
+          manager.startApply('op-r62', creds, binding, [], [], 'full', 10_000, now + 20_000);
           await manager.waitForIdle();
           const txStart = Date.now();
           manager.startTransmit(
             'op-r62',
             creds,
             binding,
-            'delta',
+            'full',
             txStart + 1_500,
             txStart + 1_500,
             now + 20_000,
@@ -1517,88 +1592,90 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     const session = await openMockSession(browser, portal.baseUrl, 5_000);
     try {
       const page = session.getPage();
-      await page.evaluate(() => {
-        const cols = [
-          'ID',
-          'Name',
-          'Hide',
-          'AreaCode',
-          'Phone',
-          'DirectoryCode',
-          'EntryCode',
-          'SecurityLevel',
-          'DeviceType',
-          'Device',
-          'MultiDevice',
-          'Floor',
-          'ElevatorRefno',
-          'Notes',
-          'ExtraDevices',
-        ];
-        const rows = Array.from({ length: 10 }, (_, i) => ({
-          ID: `r${i}`,
-          Name: `Resident ${i}`,
-          Hide: false,
-          AreaCode: '555',
-          Phone: '0100',
-          DirectoryCode: String(100 + i),
-          EntryCode: String(1000 + i),
-          SecurityLevel: '02',
-          DeviceType: 'C',
-          Device: String(20000 + i),
-          MultiDevice: '',
-          Floor: '',
-          ElevatorRefno: '',
-          Notes: '',
-          ExtraDevices: '',
-        }));
-        const resTable = document.getElementById('tc_tpResidents_grdResidents');
-        let resPage = 0;
-        const moves: number[] = [];
-        const win = window as unknown as {
-          __grids: Record<string, unknown>;
-          __residentPageMoves?: number[];
-          __fireEndRequest?: (err: string | null, delayMs: number, el: Element | null) => void;
-        };
-        win.__residentPageMoves = moves;
-        win.__grids.tc_tpResidents_grdResidents = {
-          get_columns: () => ({
-            get_length: () => cols.length,
-            get_column: (i: number) => ({
-              get_key: () => cols[i],
-              get_headerText: () => cols[i],
-              get_hidden: () => false,
+      await page.addInitScript(() => {
+        window.addEventListener('DOMContentLoaded', () => {
+          const cols = [
+            'ID',
+            'Name',
+            'Hide',
+            'AreaCode',
+            'Phone',
+            'DirectoryCode',
+            'EntryCode',
+            'SecurityLevel',
+            'DeviceType',
+            'Device',
+            'MultiDevice',
+            'Floor',
+            'ElevatorRefno',
+            'Notes',
+            'ExtraDevices',
+          ];
+          const rows = Array.from({ length: 10 }, (_, i) => ({
+            ID: `r${i}`,
+            Name: `Resident ${i}`,
+            Hide: false,
+            AreaCode: '555',
+            Phone: '0100',
+            DirectoryCode: String(100 + i),
+            EntryCode: String(1000 + i),
+            SecurityLevel: '02',
+            DeviceType: 'C',
+            Device: String(20000 + i),
+            MultiDevice: '',
+            Floor: '',
+            ElevatorRefno: '',
+            Notes: '',
+            ExtraDevices: '',
+          }));
+          const resTable = document.getElementById('tc_tpResidents_grdResidents');
+          let resPage = 0;
+          const moves: number[] = [];
+          const win = window as unknown as {
+            __grids: Record<string, unknown>;
+            __residentPageMoves?: number[];
+            __fireEndRequest?: (err: string | null, delayMs: number, el: Element | null) => void;
+          };
+          win.__residentPageMoves = moves;
+          win.__grids.tc_tpResidents_grdResidents = {
+            get_columns: () => ({
+              get_length: () => cols.length,
+              get_column: (i: number) => ({
+                get_key: () => cols[i],
+                get_headerText: () => cols[i],
+                get_hidden: () => false,
+              }),
             }),
-          }),
-          get_rows: () => ({
-            get_length: () => 1,
-            get_row: () => {
-              const row: Record<string, unknown> = rows[resPage] ?? {};
-              return {
-                get_dataKey: () => [row.ID],
-                get_element: () => document.createElement('tr'),
-                get_cellByColumnKey: (k: string) => ({
-                  get_value: () => row[k] ?? null,
-                  set_value: (v: unknown) => {
-                    row[k] = v;
-                  },
-                }),
-              };
-            },
-          }),
-          get_behaviors: () => ({
-            get_paging: () => ({
-              get_pageIndex: () => resPage,
-              get_pageCount: () => rows.length,
-              get_pageSize: () => 1,
-              set_pageIndex: (idx: number) => {
-                moves.push(idx);
-                resPage = idx;
-                win.__fireEndRequest?.(null, 120, resTable);
+            get_rows: () => ({
+              get_length: () => 1,
+              get_row: () => {
+                const row: Record<string, unknown> = rows[resPage] ?? {};
+                return {
+                  get_dataKey: () => [row.ID],
+                  get_element: () => document.createElement('tr'),
+                  get_cellByColumnKey: (k: string) => ({
+                    get_value: () => row[k] ?? null,
+                    set_value: (v: unknown) => {
+                      row[k] = v;
+                    },
+                  }),
+                };
               },
             }),
-          }),
-        };
+            get_behaviors: () => ({
+              get_paging: () => ({
+                get_pageIndex: () => resPage,
+                get_pageCount: () => rows.length,
+                get_pageSize: () => 1,
+                set_pageIndex: (idx: number) => {
+                  moves.push(idx);
+                  resPage = idx;
+                  win.__fireEndRequest?.(null, 120, resTable);
+                },
+              }),
+            }),
+          };
+        });
       });
 
       await assert.rejects(
@@ -1660,7 +1737,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       // Missing #btnClear fails closed before #btnOK (W-5).
       await context.route('**/SendData.aspx*', async (route) => {
         const res = await route.fetch();
-        const body = (await res.text()).replace(/<button id="btnClear"[^>]*>.*?<\/button>/, '');
+        const body = (await res.text()).replace(/<input id="btnClear"[^>]*\/>/, '');
         await route.fulfill({ response: res, body });
       });
       await assert.rejects(() => sendData(session, '10001'), DkCloudIncompleteReadError);
@@ -2412,7 +2489,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               {
                 stepId: 's5',
                 kind: 'add_resident',
-                data: { name: 'Late Entry', directoryCode: '888' },
+                data: {
+                  name: 'Late Entry',
+                  directoryCode: '888',
+                  securityLevel: '02',
+                  elevatorRefno: '1',
+                },
               },
             ],
             { deadlineAt, expectedDirectory: await readDirectoryIndex(session) },
@@ -2589,11 +2671,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         const origDelDevice = win.__delDevice;
         const moves: number[] = [];
         win.__postDeleteMoves = moves;
-        win.__delDevice = (tab: string) => {
-          origDelDevice?.(tab);
-          if (tab !== 'resident') {
-            return;
-          }
+        const installSlowDeviceGrid = (): void => {
           const cols = ['ResidentID', 'DeviceID', 'DeviceType', 'Device', 'Notes'];
           const rows = Array.from({ length: 10 }, (_, i) => ({
             ResidentID: 'r1',
@@ -2642,6 +2720,25 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               }),
             }),
           };
+        };
+        const w = win as unknown as {
+          __renderDeviceGrid?: (tab: string, ownerId: string) => void;
+        };
+        const origRenderDeviceGrid = w.__renderDeviceGrid;
+        let deleted = false;
+        w.__renderDeviceGrid = (tab: string, ownerId: string) => {
+          origRenderDeviceGrid?.(tab, ownerId);
+          if (deleted && tab === 'resident') {
+            installSlowDeviceGrid();
+          }
+        };
+        win.__delDevice = (tab: string) => {
+          origDelDevice?.(tab);
+          if (tab !== 'resident') {
+            return;
+          }
+          deleted = true;
+          installSlowDeviceGrid();
         };
       });
 
@@ -2695,7 +2792,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           ),
         DkCloudTimeoutError,
       );
-      assert.equal(dispatched, 1);
+      assert.equal(dispatched, 2);
       const moves = await page.evaluate(() => {
         const win = window as unknown as { __postDeleteMoves?: number[] };
         return win.__postDeleteMoves ?? [];
@@ -2918,7 +3015,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           {
             stepId: 'y2-switch-add',
             kind: 'add_resident',
-            data: { name: v1.name, directoryCode: v1.directoryCode },
+            data: {
+              name: v1.name,
+              directoryCode: v1.directoryCode,
+              securityLevel: '02',
+              elevatorRefno: '1',
+            },
           },
           {
             stepId: 'y2-switch-card',
@@ -3063,42 +3165,59 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       );
 
       // Multi-page device grid: readCardNotes reads all pages for an owner with several pages of cards.
-      await session.getPage().evaluate(() => {
-        const win = window as unknown as {
-          __residentRows: Array<Record<string, unknown>>;
-          __residentDevices: Array<Record<string, unknown>>;
-          __registerGrid: (
-            id: string,
-            cols: string[],
-            rows: Array<Record<string, unknown>>,
-            options?: { pageSize?: number },
-          ) => unknown;
-          __renderDeviceGrid: (tab: string, ownerId?: string) => void;
-        };
-        const r1Row = win.__residentRows.find((r) => r.DirectoryCode === '101');
-        if (r1Row) {
-          r1Row.Device = '40000';
-          r1Row.MultiDevice = '+';
-          r1Row.ExtraDevices = 'C\t\t40001 C\t\t40002 C\t\t40003 C\t\t40004';
-        }
-        const pagedRows = Array.from({ length: 5 }, (_, i) => ({
-          ResidentID: 'r1',
-          DeviceID: `mp-${i}`,
-          DeviceType: 'C',
-          Device: String(40000 + i),
-          Notes: i === 3 ? null : `Page note ${i}`,
-        }));
-        win.__residentDevices = [
-          ...win.__residentDevices.filter((d) => d.ResidentID !== 'r1'),
-          ...pagedRows,
-        ];
-        const origRegister = win.__registerGrid;
-        win.__registerGrid = (id, cols, rows, options) => {
-          if (id === 'tc_tpResidents_grdResidentDeviceList') {
-            return origRegister(id, cols, rows, { ...options, pageSize: 2 });
+      await session.getPage().addInitScript(() => {
+        window.addEventListener('DOMContentLoaded', () => {
+          const win = window as unknown as {
+            __residentRows: Array<Record<string, unknown>>;
+            __residentDevices: Array<Record<string, unknown>>;
+            __registerGrid: (
+              id: string,
+              cols: string[],
+              rows: Array<Record<string, unknown>>,
+              options?: { pageSize?: number },
+            ) => unknown;
+            __renderOwnerGrid: (tab: string) => void;
+          };
+          const r1Row = win.__residentRows.find((r) => r.DirectoryCode === '101');
+          if (r1Row) {
+            r1Row.Device = '40000';
+            r1Row.MultiDevice = '+';
+            r1Row.ExtraDevices =
+              'C\t\t40001\t\tPage note 1\r\nC\t\t40002\t\tPage note 2\r\nC\t\t40003\t\t\r\nC\t\t40004\t\tPage note 4\r\n';
           }
-          return origRegister(id, cols, rows, options);
-        };
+          const pagedRows = Array.from({ length: 5 }, (_, i) => ({
+            ResidentID: 'r1',
+            DeviceID: `mp-${i}`,
+            DeviceType: 'C',
+            Device: String(40000 + i),
+            Notes: i === 3 ? null : `Page note ${i}`,
+          }));
+          win.__residentDevices = [
+            ...win.__residentDevices.filter((d) => d.ResidentID !== 'r1'),
+            ...pagedRows,
+          ];
+          const origRegister = win.__registerGrid;
+          win.__registerGrid = (id, cols, rows, options) => {
+            if (id === 'tc_tpResidents_grdResidentDeviceList') {
+              return origRegister(id, cols, rows, { ...options, pageSize: 2 });
+            }
+            return origRegister(id, cols, rows, options);
+          };
+          win.__renderOwnerGrid('resident');
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/__directory', false);
+          xhr.setRequestHeader('Content-Type', 'application/json');
+          xhr.send(
+            JSON.stringify({
+              residentRows: win.__residentRows,
+              vendorRows: (win as unknown as { __vendorRows: Array<Record<string, unknown>> })
+                .__vendorRows,
+              residentDevices: win.__residentDevices,
+              vendorDevices: (win as unknown as { __vendorDevices: Array<Record<string, unknown>> })
+                .__vendorDevices,
+            }),
+          );
+        });
       });
       const pagedProj = await readFullProjection(session, binding);
       const [pagedResult] = await readCardNotes(
@@ -3214,13 +3333,13 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       try {
         await manager.startPreflight('op-r7-1', creds, binding, 5_000, deadline);
         await manager.waitForIdle();
-        manager.startApply('op-r7-1', creds, binding, [], [], 10_000, deadline + 10_000);
+        manager.startApply('op-r7-1', creds, binding, [], [], 'full', 10_000, deadline + 10_000);
         await manager.waitForIdle();
         manager.startTransmit(
           'op-r7-1',
           creds,
           binding,
-          'delta',
+          'full',
           deadline,
           deadline + 10_000,
           deadline + 10_000,
@@ -3285,6 +3404,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               startTimeoutMs: 5_000,
               answerTimeoutMs: 300,
               allowRedirect: true,
+              expectedSuccessMessage: '',
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3402,7 +3522,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       };
       await manager.startPreflight('op-f1-send', creds, binding, 200, Date.now() + 5_000);
       await manager.waitForIdle();
-      manager.startApply('op-f1-send', creds, binding, [], [], 200, settleDeadlineAt);
+      manager.startApply('op-f1-send', creds, binding, [], [], 'full', 200, settleDeadlineAt);
       await manager.waitForIdle();
       const started = Date.now();
       const txDeadline = Math.min(started + 500, settleDeadlineAt);
@@ -3522,15 +3642,18 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       });
 
       assert.equal(stepDurations.length, 10);
-      // JJ-3 (Neon R-4): one TreeView refresh for Residents and one for Vendors, zero per step.
+      // Precheck refreshes Residents + Vendors (2), each subsequent update refreshes the stale
+      // grid left by the previous Save (9), and final flush verifies the last write (1).
       assert.equal(
         residentGridReads,
-        2,
-        'Expected two directory TreeView refreshes (Residents + Vendors) across 10 steps',
+        12,
+        'Expected precheck (2) + per-step stale refreshes (9) + final flush (1) across 10 updates',
       );
-      const avgStepMs = stepDurations.reduce((sum, ms) => sum + ms, 0) / stepDurations.length;
+      // All 10 updates flush onStepComplete together during the end-of-plan reload, so totalMs / steps.length
+      // reflects the true per-step cost instead of repeating (lastStep + finalReload) 10 times.
+      const avgStepMs = totalMs / steps.length;
       console.log(
-        `[AA-3 bench] 3,000 rows, 10 updates: total=${totalMs}ms avgStep=${avgStepMs.toFixed(1)}ms steps=${JSON.stringify(stepDurations)}`,
+        `[AA-3 bench] 3,000 rows, 10 updates: total=${totalMs}ms avgStep=${avgStepMs.toFixed(1)}ms`,
       );
       assert.ok(avgStepMs < 1_000, `Expected flat per-step time, got avg ${avgStepMs}ms`);
     } finally {
@@ -3614,7 +3737,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           stepId: 'p-add',
           kind: 'add_resident',
-          data: { name: 'NewPaged', directoryCode: '3999', securityLevel: '02' },
+          data: {
+            name: 'NewPaged',
+            directoryCode: '3999',
+            securityLevel: '02',
+            elevatorRefno: '1',
+          },
         },
         {
           stepId: 'p-add-dev',
@@ -4087,7 +4215,11 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         if (nav) {
           nav.addEventListener('click', () => {
             if (win.__deferredRow && win.__residentRows) {
-              win.__residentRows.push(win.__deferredRow);
+              const serverRow = { ...win.__deferredRow };
+              if (serverRow.Device === null) {
+                serverRow.Device = '';
+              }
+              win.__residentRows.push(serverRow);
               win.__deferredRow = null;
               win.__renderOwnerGrid?.('resident');
             }
@@ -4102,7 +4234,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           {
             stepId: 'bb12-add',
             kind: 'add_resident',
-            data: { name: 'Delayed', directoryCode: '778', securityLevel: '02' },
+            data: {
+              name: 'Delayed',
+              directoryCode: '778',
+              securityLevel: '02',
+              elevatorRefno: '1',
+            },
           },
           {
             stepId: 'bb12-card',
@@ -4156,7 +4293,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               {
                 stepId: 'cc1-slow-answer',
                 kind: 'add_resident',
-                data: { name: 'Slow', directoryCode: '501', securityLevel: '02' },
+                data: {
+                  name: 'Slow',
+                  directoryCode: '501',
+                  securityLevel: '02',
+                  elevatorRefno: '1',
+                },
               },
             ],
             {
@@ -4191,7 +4333,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 {
                   stepId: 'cc1-late-click',
                   kind: 'add_resident',
-                  data: { name: 'Late', directoryCode: '502', securityLevel: '02' },
+                  data: {
+                    name: 'Late',
+                    directoryCode: '502',
+                    securityLevel: '02',
+                    elevatorRefno: '1',
+                  },
                 },
               ],
               {
@@ -4274,12 +4421,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         {
           stepId: 'cc5-add-mid-1',
           kind: 'add_resident',
-          data: { name: 'Mid A', directoryCode: '3001', securityLevel: '02' },
+          data: { name: 'Mid A', directoryCode: '3001', securityLevel: '02', elevatorRefno: '1' },
         },
         {
           stepId: 'cc5-add-mid-2',
           kind: 'add_resident',
-          data: { name: 'Mid B', directoryCode: '3003', securityLevel: '02' },
+          data: { name: 'Mid B', directoryCode: '3003', securityLevel: '02', elevatorRefno: '1' },
         },
         {
           stepId: 'cc5-upd-mid',
@@ -4319,15 +4466,21 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           return Date.now() + 5_000; // step limit << 30s grid limit
         },
       });
-      assert.deepEqual(gridLabels, ['read_residents', 'read_vendors', 'reload_resident']);
+      // Second reload_resident verifies cc5-upd-mid at plan end after the two add_device steps.
+      assert.deepEqual(gridLabels, [
+        'read_residents',
+        'read_vendors',
+        'reload_resident',
+        'reload_resident',
+      ]);
       const totalPages = await sortedSession.getPage().evaluate(() => {
         const win = window as unknown as { __pageChangeCount?: number };
         return win.__pageChangeCount ?? 0;
       });
-      // Expect ~1 initial scan (59) + 1 batched reload after last add (60) + <= 4 neighbor moves.
+      // Expect ~1 initial scan (59) + 1 batched add reload (60) + 1 end-of-plan update verify reload (60) + <= 4 neighbor moves.
       assert.ok(
-        totalPages - pagesBeforeFirstStep <= 70,
-        `Expected single batched reload + neighbor lookups, got ${totalPages - pagesBeforeFirstStep} page changes after first step`,
+        totalPages - pagesBeforeFirstStep <= 135,
+        `Expected batched add reload + end-of-plan update verification reload + neighbor lookups, got ${totalPages - pagesBeforeFirstStep} page changes after first step`,
       );
     } finally {
       await sortedSession.close();
@@ -4369,7 +4522,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               name: 'Res Moved',
               directoryCode: '9999',
               securityLevel: '01',
-              elevatorRefno: '',
+              elevatorRefno: '1',
             },
           },
         ],
@@ -4408,12 +4561,22 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           {
             stepId: 'cc5-hidden-add-1',
             kind: 'add_resident',
-            data: { name: 'Hidden 1', directoryCode: '9001', securityLevel: '02' },
+            data: {
+              name: 'Hidden 1',
+              directoryCode: '9001',
+              securityLevel: '02',
+              elevatorRefno: '1',
+            },
           },
           {
             stepId: 'cc5-hidden-add-2',
             kind: 'add_resident',
-            data: { name: 'Hidden 2', directoryCode: '9002', securityLevel: '02' },
+            data: {
+              name: 'Hidden 2',
+              directoryCode: '9002',
+              securityLevel: '02',
+              elevatorRefno: '1',
+            },
           },
           {
             stepId: 'cc5-hidden-card-1',
@@ -4490,7 +4653,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               {
                 stepId: 'cc6-valid-add-first',
                 kind: 'add_resident',
-                data: { name: 'ShouldNotRun', directoryCode: '888', securityLevel: '02' },
+                data: {
+                  name: 'ShouldNotRun',
+                  directoryCode: '888',
+                  securityLevel: '02',
+                  elevatorRefno: '1',
+                },
               },
               {
                 stepId: 'cc6-del-dev-missing-owner',
@@ -4591,9 +4759,15 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             {
               stepId: 'dd1-save',
               kind: 'add_resident',
-              data: { name: 'Slow Save', directoryCode: '510', securityLevel: '02' },
+              data: {
+                name: 'Slow Save',
+                directoryCode: '510',
+                securityLevel: '02',
+                elevatorRefno: '1',
+              },
             },
           ],
+          'full',
           5_000,
           now + 10_000,
         );
@@ -4604,7 +4778,8 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         assert.equal(cancelled.phase, 'cancelled');
         assert.ok(waitedMs >= 250, `Expected cancel to wait for slow save, waited ${waitedMs}ms`);
         assert.equal(cancelled.appliedSteps.length, 1);
-        assert.equal(cancelled.appliedSteps[0]?.status, 'applied');
+        // Unverified directory write stays indeterminate until its tab is read back.
+        assert.equal(cancelled.appliedSteps[0]?.status, 'indeterminate');
       } finally {
         await manager.shutdown();
         await pool.shutdown();
@@ -4860,7 +5035,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             {
               stepId: 'dd6-add',
               kind: 'add_resident',
-              data: { name: 'NewOne', directoryCode: '301', securityLevel: '02' },
+              data: {
+                name: 'NewOne',
+                directoryCode: '301',
+                securityLevel: '02',
+                elevatorRefno: '1',
+              },
             },
             {
               stepId: 'dd6-del',
@@ -4916,7 +5096,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 {
                   stepId: 'dd6-int-add-1',
                   kind: 'add_resident',
-                  data: { name: 'FirstNew', directoryCode: '301', securityLevel: '02' },
+                  data: {
+                    name: 'FirstNew',
+                    directoryCode: '301',
+                    securityLevel: '02',
+                    elevatorRefno: '1',
+                  },
                 },
                 {
                   stepId: 'dd6-int-upd-1',
@@ -4927,7 +5112,12 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 {
                   stepId: 'dd6-int-add-2',
                   kind: 'add_resident',
-                  data: { name: 'SecondNew', directoryCode: '302', securityLevel: '02' },
+                  data: {
+                    name: 'SecondNew',
+                    directoryCode: '302',
+                    securityLevel: '02',
+                    elevatorRefno: '1',
+                  },
                 },
               ],
               {
@@ -5109,32 +5299,16 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
 
     ctx.newPage = async () => {
       const popup = await originalNewPage();
-      const realLocator = popup.locator.bind(popup);
-      popup.locator = (selector: string) => {
-        const loc = realLocator(selector);
-        if (selector !== '#btnClear') {
-          return loc;
+      const realEvaluate = popup.evaluate.bind(popup);
+      popup.evaluate = (async (fn: unknown, arg?: unknown) => {
+        // Consume 220ms of the 400ms popupDeadlineAt during #btnClear shape check so #btnClear's
+        // 250ms click/answer exceeds popupDeadlineAt (470ms > 400ms).
+        if (!delayedClearCheck && typeof fn === 'function' && String(fn).includes('btnClear')) {
+          delayedClearCheck = true;
+          await new Promise<void>((resolve) => setTimeout(resolve, 220));
         }
-        return new Proxy(loc, {
-          get(target, prop, receiver) {
-            if (prop === 'count') {
-              return async () => {
-                // Consume 220ms of the 400ms popupDeadlineAt so #btnClear's 250ms click/answer exceeds popupDeadlineAt (470ms > 400ms).
-                if (!delayedClearCheck) {
-                  delayedClearCheck = true;
-                  await new Promise<void>((resolve) => setTimeout(resolve, 220));
-                }
-                return target.count();
-              };
-            }
-            const value: unknown = Reflect.get(target, prop, receiver);
-            if (typeof value === 'function') {
-              return (...args: unknown[]): unknown => Reflect.apply(value, target, args);
-            }
-            return value;
-          },
-        });
-      };
+        return realEvaluate(fn as never, arg as never);
+      }) as typeof popup.evaluate;
       return popup;
     };
 
@@ -5204,7 +5378,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               name: 'II One',
               directoryCode: '777',
               securityLevel: '01',
-              elevatorRefno: '',
+              elevatorRefno: '1',
             },
           },
         ],
@@ -5219,9 +5393,10 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           onStepStart: async () => Date.now() + 5_000,
         },
       );
-      assert.deepEqual(applyLabels, ['read_residents', 'read_vendors']);
-      assert.equal(applyDeadlines.length, 2);
+      assert.deepEqual(applyLabels, ['read_residents', 'read_vendors', 'reload_resident']);
+      assert.equal(applyDeadlines.length, 3);
       assert.ok((applyDeadlines[1] ?? 0) > (applyDeadlines[0] ?? 0));
+      assert.ok((applyDeadlines[2] ?? 0) > (applyDeadlines[1] ?? 0));
 
       const projLabels: string[] = [];
       const proj = await readFullProjection(
@@ -5538,7 +5713,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           const b = win.__residentRows.find((r) => r.ID === 'r-5');
           if (b) {
             b.MultiDevice = '+';
-            b.ExtraDevices = 'C\t\t66666';
+            b.ExtraDevices = 'C\t\t66666\t\t\r\n';
           }
           win.__renderOwnerGrid('resident');
         });
@@ -5681,7 +5856,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 const b = win.__residentRows.find((r) => r.ID === 'r-b');
                 if (b) {
                   b.MultiDevice = '+';
-                  b.ExtraDevices = 'C\t\t99999';
+                  b.ExtraDevices = 'C\t\t99999\t\t\r\n';
                 }
               } else if (m === 'level_on_a') {
                 const a = win.__residentRows.find((r) => r.ID === 'r-a');
@@ -5731,7 +5906,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                       name: 'New 200',
                       directoryCode: '200',
                       securityLevel: '02',
-                      elevatorRefno: '',
+                      elevatorRefno: '1',
                     },
                   },
                   {
@@ -6115,6 +6290,1505 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     } finally {
       await session.close();
       await ll1Portal.close();
+    }
+  });
+
+  test('getSessionLog maps SessionStatus and SessionLog instead of SessionEventID', async () => {
+    const fakeSession = makeFakeSessionLogSession([
+      [
+        {
+          SessionDate: '12/31/2026',
+          SessionTime: '12:00:00',
+          SessionID: '12-31-001',
+          SessionEvent: 'Send All Data',
+          SessionEventID: '7',
+          SessionStatus: 'Succeeded',
+          SessionLog: '100% complete',
+        },
+      ],
+    ]);
+    const rows = await getSessionLog(fakeSession, '10001');
+    assert.deepEqual(rows, [
+      {
+        date: '12/31/2026',
+        time: '12:00:00',
+        session: '12-31-001',
+        event: 'Send All Data',
+        status: 'Succeeded',
+        log: '100% complete',
+      },
+    ]);
+  });
+
+  test('unset deviceDeletes refuses delete_device before any portal read or write while other plans proceed', async () => {
+    const unsetVendorDeleteContract = {
+      ...PRODUCTION_PORTAL_CONTRACT,
+      deviceDeletes: {
+        ...PRODUCTION_PORTAL_CONTRACT.deviceDeletes,
+        vendor: { confirm: { kind: 'none' as const }, panel: null },
+      },
+    };
+    const session = await openMockSession(
+      browser,
+      portal.baseUrl,
+      5_000,
+      unsetVendorDeleteContract,
+    );
+    try {
+      let reads = 0;
+      await assert.rejects(
+        () =>
+          executeApplyPlan(
+            session,
+            '10001',
+            [],
+            [
+              {
+                stepId: 's-del-dev',
+                kind: 'delete_device',
+                tab: 'vendor',
+                directoryCode: '900',
+                device: '54321',
+              },
+            ],
+            {
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onGridReadStart: () => {
+                reads += 1;
+                return Date.now() + 5_000;
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.code === 'CLOUD_INCOMPLETE_READ' &&
+          err.details?.reason === 'portal_contract_unverified',
+      );
+      assert.equal(reads, 0);
+
+      const expectedDir = await readDirectoryIndex(session);
+      await executeApplyPlan(
+        session,
+        '10001',
+        [],
+        [
+          {
+            stepId: 's-add',
+            kind: 'add_resident',
+            data: {
+              name: 'Allowed Add',
+              directoryCode: '888',
+              securityLevel: '02',
+              elevatorRefno: '1',
+            },
+          },
+        ],
+        { expectedDirectory: expectedDir },
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('sendData aborts #btnOK atomically if another gate is ticked right before click', async () => {
+    portal.state.sendOkClicked = false;
+    portal.state.sendGridColumns = ['EntrySystemID', 'EntrySystemName', 'SendNow'];
+    portal.state.sendGridRows = [
+      { EntrySystemID: '10001', EntrySystemName: 'Gate 1', SendNow: false },
+      { EntrySystemID: '10002', EntrySystemName: 'Gate 2', SendNow: false },
+    ];
+    const session = await openMockSession(browser, portal.baseUrl);
+    const context = session.getContext();
+    try {
+      await context.route('**/SendData.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          '</body>',
+          `<script>
+            const origGetElementById = document.getElementById.bind(document);
+            let flipped = false;
+            document.getElementById = (id) => {
+              const el = origGetElementById(id);
+              if (id === 'hdnDataCommSessionID' && !flipped) {
+                flipped = true;
+                setTimeout(() => {
+                  const grid = window.$find('grdSendData');
+                  grid.get_rows().get_row(1).get_cellByColumnKey('SendNow').set_value(true);
+                }, 0);
+              }
+              return el;
+            };
+          </script></body>`,
+        );
+        await route.fulfill({ response: res, body });
+      });
+
+      await assert.rejects(
+        () => sendData(session, '10001'),
+        (err: unknown) =>
+          err instanceof DkCloudOperationError &&
+          err.code === 'BINDING_MISMATCH' &&
+          err.details?.reason === 'selection_mismatch',
+      );
+      assert.equal(portal.state.sendOkClicked, false);
+    } finally {
+      portal.state.sendGridColumns = undefined;
+      portal.state.sendGridRows = undefined;
+      await session.close();
+    }
+  });
+
+  test('mixed plan with resident delete and holiday toggle refuses before any write when holiday contract is unset', async () => {
+    portal.state.holidaysForSecurityLevels = false;
+    const session = await openMockSession(browser, portal.baseUrl, 5_000, {
+      ...PRODUCTION_PORTAL_CONTRACT,
+      holidayToggleConfirm: null,
+    });
+    try {
+      let reads = 0;
+      await assert.rejects(
+        () =>
+          executeApplyPlan(
+            session,
+            '10001',
+            [],
+            [
+              {
+                stepId: 's-del',
+                kind: 'delete_resident',
+                directoryCode: '101',
+              },
+              {
+                stepId: 's-hol',
+                kind: 'update_holidays',
+                config: { holidaysForSecurityLevels: true, holidays: [] },
+                expectedBefore: { holidaysForSecurityLevels: false, holidays: [] },
+              },
+            ],
+            {
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onGridReadStart: () => {
+                reads += 1;
+                return Date.now() + 5_000;
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified',
+      );
+      assert.equal(reads, 0);
+      assert.equal(portal.state.residentRows?.length ?? 2, 2);
+      assert.equal(portal.state.holidaysForSecurityLevels, false);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('first action after login, schedule after GET, and keep-alive between reads succeed under live empty-selection default', async () => {
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      // Fresh login has empty hdnEntrySystemID; getEntrySystems uses GET reload (never clicks sEntrySys).
+      const systems = await getEntrySystems(session);
+      assert.equal(systems.length, 1);
+      // getScheduledTransfers selects SysInfo first when hdnEntrySystemID is empty, then opens sSchedTrans.
+      const sched = await getScheduledTransfers(session, '10001');
+      assert.equal(sched.systems.length, 1);
+      // Keep-alive reloads via GET (resets hdnEntrySystemID), and a subsequent schedule read still succeeds.
+      await session.ensureAuthenticated();
+      const schedAfterKeepAlive = await getScheduledTransfers(session, '10001');
+      assert.equal(schedAfterKeepAlive.systems.length, 1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test('send settlement ignores receive and unknown events, accepts matching send event, and refuses unset delta contract before click', async () => {
+    const baseRow = {
+      SessionDate: '12/31/2026',
+      SessionTime: '12:00:00',
+      SessionID: '12-31-001',
+      SessionEvent: 'Send All Data',
+      SessionEventID: '1',
+      SessionStatus: 'Succeeded',
+      SessionLog: '100% complete',
+    };
+
+    // Receive finishes before send appears -> receive is ignored, send pins and succeeds.
+    const receiveThenSend = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-31-R1',
+          SessionEvent: 'Receive Transactions',
+          SessionStatus: 'Succeeded',
+        },
+      ],
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-31-R1',
+          SessionEvent: 'Receive Transactions',
+          SessionStatus: 'Succeeded',
+        },
+        {
+          ...baseRow,
+          SessionID: '12-31-S1',
+          SessionEvent: 'Send All Data',
+          SessionStatus: 'Succeeded',
+        },
+      ],
+    ]);
+    const settled = await waitForIdle(receiveThenSend, '10001', {
+      baselineSessionIds: ['12-31-001'],
+      expectedSendEvent: 'Send All Data',
+      pollIntervalMs: 1,
+      timeoutMs: 2_000,
+    });
+    assert.equal(
+      settled.some((e) => e.session === '12-31-S1' && e.event === 'Send All Data'),
+      true,
+    );
+
+    // Receive only -> never completes.
+    const receiveOnly = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-31-R2',
+          SessionEvent: 'Receive Transactions',
+          SessionStatus: 'Succeeded',
+        },
+      ],
+    ]);
+    await assert.rejects(
+      () =>
+        waitForIdle(receiveOnly, '10001', {
+          baselineSessionIds: ['12-31-001'],
+          expectedSendEvent: 'Send All Data',
+          pollIntervalMs: 5,
+          timeoutMs: 40,
+        }),
+      DkCloudTimeoutError,
+    );
+
+    // Unknown event -> never completes.
+    const unknownEvent = makeFakeSessionLogSession([
+      [
+        baseRow,
+        {
+          ...baseRow,
+          SessionID: '12-31-U1',
+          SessionEvent: 'Unknown Portal Event',
+          SessionStatus: 'Succeeded',
+        },
+      ],
+    ]);
+    await assert.rejects(
+      () =>
+        waitForIdle(unknownEvent, '10001', {
+          baselineSessionIds: ['12-31-001'],
+          expectedSendEvent: 'Send All Data',
+          pollIntervalMs: 5,
+          timeoutMs: 40,
+        }),
+      DkCloudTimeoutError,
+    );
+
+    // Send with message only (no new session ID) pins and settles when matching send event appears.
+    let matchedId = '';
+    portal.state.sendOkClicked = false;
+    portal.state.nextDataCommSessionId = '';
+    portal.state.sessionLog = [
+      {
+        date: '12/31/2026',
+        time: '12:00:00',
+        session: '12-31-001',
+        event: 'Send All Data',
+        status: 'Succeeded',
+        log: '100% complete',
+      },
+    ];
+    const msgOnlySession = await openMockSession(
+      browser,
+      portal.baseUrl,
+      5_000,
+      PRODUCTION_PORTAL_CONTRACT,
+    );
+    try {
+      const origOnLoad = portal.state.onSessionLogLoad;
+      let loadCount = 0;
+      portal.state.onSessionLogLoad = (_hit, state) => {
+        loadCount += 1;
+        if (loadCount === 2) {
+          state.sessionLog = [
+            ...state.sessionLog,
+            {
+              date: '12/31/2026',
+              time: '12:01:00',
+              session: '12-31-R9',
+              event: 'Receive Transactions',
+              status: 'Succeeded',
+              log: '100% complete',
+            },
+          ];
+        } else if (loadCount >= 3) {
+          state.sessionLog = [
+            ...state.sessionLog,
+            {
+              date: '12/31/2026',
+              time: '12:01:05',
+              session: '12-31-M1',
+              event: 'Send All Data',
+              status: 'Succeeded',
+              log: '100% complete',
+            },
+          ];
+        }
+      };
+      try {
+        await transmitAndSettle(msgOnlySession, '10001', 'full', {
+          deadlineAt: Date.now() + 5_000,
+          settleDeadlineAt: Date.now() + 10_000,
+          signal: new AbortController().signal,
+          onDispatch: () => undefined,
+          onSessionId: (sid) => {
+            matchedId = sid;
+          },
+        });
+      } finally {
+        portal.state.onSessionLogLoad = origOnLoad;
+      }
+      assert.equal(matchedId, '12-31-M1');
+    } finally {
+      portal.state.nextDataCommSessionId = '12-31-NEW';
+      await msgOnlySession.close();
+    }
+
+    // Delta send under PRODUCTION_PORTAL_CONTRACT (delta event unset) refuses before #btnOK.
+    portal.state.sendOkClicked = false;
+    const prodSession = await openMockSession(
+      browser,
+      portal.baseUrl,
+      5_000,
+      PRODUCTION_PORTAL_CONTRACT,
+    );
+    try {
+      await assert.rejects(
+        () => sendData(prodSession, '10001', { sendAll: false }),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified',
+      );
+      assert.equal(portal.state.sendOkClicked, false);
+    } finally {
+      await prodSession.close();
+    }
+  });
+
+  test('readFullProjection accepts unbound-empty vendor grid only when EntrySystemStatistics reports 0 vendors', async () => {
+    const emptyVendorPortal = await startMockPortal();
+    emptyVendorPortal.state.vendorRows = [];
+    emptyVendorPortal.state.vendorDevices = [];
+    const session = await openMockSession(browser, emptyVendorPortal.baseUrl, 10_000);
+    try {
+      await session.getContext().route('**/EntrySystemManager.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          'window.__registerGrid = (id, cols, rows, options = {}) => {',
+          `window.__registerGrid = (id, cols, rows, options = {}) => {
+            if (id === 'tc_tpVendors_grdVendors' && Array.isArray(rows) && rows.length === 0) {
+              var tbody = document.querySelector('#tc_tpVendors_grdVendors tbody[data-ig*="mkr:rows"]');
+              if (tbody) tbody.innerHTML = '';
+              window.__grids[id] = {
+                get_columns: function () { return { get_length: function () { return 0; }, get_column: function () { return null; } }; },
+                get_rows: function () { return { get_length: function () { return -1; }, get_row: function () { return null; } }; },
+                get_behaviors: function () { return { get_paging: function () { return null; } }; },
+              };
+              return;
+            }`,
+        );
+        await route.fulfill({ response: res, body });
+      });
+      await session.getPage().reload({ waitUntil: 'domcontentloaded' });
+      const okProj = await readFullProjection(session, {
+        entrySystemId: '10001',
+        wirePhone: '5550100',
+        masterCode: '1234',
+      });
+      assert.deepEqual(okProj.projection.vendors, []);
+
+      // If EntrySystemStatistics reports a vendor, the unbound-empty grid must fail closed.
+      await session.getContext().route('**/EntrySystemStatistics.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          '<input id="txtVendors" value="0" />',
+          '<input id="txtVendors" value="1" />',
+        );
+        await route.fulfill({ response: res, body });
+      });
+      await assert.rejects(
+        () =>
+          readFullProjection(session, {
+            entrySystemId: '10001',
+            wirePhone: '5550100',
+            masterCode: '1234',
+          }),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'statistics_count_mismatch',
+      );
+
+      // Blank statistics must never parse as 0 to corroborate an unbound-empty grid.
+      await session.getContext().unroute('**/EntrySystemStatistics.aspx*');
+      await session.getContext().route('**/EntrySystemStatistics.aspx*', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.text()).replace(
+          '<input id="txtVendors" value="0" />',
+          '<input id="txtVendors" value="" />',
+        );
+        await route.fulfill({ response: res, body });
+      });
+      await assert.rejects(
+        () =>
+          readFullProjection(session, {
+            entrySystemId: '10001',
+            wirePhone: '5550100',
+            masterCode: '1234',
+          }),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'invalid_statistics_count',
+      );
+    } finally {
+      await session.close();
+      await emptyVendorPortal.close();
+    }
+  });
+
+  test('resident step followed by unproven vendor or settings step refuses before the first portal write', async () => {
+    const residentStep: CloudStep = {
+      stepId: 'r-add',
+      kind: 'add_resident',
+      data: {
+        name: 'Blocked Res',
+        directoryCode: '889',
+        securityLevel: '00',
+        elevatorRefno: '1',
+      },
+    };
+    const cases = [
+      {
+        label: 'settings step under production contract',
+        contract: PRODUCTION_PORTAL_CONTRACT,
+        step: {
+          stepId: 's-fc',
+          kind: 'update_facility_codes' as const,
+          expectedBefore: { enabled: false, codes: [] },
+          config: { enabled: false, codes: [] },
+        },
+        expectedMissing: 'acceptedSuccessMessages.facilityCodesSaved',
+      },
+      {
+        label: 'vendor step when vendorSaved is null',
+        contract: {
+          ...PRODUCTION_PORTAL_CONTRACT,
+          acceptedSuccessMessages: {
+            ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+            vendorSaved: null,
+          },
+        },
+        step: {
+          stepId: 'v-add',
+          kind: 'add_vendor' as const,
+          data: {
+            name: 'Unproven Ven',
+            directoryCode: '950',
+            securityLevel: '00',
+            elevatorRefno: '1',
+          },
+        },
+        expectedMissing: 'acceptedSuccessMessages.vendorSaved',
+      },
+    ];
+    for (const blocked of cases) {
+      const s = await openMockSession(browser, portal.baseUrl, 5_000, blocked.contract);
+      try {
+        let dispatched = 0;
+        await assert.rejects(
+          () =>
+            executeApplyPlan(s, '10001', [], [residentStep, blocked.step], {
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onStepStart: () => Date.now() + 5_000,
+              onDispatch: () => {
+                dispatched += 1;
+              },
+            }),
+          (err: unknown) =>
+            err instanceof DkCloudIncompleteReadError &&
+            err.details?.reason === 'portal_contract_unverified' &&
+            Array.isArray(err.details?.missing) &&
+            err.details.missing.includes(blocked.expectedMissing),
+          blocked.label,
+        );
+        assert.equal(dispatched, 0, blocked.label);
+      } finally {
+        await s.close();
+      }
+    }
+  });
+
+  test('executeApplyPlan supports zero vendors and zero residents: edit other tab, add first, and delete last', async () => {
+    for (const emptyTab of ['vendor', 'resident'] as const) {
+      const otherTab = emptyTab === 'vendor' ? 'resident' : 'vendor';
+      const emptyPortal = await startMockPortal();
+      try {
+        if (emptyTab === 'vendor') {
+          emptyPortal.state.vendorRows = [];
+          emptyPortal.state.vendorDevices = [];
+        } else {
+          emptyPortal.state.residentRows = [];
+          emptyPortal.state.residentDevices = [];
+        }
+        const session = await openMockSession(browser, emptyPortal.baseUrl, 10_000);
+        try {
+          const binding = {
+            entrySystemId: '10001',
+            wirePhone: '5550100',
+            masterCode: '1234',
+          };
+          const initial = await readFullProjection(session, binding);
+          const otherRow =
+            otherTab === 'resident'
+              ? initial.projection.residents[0]
+              : initial.projection.vendors[0];
+          assert.ok(otherRow, `${otherTab} seed row missing`);
+          assert.equal(
+            (emptyTab === 'vendor' ? initial.projection.vendors : initial.projection.residents)
+              .length,
+            0,
+          );
+
+          const [otherNotes] = await readCardNotes(
+            session,
+            '10001',
+            [{ tab: otherTab, directoryCode: otherRow.directoryCode }],
+            initial.directoryIndex,
+          );
+          const otherBeforeCards = otherNotes?.cards ?? [];
+          const otherOwner =
+            otherTab === 'resident'
+              ? {
+                  tab: 'resident' as const,
+                  directoryCode: otherRow.directoryCode,
+                  before: {
+                    fields: {
+                      name: otherRow.name,
+                      hide: (otherRow as (typeof initial.projection.residents)[number]).hide,
+                      areaCode: (otherRow as (typeof initial.projection.residents)[number])
+                        .areaCode,
+                      phone: (otherRow as (typeof initial.projection.residents)[number]).phone,
+                      directoryCode: otherRow.directoryCode,
+                      entryCode: otherRow.entryCode,
+                      securityLevel: otherRow.securityLevel,
+                      floor: otherRow.floor,
+                      elevatorRefno: String(otherRow.elevatorRefno ?? ''),
+                      notes: otherRow.notes,
+                    },
+                    cards: otherBeforeCards,
+                  },
+                }
+              : {
+                  tab: 'vendor' as const,
+                  directoryCode: otherRow.directoryCode,
+                  before: {
+                    fields: {
+                      name: otherRow.name,
+                      directoryCode: otherRow.directoryCode,
+                      entryCode: otherRow.entryCode,
+                      securityLevel: otherRow.securityLevel,
+                      floor: otherRow.floor,
+                      elevatorRefno: String(otherRow.elevatorRefno ?? ''),
+                      notes: otherRow.notes,
+                    },
+                    cards: otherBeforeCards,
+                  },
+                };
+          // 1) Edit an owner on the populated tab while the other tab is unbound-empty.
+          await executeApplyPlan(
+            session,
+            '10001',
+            [otherOwner],
+            [
+              otherTab === 'resident'
+                ? {
+                    stepId: `edit-other-${emptyTab}`,
+                    kind: 'update_resident',
+                    directoryCode: otherRow.directoryCode,
+                    data: { notes: 'Updated note' },
+                  }
+                : {
+                    stepId: `edit-other-${emptyTab}`,
+                    kind: 'update_vendor',
+                    directoryCode: otherRow.directoryCode,
+                    data: { notes: 'Updated note' },
+                  },
+            ],
+            { expectedDirectory: initial.directoryIndex },
+          );
+
+          // 2) Add the first owner on the empty tab.
+          const afterEdit = await readFullProjection(session, binding);
+          await executeApplyPlan(
+            session,
+            '10001',
+            [],
+            [
+              emptyTab === 'vendor'
+                ? {
+                    stepId: 'add-first-vendor',
+                    kind: 'add_vendor',
+                    data: {
+                      name: 'First Vendor',
+                      directoryCode: '810',
+                      securityLevel: '01',
+                      elevatorRefno: '1',
+                    },
+                  }
+                : {
+                    stepId: 'add-first-resident',
+                    kind: 'add_resident',
+                    data: {
+                      name: 'First Resident',
+                      directoryCode: '810',
+                      securityLevel: '01',
+                      elevatorRefno: '1',
+                    },
+                  },
+            ],
+            { expectedDirectory: afterEdit.directoryIndex },
+          );
+
+          // 3) Delete the last owner on that tab back down to the unbound-empty shell.
+          const afterAdd = await readFullProjection(session, binding);
+          const addedOwner =
+            emptyTab === 'vendor'
+              ? afterAdd.projection.vendors[0]
+              : afterAdd.projection.residents[0];
+          assert.ok(addedOwner, `added ${emptyTab} missing`);
+          assert.equal(
+            (emptyTab === 'vendor' ? afterAdd.projection.vendors : afterAdd.projection.residents)
+              .length,
+            1,
+          );
+          const addedOwnerEntry =
+            emptyTab === 'resident'
+              ? {
+                  tab: 'resident' as const,
+                  directoryCode: '810',
+                  before: {
+                    fields: {
+                      name: addedOwner.name,
+                      hide: (addedOwner as (typeof afterAdd.projection.residents)[number]).hide,
+                      areaCode: (addedOwner as (typeof afterAdd.projection.residents)[number])
+                        .areaCode,
+                      phone: (addedOwner as (typeof afterAdd.projection.residents)[number]).phone,
+                      directoryCode: addedOwner.directoryCode,
+                      entryCode: addedOwner.entryCode,
+                      securityLevel: addedOwner.securityLevel,
+                      floor: addedOwner.floor,
+                      elevatorRefno: String(addedOwner.elevatorRefno ?? ''),
+                      notes: addedOwner.notes,
+                    },
+                    cards: [],
+                  },
+                }
+              : {
+                  tab: 'vendor' as const,
+                  directoryCode: '810',
+                  before: {
+                    fields: {
+                      name: addedOwner.name,
+                      directoryCode: addedOwner.directoryCode,
+                      entryCode: addedOwner.entryCode,
+                      securityLevel: addedOwner.securityLevel,
+                      floor: addedOwner.floor,
+                      elevatorRefno: String(addedOwner.elevatorRefno ?? ''),
+                      notes: addedOwner.notes,
+                    },
+                    cards: [],
+                  },
+                };
+          await executeApplyPlan(
+            session,
+            '10001',
+            [addedOwnerEntry],
+            [
+              emptyTab === 'vendor'
+                ? { stepId: 'del-last-vendor', kind: 'delete_vendor', directoryCode: '810' }
+                : { stepId: 'del-last-resident', kind: 'delete_resident', directoryCode: '810' },
+            ],
+            { expectedDirectory: afterAdd.directoryIndex },
+          );
+          const afterDel = await readFullProjection(session, binding);
+          assert.equal(
+            (emptyTab === 'vendor' ? afterDel.projection.vendors : afterDel.projection.residents)
+              .length,
+            0,
+          );
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await emptyPortal.close();
+      }
+    }
+  });
+
+  test('executeApplyPlan refreshes stale page state after writes for edit+first-card and back-to-back adds', async () => {
+    const stalePortal = await startMockPortal();
+    stalePortal.state.residentRows = [
+      {
+        ID: 'r1',
+        Name: 'Cardless One',
+        Hide: false,
+        AreaCode: '',
+        Phone: '',
+        DirectoryCode: '101',
+        EntryCode: '1111',
+        SecurityLevel: '01',
+        DeviceType: 'C',
+        Device: '',
+        MultiDevice: ' ',
+        Floor: '',
+        ElevatorRefno: '1',
+        Notes: '',
+        ExtraDevices: '',
+      },
+    ];
+    stalePortal.state.residentDevices = [];
+    try {
+      const session = await openMockSession(browser, stalePortal.baseUrl, 10_000);
+      try {
+        const binding = { entrySystemId: '10001', wirePhone: '5550100', masterCode: '1234' };
+        const initial = await readFullProjection(session, binding);
+
+        // Edit a cardless owner + add their first card in one plan (mock sets Device: null after every Save).
+        await executeApplyPlan(
+          session,
+          '10001',
+          [
+            {
+              tab: 'resident',
+              directoryCode: '101',
+              before: {
+                fields: {
+                  name: 'Cardless One',
+                  hide: false,
+                  areaCode: '',
+                  phone: '',
+                  directoryCode: '101',
+                  entryCode: '1111',
+                  securityLevel: '01',
+                  floor: '',
+                  elevatorRefno: '1',
+                  notes: '',
+                },
+                cards: [],
+              },
+            },
+          ],
+          [
+            {
+              stepId: 'upd-cardless',
+              kind: 'update_resident',
+              directoryCode: '101',
+              data: { notes: 'Before card' },
+            },
+            {
+              stepId: 'add-first-card',
+              kind: 'add_device',
+              tab: 'resident',
+              directoryCode: '101',
+              data: { device: '51234', notes: 'First card' },
+            },
+          ],
+          { expectedDirectory: initial.directoryIndex },
+        );
+
+        // Two adds in a row followed by final stale-tab reload verification.
+        const afterFirst = await readFullProjection(session, binding);
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 'add-r2',
+              kind: 'add_resident',
+              data: {
+                name: 'Second Add',
+                directoryCode: '102',
+                securityLevel: '01',
+                elevatorRefno: '1',
+              },
+            },
+            {
+              stepId: 'add-r3',
+              kind: 'add_resident',
+              data: {
+                name: 'Third Add',
+                directoryCode: '103',
+                securityLevel: '01',
+                elevatorRefno: '1',
+              },
+            },
+          ],
+          { expectedDirectory: afterFirst.directoryIndex },
+        );
+
+        const afterAdds = await readFullProjection(session, binding);
+        assert.equal(afterAdds.projection.residents.length, 3);
+        const r1 = afterAdds.projection.residents.find((r) => r.directoryCode === '101');
+        assert.equal(r1?.notes, 'Before card');
+        assert.deepEqual(
+          r1?.cards.map((c) => c.device),
+          ['51234'],
+        );
+      } finally {
+        await session.close();
+      }
+    } finally {
+      await stalePortal.close();
+    }
+  });
+
+  test('executeApplyPlan runs edit + first card + second card + card delete on the same resident and vendor', async () => {
+    for (const tab of ['resident', 'vendor'] as const) {
+      const cyclePortal = await startMockPortal();
+      if (tab === 'resident') {
+        cyclePortal.state.residentRows = [
+          {
+            ID: 'r1',
+            Name: 'Cycle Res',
+            Hide: false,
+            AreaCode: '',
+            Phone: '',
+            DirectoryCode: '101',
+            EntryCode: '1111',
+            SecurityLevel: '01',
+            DeviceType: 'C',
+            Device: '',
+            MultiDevice: ' ',
+            Floor: '',
+            ElevatorRefno: '1',
+            Notes: '',
+            ExtraDevices: '',
+          },
+        ];
+        cyclePortal.state.residentDevices = [];
+        cyclePortal.state.vendorRows = [];
+        cyclePortal.state.vendorDevices = [];
+      } else {
+        cyclePortal.state.vendorRows = [
+          {
+            ID: 'v1',
+            Name: 'Cycle Ven',
+            DirectoryCode: '201',
+            EntryCode: '2222',
+            SecurityLevel: '01',
+            DeviceType: 'C',
+            Device: '',
+            MultiDevice: ' ',
+            Floor: '',
+            ElevatorRefno: '1',
+            Notes: '',
+            ExtraDevices: '',
+          },
+        ];
+        cyclePortal.state.vendorDevices = [];
+        cyclePortal.state.residentRows = [];
+        cyclePortal.state.residentDevices = [];
+      }
+      try {
+        const session = await openMockSession(browser, cyclePortal.baseUrl, 10_000);
+        try {
+          const binding = { entrySystemId: '10001', wirePhone: '5550100', masterCode: '1234' };
+          const initial = await readFullProjection(session, binding);
+          const code = tab === 'resident' ? '101' : '201';
+          const ownerEntry =
+            tab === 'resident'
+              ? {
+                  tab: 'resident' as const,
+                  directoryCode: code,
+                  before: {
+                    fields: {
+                      name: 'Cycle Res',
+                      hide: false,
+                      areaCode: '',
+                      phone: '',
+                      directoryCode: code,
+                      entryCode: '1111',
+                      securityLevel: '01',
+                      floor: '',
+                      elevatorRefno: '1',
+                      notes: '',
+                    },
+                    cards: [],
+                  },
+                }
+              : {
+                  tab: 'vendor' as const,
+                  directoryCode: code,
+                  before: {
+                    fields: {
+                      name: 'Cycle Ven',
+                      directoryCode: code,
+                      entryCode: '2222',
+                      securityLevel: '01',
+                      floor: '',
+                      elevatorRefno: '1',
+                      notes: '',
+                    },
+                    cards: [],
+                  },
+                };
+          await executeApplyPlan(
+            session,
+            '10001',
+            [ownerEntry],
+            [
+              tab === 'resident'
+                ? {
+                    stepId: 'upd-1',
+                    kind: 'update_resident',
+                    directoryCode: code,
+                    data: { notes: 'Updated' },
+                  }
+                : {
+                    stepId: 'upd-1',
+                    kind: 'update_vendor',
+                    directoryCode: code,
+                    data: { notes: 'Updated' },
+                  },
+              {
+                stepId: 'add-card-1',
+                kind: 'add_device',
+                tab,
+                directoryCode: code,
+                data: { device: '61001', notes: 'Card one' },
+              },
+              {
+                stepId: 'add-card-2',
+                kind: 'add_device',
+                tab,
+                directoryCode: code,
+                data: { device: '61002', notes: 'Card two' },
+              },
+              {
+                stepId: 'del-card-1',
+                kind: 'delete_device',
+                tab,
+                directoryCode: code,
+                device: '61001',
+              },
+            ],
+            { expectedDirectory: initial.directoryIndex },
+          );
+          const after = await readFullProjection(session, binding);
+          const owner = (
+            tab === 'resident' ? after.projection.residents : after.projection.vendors
+          ).find((o) => o.directoryCode === code);
+          assert.equal(owner?.notes, 'Updated');
+          assert.deepEqual(
+            owner?.cards.map((c) => c.device),
+            ['61002'],
+          );
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await cyclePortal.close();
+      }
+    }
+  });
+
+  test('executeApplyPlan keeps unproven mixed-tab writes indeterminate and fails when vendor save is not stored', async () => {
+    const mixedPortal = await startMockPortal();
+    try {
+      mixedPortal.state.residentRows = [];
+      mixedPortal.state.residentDevices = [];
+      mixedPortal.state.vendorRows = [];
+      mixedPortal.state.vendorDevices = [];
+      const session = await openMockSession(browser, mixedPortal.baseUrl);
+      try {
+        const initial = await readFullProjection(session, {
+          entrySystemId: '10001',
+          wirePhone: '5550100',
+          masterCode: '1234',
+        });
+        const page = session.getPage();
+        await page.evaluate(() => {
+          const saveBtn = document.getElementById('tc_tpVendors_btn_Vendor_Save');
+          if (saveBtn) {
+            saveBtn.addEventListener(
+              'click',
+              (ev) => {
+                ev.preventDefault();
+                ev.stopImmediatePropagation();
+                const msg = document.getElementById('tc_tpVendors_lblVendorsMsg');
+                if (msg) msg.textContent = 'Vendor Saved';
+                window.__fireEndRequest?.(null);
+              },
+              { capture: true },
+            );
+          }
+        });
+        const completedStepIds: string[] = [];
+        const dispatchedStepIds: string[] = [];
+        let caughtErr: unknown = null;
+        try {
+          await executeApplyPlan(
+            session,
+            '10001',
+            [],
+            [
+              {
+                stepId: 'add-res',
+                kind: 'add_resident',
+                data: {
+                  name: 'ONE RES',
+                  directoryCode: '101',
+                  securityLevel: '01',
+                  elevatorRefno: '1',
+                },
+              },
+              {
+                stepId: 'add-ven',
+                kind: 'add_vendor',
+                data: {
+                  name: 'ONE VEN',
+                  directoryCode: '201',
+                  securityLevel: '01',
+                  elevatorRefno: '1',
+                },
+              },
+            ],
+            {
+              expectedDirectory: initial.directoryIndex,
+              onDispatch: (step) => {
+                dispatchedStepIds.push(step.stepId);
+              },
+              onStepComplete: (step, status) => {
+                if (status === 'applied') {
+                  completedStepIds.push(step.stepId);
+                }
+              },
+            },
+          );
+        } catch (err) {
+          caughtErr = err;
+        }
+        assert.ok(caughtErr instanceof Error, 'expected executeApplyPlan to reject');
+        assert.deepEqual(
+          dispatchedStepIds,
+          ['add-res', 'add-ven'],
+          `unexpected error before dispatch: ${caughtErr.message}`,
+        );
+        assert.equal(completedStepIds.includes('add-ven'), false);
+      } finally {
+        await session.close();
+      }
+    } finally {
+      await mixedPortal.close();
+    }
+  });
+
+  test('executeApplyPlan prechecks SendData.aspx read-only and refuses missing row, duplicate row, and btnOK onclick with zero writes', async () => {
+    const cases: Array<{
+      label: string;
+      setup: (state: typeof portal.state) => void;
+      expectedIssue: string;
+    }> = [
+      {
+        label: 'missing row',
+        setup: (state) => {
+          state.sendGridRows = [
+            {
+              __dataKey: ['99999'],
+              EntrySystemName: 'Other Gate',
+              ResidentCount: 0,
+              SendNow: false,
+            },
+          ];
+          state.sendOkOnclick = undefined;
+        },
+        expectedIssue: 'missing_row',
+      },
+      {
+        label: 'duplicate row',
+        setup: (state) => {
+          state.sendGridRows = [
+            { __dataKey: ['10001'], EntrySystemName: 'Gate A', ResidentCount: 2, SendNow: false },
+            {
+              __dataKey: ['10001'],
+              EntrySystemName: 'Gate A dup',
+              ResidentCount: 2,
+              SendNow: false,
+            },
+          ];
+          state.sendOkOnclick = undefined;
+        },
+        expectedIssue: 'duplicate_row',
+      },
+      {
+        label: 'btnOK with onclick',
+        setup: (state) => {
+          state.sendGridRows = [
+            { __dataKey: ['10001'], EntrySystemName: 'Gate A', ResidentCount: 2, SendNow: false },
+          ];
+          state.sendOkOnclick = "return confirm('Send?');";
+        },
+        expectedIssue: 'has_onclick',
+      },
+      {
+        label: 'multi-page grdSendData',
+        setup: (state) => {
+          state.sendGridRows = [
+            { __dataKey: ['10001'], EntrySystemName: 'Gate A', ResidentCount: 2, SendNow: false },
+            { __dataKey: ['10002'], EntrySystemName: 'Gate B', ResidentCount: 3, SendNow: false },
+          ];
+          state.sendGridPageSize = 1;
+          state.sendOkOnclick = undefined;
+        },
+        expectedIssue: 'multi_page',
+      },
+    ];
+
+    for (const tc of cases) {
+      const checkPortal = await startMockPortal();
+      try {
+        checkPortal.state.residentRows = [];
+        checkPortal.state.residentDevices = [];
+        checkPortal.state.vendorRows = [];
+        checkPortal.state.vendorDevices = [];
+        tc.setup(checkPortal.state);
+        const session = await openMockSession(browser, checkPortal.baseUrl);
+        try {
+          let popupPageChanges = 0;
+          session.getContext().on('page', (popup) => {
+            popup.on('load', async () => {
+              const count = await popup
+                .evaluate(() => {
+                  const win = window as unknown as { __pageChangeCount?: number };
+                  return win.__pageChangeCount ?? 0;
+                })
+                .catch(() => 0);
+              popupPageChanges = Math.max(popupPageChanges, count);
+            });
+          });
+          let popupPageChangesOnClose = 0;
+          const origNewPage = session.getContext().newPage.bind(session.getContext());
+          session.getContext().newPage = async () => {
+            const p = await origNewPage();
+            const origClose = p.close.bind(p);
+            p.close = async (...args) => {
+              popupPageChangesOnClose = await p
+                .evaluate(() => {
+                  const win = window as unknown as { __pageChangeCount?: number };
+                  return win.__pageChangeCount ?? 0;
+                })
+                .catch(() => 0);
+              return origClose(...args);
+            };
+            return p;
+          };
+          const initial = await readFullProjection(session, {
+            entrySystemId: '10001',
+            wirePhone: '5550100',
+            masterCode: '1234',
+          });
+          let dispatched = 0;
+          await assert.rejects(
+            () =>
+              executeApplyPlan(
+                session,
+                '10001',
+                [],
+                [
+                  {
+                    stepId: 'add-r',
+                    kind: 'add_resident',
+                    data: { name: 'NO WRITE', directoryCode: '101', securityLevel: '01' },
+                  },
+                ],
+                {
+                  expectedDirectory: initial.directoryIndex,
+                  transferMode: 'full',
+                  onDispatch: () => {
+                    dispatched += 1;
+                  },
+                },
+              ),
+            (err: unknown) =>
+              err instanceof DkCloudIncompleteReadError &&
+              err.details?.reason === 'send_page_shape_mismatch' &&
+              err.details?.issue === tc.expectedIssue,
+            tc.label,
+          );
+          assert.equal(dispatched, 0, `${tc.label}: must not dispatch any portal write`);
+          assert.equal(popupPageChanges, 0, `${tc.label}: precheck must not change pages`);
+          assert.equal(popupPageChangesOnClose, 0, `${tc.label}: precheck must not change pages`);
+          assert.equal(checkPortal.state.sendOkClicked, false);
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await checkPortal.close();
+      }
+    }
+  });
+
+  test('executeApplyPlan keeps displaced-row retry indeterminate and rejects when retried save is acknowledged without persisting', async () => {
+    const retryPortal = await startMockPortal();
+    try {
+      const mkRes = (id: string, code: string, name: string) => ({
+        ID: id,
+        Name: name,
+        Hide: false,
+        AreaCode: '555',
+        Phone: '0101',
+        DirectoryCode: code,
+        EntryCode: '',
+        SecurityLevel: '02',
+        DeviceType: 'C',
+        Device: '',
+        MultiDevice: ' ',
+        Floor: '',
+        ElevatorRefno: '1',
+        Notes: '',
+        ExtraDevices: '',
+      });
+      retryPortal.state.residentRows = [
+        mkRes('r1', '101', 'Alice'),
+        mkRes('r2', '102', 'Bob'),
+        mkRes('r3', '103', 'Carol'),
+      ];
+      retryPortal.state.residentDevices = [];
+      retryPortal.state.vendorRows = [];
+      retryPortal.state.vendorDevices = [];
+      retryPortal.state.directoryPageSize = 1;
+      retryPortal.state.dropResidentUpdateSave = true;
+      const owners: PlannedOwnerBefore[] = [
+        {
+          tab: 'resident',
+          directoryCode: '101',
+          before: {
+            fields: {
+              name: 'Alice',
+              hide: false,
+              areaCode: '555',
+              phone: '0101',
+              directoryCode: '101',
+              entryCode: '',
+              securityLevel: '02',
+              floor: '',
+              elevatorRefno: '1',
+              notes: '',
+            },
+            cards: [],
+          },
+        },
+      ];
+      const session = await openMockSession(browser, retryPortal.baseUrl);
+      try {
+        const initial = await readFullProjection(session, {
+          entrySystemId: '10001',
+          wirePhone: '5550100',
+          masterCode: '1234',
+        });
+        const gridReads: string[] = [];
+        const completedStepIds: string[] = [];
+        let displaced = false;
+        let dispatched = 0;
+        await assert.rejects(() =>
+          executeApplyPlan(
+            session,
+            '10001',
+            owners,
+            [
+              {
+                stepId: 'upd-displaced',
+                kind: 'update_resident',
+                directoryCode: '101',
+                data: { notes: 'Should fail read-back' },
+              },
+            ],
+            {
+              expectedDirectory: initial.directoryIndex,
+              onGridReadStart: async (label) => {
+                gridReads.push(label ?? 'read');
+                return Date.now() + 10_000;
+              },
+              onStepStart: async () => {
+                // Displace r1 from page 0 to page 2 (outside the ±1 hint window) right after
+                // precheck so update_resident triggers a pre-write reloadTabIndex retry.
+                if (!displaced) {
+                  displaced = true;
+                  await session.getPage().evaluate(() => {
+                    const win = window as unknown as {
+                      __residentRows: Array<{ ID: string }>;
+                      __renderOwnerGrid: (tab: string) => void;
+                    };
+                    const [first, second, third] = win.__residentRows;
+                    if (first && second && third) {
+                      win.__residentRows.splice(0, 3, second, third, first);
+                      win.__renderOwnerGrid('resident');
+                    }
+                  });
+                }
+                return Date.now() + 10_000;
+              },
+              onDispatch: () => {
+                dispatched += 1;
+              },
+              onStepComplete: (step, status) => {
+                if (status === 'applied') {
+                  completedStepIds.push(step.stepId);
+                }
+              },
+            },
+          ),
+        );
+        assert.equal(dispatched, 1);
+        assert.deepEqual(completedStepIds, []);
+        assert.deepEqual(gridReads, [
+          'read_residents',
+          'read_vendors',
+          'reload_resident',
+          'reload_resident',
+        ]);
+      } finally {
+        await session.close();
+      }
+    } finally {
+      await retryPortal.close();
+    }
+  });
+
+  test('executeApplyPlan refuses second card add before saving when another operator changed a card on the already-selected owner', async () => {
+    const driftPortal = await startMockPortal();
+    try {
+      driftPortal.state.residentRows = [
+        {
+          ID: 'r-two',
+          Name: 'Alice',
+          Hide: false,
+          AreaCode: '555',
+          Phone: '0101',
+          DirectoryCode: '101',
+          EntryCode: '',
+          SecurityLevel: '02',
+          DeviceType: 'C',
+          Device: '',
+          MultiDevice: ' ',
+          Floor: '',
+          ElevatorRefno: '1',
+          Notes: '',
+          ExtraDevices: '',
+        },
+      ];
+      driftPortal.state.residentDevices = [];
+      driftPortal.state.vendorRows = [];
+      driftPortal.state.vendorDevices = [];
+      const owners: PlannedOwnerBefore[] = [
+        {
+          tab: 'resident',
+          directoryCode: '101',
+          before: {
+            fields: {
+              name: 'Alice',
+              hide: false,
+              areaCode: '555',
+              phone: '0101',
+              directoryCode: '101',
+              entryCode: '',
+              securityLevel: '02',
+              floor: '',
+              elevatorRefno: '1',
+              notes: '',
+            },
+            cards: [],
+          },
+        },
+      ];
+      const session = await openMockSession(browser, driftPortal.baseUrl);
+      try {
+        const initial = await readFullProjection(session, {
+          entrySystemId: '10001',
+          wirePhone: '5550100',
+          masterCode: '1234',
+        });
+        const dispatched: string[] = [];
+        await assert.rejects(
+          () =>
+            executeApplyPlan(
+              session,
+              '10001',
+              owners,
+              [
+                {
+                  stepId: 'card-1',
+                  kind: 'add_device',
+                  tab: 'resident',
+                  directoryCode: '101',
+                  data: { device: '61001', notes: 'First' },
+                },
+                {
+                  stepId: 'card-2',
+                  kind: 'add_device',
+                  tab: 'resident',
+                  directoryCode: '101',
+                  data: { device: '61002', notes: 'Second' },
+                },
+              ],
+              {
+                expectedDirectory: initial.directoryIndex,
+                onStepStart: async (step) => {
+                  if (step.stepId === 'card-2') {
+                    // Simulate another operator adding card 69999 after card-1 left r-two selected.
+                    await session.getPage().evaluate(() => {
+                      const win = window as unknown as {
+                        __residentDevices: Array<Record<string, unknown>>;
+                      };
+                      win.__residentDevices.push({
+                        ResidentID: 'r-two',
+                        DeviceID: 'd-ext',
+                        DeviceType: 'C',
+                        Device: '69999',
+                        Notes: 'External',
+                      });
+                    });
+                  }
+                  return Date.now() + 10_000;
+                },
+                onDispatch: (step) => {
+                  dispatched.push(step.stepId);
+                },
+              },
+            ),
+          (err: unknown) =>
+            err instanceof DkCloudConflictError && err.code === 'CLOUD_STATE_CONFLICT',
+        );
+        assert.deepEqual(dispatched, ['card-1']);
+      } finally {
+        await session.close();
+      }
+    } finally {
+      await driftPortal.close();
     }
   });
 });

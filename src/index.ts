@@ -12,11 +12,16 @@ export {
 export { canonicalJson } from './sdk/canonical-json.ts';
 export {
   PRODUCTION_PORTAL_CONTRACT,
-  assertPortalContractVerified,
+  assertDeleteConfirmContract,
+  assertDeviceDeleteContract,
+  assertEntrySystemContract,
+  assertHolidayToggleContract,
+  assertSendGridContract,
+  assertSendSessionEventContract,
   type DeleteConfirmTexts,
   type PortalContract,
   type SendGridRowKey,
-  type VerifiedPortalContract,
+  type SendSessionEvents,
 } from './sdk/portal-contract.ts';
 export {
   DkCloudAuthError,
@@ -48,7 +53,6 @@ export {
   getVendors,
   parseGridExtraDevices,
   searchResidents,
-  updateDirectoryDevice,
   updateResident,
   updateResidentSettings,
   updateVendor,
@@ -101,7 +105,6 @@ export {
   normalizeDirectoryCodeKey,
   readFullProjection,
   receiveTransactions,
-  sendData,
   waitForIdle,
   type ExecuteApplyPlanOptions,
   type SessionLogStatus,

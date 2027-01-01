@@ -1043,4 +1043,330 @@ describe('SessionPool', () => {
     assert.equal(pool.getStats().activeSessions, 0);
     assert.ok(ctrlRef !== undefined);
   });
+
+  it('holds slot after crash disconnect until waitForExit resolves', async () => {
+    const exitDeferred = Promise.withResolvers<void>();
+    let ctrlRef: FakeBrowserControl | undefined;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 1,
+      acquireTimeoutMs: 500,
+      disposalTimeoutMs: 100,
+      browserCloseTimeoutMs: 1_000,
+      shutdownTimeoutMs: 1_500,
+      launchBrowser: async () => {
+        const ctrl = createFakeBrowser('b1');
+        ctrlRef = ctrl;
+        return {
+          ...ctrl.browser,
+          kill: async () => {
+            await exitDeferred.promise;
+          },
+          waitForExit: () => exitDeferred.promise,
+        };
+      },
+    });
+
+    const lease = await pool.admit({ username: 'user-a', password: 'pw' });
+    await lease.open();
+    assert.equal(pool.getStats().activeSessions, 1);
+
+    try {
+      // Simulate WebSocket disconnect while the Chromium process is still alive.
+      ctrlRef?.disconnect();
+      await new Promise((r) => setImmediate(r));
+      // Even after session disposal completes, the slot stays held until waitForExit resolves.
+      assert.equal(pool.getStats().activeSessions, 1);
+    } finally {
+      exitDeferred.resolve();
+      await pool.shutdown();
+    }
+    assert.equal(pool.getStats().activeSessions, 0);
+  });
+
+  it('holds both slots for maxSessions: 2 after crash disconnect until waitForExit resolves', async () => {
+    const exitDeferred = Promise.withResolvers<void>();
+    let genCount = 0;
+    let firstCtrl: FakeBrowserControl | undefined;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 2,
+      acquireTimeoutMs: 80,
+      disposalTimeoutMs: 100,
+      browserCloseTimeoutMs: 1_000,
+      shutdownTimeoutMs: 1_500,
+      launchBrowser: async () => {
+        const id = `b${++genCount}`;
+        const ctrl = createFakeBrowser(id);
+        if (id === 'b1') {
+          firstCtrl = ctrl;
+          return {
+            ...ctrl.browser,
+            kill: async () => {
+              await exitDeferred.promise;
+            },
+            waitForExit: () => exitDeferred.promise,
+          };
+        }
+        return ctrl.browser;
+      },
+    });
+
+    const leaseA = await pool.admit({ username: 'user-a', password: 'pw' });
+    await leaseA.open();
+    const leaseB = await pool.admit({ username: 'user-b', password: 'pw' });
+    await leaseB.open();
+    leaseA.release('reuse');
+    leaseB.release('reuse');
+    assert.equal(pool.getStats().activeSessions, 2);
+
+    try {
+      firstCtrl?.disconnect();
+      await new Promise((r) => setImmediate(r));
+      assert.equal(pool.getStats().activeSessions, 2);
+      // A replacement caller must NOT be admitted before the crashed browser exits.
+      await assert.rejects(
+        () => pool.admit({ username: 'user-c', password: 'pw' }),
+        DkCloudBusyError,
+      );
+    } finally {
+      exitDeferred.resolve();
+      await pool.shutdown();
+    }
+    assert.equal(pool.getStats().activeSessions, 0);
+  });
+
+  it('bounds hanging kill() by browserCloseTimeoutMs and fails shutdown when exit is unconfirmed', async () => {
+    const killTimedOut = Promise.withResolvers<void>();
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 1,
+      acquireTimeoutMs: 500,
+      disposalTimeoutMs: 60,
+      browserCloseTimeoutMs: 60,
+      shutdownTimeoutMs: 1_000,
+      onDiagnostic: (event, errorName) => {
+        if (event === 'browser_kill_failed' && errorName === 'DkCloudTimeoutError') {
+          killTimedOut.resolve();
+        }
+      },
+      launchBrowser: async () => {
+        const ctrl = createFakeBrowser('b1', (_creds, session) => {
+          session.onClose = () => new Promise<void>(() => {});
+        });
+        return {
+          ...ctrl.browser,
+          close: () => new Promise<void>(() => {}),
+          kill: () => new Promise<void>(() => {}),
+        };
+      },
+    });
+
+    const lease = await pool.admit({ username: 'user-a', password: 'pw' });
+    await lease.open();
+    lease.release('discard');
+
+    await killTimedOut.promise;
+    assert.equal(pool.getStats().activeSessions, 1);
+    await assert.rejects(() => pool.shutdown(), DkCloudTimeoutError);
+  });
+
+  it('frees retired slot automatically on late process exit without calling shutdown', async () => {
+    const exitDeferred = Promise.withResolvers<void>();
+    const killTimedOut = Promise.withResolvers<void>();
+    let ctrlRef: FakeBrowserControl | undefined;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 1,
+      acquireTimeoutMs: 500,
+      disposalTimeoutMs: 50,
+      browserCloseTimeoutMs: 50,
+      shutdownTimeoutMs: 1_000,
+      onDiagnostic: (event, errorName) => {
+        if (event === 'browser_kill_failed' && errorName === 'DkCloudTimeoutError') {
+          killTimedOut.resolve();
+        }
+      },
+      launchBrowser: async () => {
+        const ctrl = createFakeBrowser('b1');
+        ctrlRef = ctrl;
+        return {
+          ...ctrl.browser,
+          kill: () => new Promise<void>(() => {}),
+          waitForExit: () => exitDeferred.promise,
+        };
+      },
+    });
+
+    const lease = await pool.admit({ username: 'user-a', password: 'pw' });
+    await lease.open();
+    lease.release('reuse');
+
+    ctrlRef?.disconnect();
+    await killTimedOut.promise;
+    assert.equal(pool.getStats().activeSessions, 1);
+
+    // Process exits after the bounded kill timed out; slot must release without shutdown().
+    exitDeferred.resolve();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pool.getStats().activeSessions, 0);
+    await pool.shutdown();
+  });
+
+  it('holds both reservations and never exceeds maxSessions when two simultaneous logins crash', async () => {
+    const loginFailDeferred = Promise.withResolvers<void>();
+    const exitDeferred = Promise.withResolvers<void>();
+    const bothStarted = Promise.withResolvers<void>();
+    let started = 0;
+    let firstCtrl: FakeBrowserControl | undefined;
+    let maxObserved = 0;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 2,
+      acquireTimeoutMs: 80,
+      disposalTimeoutMs: 60,
+      browserCloseTimeoutMs: 1_000,
+      shutdownTimeoutMs: 1_500,
+      launchBrowser: async () => {
+        const ctrl = createFakeBrowser('b1', async () => {
+          started += 1;
+          if (started === 2) {
+            bothStarted.resolve();
+          }
+          await loginFailDeferred.promise;
+          throw new Error('browser crashed during login');
+        });
+        firstCtrl = ctrl;
+        return {
+          ...ctrl.browser,
+          kill: async () => {
+            await exitDeferred.promise;
+          },
+          waitForExit: () => exitDeferred.promise,
+        };
+      },
+    });
+
+    const leaseA = await pool.admit({ username: 'user-a', password: 'pw' });
+    const leaseB = await pool.admit({ username: 'user-b', password: 'pw' });
+    const openA = leaseA.open();
+    const openB = leaseB.open();
+    await bothStarted.promise;
+    assert.equal(pool.getStats().activeSessions, 2);
+
+    firstCtrl?.disconnect();
+    // Fail and release both logins BEFORE process exit confirms.
+    loginFailDeferred.resolve();
+    await Promise.allSettled([openA, openB]);
+    leaseA.release('discard');
+    leaseB.release('discard');
+    await new Promise((r) => setImmediate(r));
+    maxObserved = Math.max(maxObserved, pool.getStats().activeSessions);
+    assert.equal(maxObserved, 2);
+
+    // Replacement must still be blocked until real exit even after both logins failed and released.
+    await assert.rejects(
+      () => pool.admit({ username: 'user-c', password: 'pw' }),
+      DkCloudBusyError,
+    );
+    maxObserved = Math.max(maxObserved, pool.getStats().activeSessions);
+    assert.equal(maxObserved, 2);
+
+    exitDeferred.resolve();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(pool.getStats().activeSessions, 0);
+    await pool.shutdown();
+  });
+
+  it('terminates retired generation when disconnect disposal finishes before warm auth rejects', async () => {
+    const exitDeferred = Promise.withResolvers<void>();
+    const authRejectDeferred = Promise.withResolvers<void>();
+    let firstCtrl: FakeBrowserControl | undefined;
+    let killCalls = 0;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 1,
+      acquireTimeoutMs: 200,
+      disposalTimeoutMs: 60,
+      browserCloseTimeoutMs: 200,
+      shutdownTimeoutMs: 1_000,
+      launchBrowser: async () => {
+        const ctrl = createFakeBrowser('b1');
+        firstCtrl = ctrl;
+        return {
+          ...ctrl.browser,
+          login: async (creds, opts) => {
+            const sess = await ctrl.browser.login(creds, opts);
+            sess.ensureAuthenticated = async () => {
+              await authRejectDeferred.promise;
+              throw new DkCloudSessionExpiredError('warm auth failed after disconnect');
+            };
+            return sess;
+          },
+          kill: async () => {
+            killCalls += 1;
+            exitDeferred.resolve();
+          },
+          waitForExit: () => exitDeferred.promise,
+        };
+      },
+    });
+
+    const lease1 = await pool.admit({ username: 'warm-u', password: 'pw' });
+    await lease1.open();
+    lease1.release('reuse');
+
+    const lease2 = await pool.admit({ username: 'warm-u', password: 'pw' });
+    const reopen = lease2.open();
+    await new Promise((r) => setImmediate(r));
+    // Disconnect and let entry disposal finish BEFORE ensureAuthenticated rejects.
+    firstCtrl?.disconnect();
+    await new Promise((r) => setImmediate(r));
+    authRejectDeferred.resolve();
+    await Promise.allSettled([reopen]);
+    lease2.release('discard');
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.ok(killCalls >= 1, 'retired generation must be terminated after warm auth rejects');
+    assert.equal(pool.getStats().activeSessions, 0);
+    await pool.shutdown();
+  });
+
+  it('retires wedged browser on context creation timeout so next login launches a new browser', async () => {
+    const exitDeferred = Promise.withResolvers<void>();
+    let launchCount = 0;
+    const pool = new SessionPool<FakeSession>({
+      maxSessions: 1,
+      acquireTimeoutMs: 500,
+      disposalTimeoutMs: 50,
+      browserCloseTimeoutMs: 60,
+      shutdownTimeoutMs: 1_500,
+      launchBrowser: async () => {
+        const gen = ++launchCount;
+        const ctrl = createFakeBrowser(`b${gen}`, async () => {
+          if (gen === 1) {
+            pool.retireBrowserHandle(wrapped);
+            throw new DkCloudTimeoutError('Timed out during creating browser context.');
+          }
+        });
+        const wrapped: PoolBrowser<FakeSession> = {
+          ...ctrl.browser,
+          close: () => (gen === 1 ? new Promise<void>(() => {}) : ctrl.browser.close()),
+          kill: async () => {
+            if (gen === 1) {
+              exitDeferred.resolve();
+            }
+          },
+          waitForExit: () => (gen === 1 ? exitDeferred.promise : Promise.resolve()),
+        };
+        return wrapped;
+      },
+    });
+
+    const lease1 = await pool.admit({ username: 'user-a', password: 'pw' });
+    await assert.rejects(() => lease1.open(), DkCloudTimeoutError);
+    lease1.release('discard');
+
+    const lease2 = await pool.admit({ username: 'user-b', password: 'pw' });
+    const session2 = await lease2.open();
+    assert.equal(launchCount, 2);
+    assert.ok(session2.id.startsWith('b2-'));
+    lease2.release('reuse');
+    await pool.shutdown();
+  });
 });

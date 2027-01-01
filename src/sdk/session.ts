@@ -17,8 +17,8 @@ import {
   clearUpdateWarning,
   isLoginUrl,
   isPageUnusable,
-  navigateTree,
   raceWithDeadline,
+  reloadEntrySystemsPage,
   waitForAsyncPostBack,
 } from './dom-helpers.ts';
 import {
@@ -31,6 +31,9 @@ import {
   DkCloudValidationError,
 } from './errors.ts';
 import {
+  browserNewContext,
+  contextNewPage,
+  contextRoute,
   locatorCount,
   locatorTextContent,
   markPageUnusable,
@@ -43,7 +46,7 @@ import {
   type PageBudget,
 } from './page-io.ts';
 import { PRODUCTION_PORTAL_CONTRACT, type PortalContract } from './portal-contract.ts';
-import type { DoorKingLoginOptions, SessionContext } from './types.ts';
+import type { DirectoryTab, DoorKingLoginOptions, SessionContext } from './types.ts';
 
 /** Browser handle paired with its Playwright {@link BrowserServer} for bounded termination. */
 export interface ManagedBrowser {
@@ -51,6 +54,8 @@ export interface ManagedBrowser {
   process(): ChildProcess;
   close(): Promise<void>;
   kill(): Promise<void>;
+  /** Resolves only once the underlying Chromium process has exited. */
+  waitForExit(): Promise<void>;
 }
 
 const DEFAULT_DISPOSAL_TIMEOUT_MS = 10_000;
@@ -129,7 +134,7 @@ function buildChromiumLaunchOptions(
 
 /** Options accepted by {@link DoorKingSession.login}. */
 export interface SessionLoginOptions extends DoorKingLoginOptions {
-  /** Portal contract override (defaults to unset {@link PRODUCTION_PORTAL_CONTRACT}). */
+  /** Portal contract override (defaults to {@link PRODUCTION_PORTAL_CONTRACT}). */
   contract?: PortalContract;
 }
 
@@ -157,6 +162,11 @@ export interface LaunchBrowserOptions {
 /** Options accepted by {@link DoorKingSession.createContext}. */
 export interface CreateContextOptions {
   baseUrl?: string;
+  timeoutMs?: number;
+  deadlineAt?: number;
+  signal?: AbortSignal;
+  /** Called if `newContext()` times out or closing the context after a failed `route()` times out. */
+  onBrowserWedged?: () => void;
 }
 
 /** Options accepted by {@link DoorKingSession.loginOnContext}. */
@@ -167,7 +177,7 @@ export interface LoginOnContextOptions {
   timeoutMs?: number;
   ownsBrowser?: boolean;
   browser: Browser;
-  /** Portal contract override (defaults to unset {@link PRODUCTION_PORTAL_CONTRACT}). */
+  /** Portal contract override (defaults to {@link PRODUCTION_PORTAL_CONTRACT}). */
   contract?: PortalContract;
   /** Optional abort signal cancelling login and closing the context immediately. */
   signal?: AbortSignal;
@@ -234,6 +244,7 @@ export class DoorKingSession {
   private readonly page: Page;
   private readonly ownsBrowser: boolean;
   private cachedSessionContext: SessionContext | null = null;
+  private readonly staleDirectoryTabs = new Set<DirectoryTab>();
   private closed = false;
 
   private constructor(params: {
@@ -290,6 +301,13 @@ export class DoorKingSession {
         }
       },
       kill: () => killBrowserServer(server),
+      waitForExit: async () => {
+        const proc = server.process();
+        if (hasProcessExited(proc)) {
+          return;
+        }
+        await once(proc, 'exit');
+      },
     };
   }
 
@@ -301,40 +319,90 @@ export class DoorKingSession {
     browser: Browser,
     options?: CreateContextOptions,
   ): Promise<BrowserContext> {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new DkCloudBusyError('Context creation aborted.');
+    }
     const baseOrigin = new URL(normalizeBaseUrl(options?.baseUrl)).origin;
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const deadlineAt =
+      options?.deadlineAt !== undefined
+        ? Math.min(options.deadlineAt, Date.now() + timeoutMs)
+        : Date.now() + timeoutMs;
 
-    const context = await browser.newContext({
-      acceptDownloads: true,
-      viewport: { width: 1440, height: 900 },
-      serviceWorkers: 'block',
-    });
+    let context: BrowserContext;
+    try {
+      context = await browserNewContext(
+        browser,
+        {
+          acceptDownloads: true,
+          viewport: { width: 1440, height: 900 },
+          serviceWorkers: 'block',
+        },
+        { deadlineAt, action: 'creating browser context' },
+        signal,
+        () => {
+          options?.onBrowserWedged?.();
+        },
+      );
+    } catch (err) {
+      if (err instanceof DkCloudTimeoutError) {
+        options?.onBrowserWedged?.();
+      }
+      throw err;
+    }
 
-    await context.route('**/*', async (route) => {
-      const requestUrl = route.request().url();
-      let parsed: URL;
+    try {
+      await contextRoute(
+        context,
+        '**/*',
+        async (route) => {
+          const requestUrl = route.request().url();
+          let parsed: URL;
+          try {
+            parsed = new URL(requestUrl);
+          } catch {
+            await route.abort('blockedbyclient');
+            return;
+          }
+          if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+            await route.continue();
+            return;
+          }
+          if (parsed.origin === baseOrigin) {
+            await route.continue();
+            return;
+          }
+          if (
+            parsed.origin === JQUERY_CDN_ORIGIN &&
+            parsed.pathname.startsWith(JQUERY_CDN_PATH_PREFIX)
+          ) {
+            await route.continue();
+            return;
+          }
+          await route.abort('blockedbyclient');
+        },
+        { deadlineAt, action: 'installing context route fence' },
+        signal,
+      );
+    } catch (err) {
       try {
-        parsed = new URL(requestUrl);
-      } catch {
-        await route.abort('blockedbyclient');
-        return;
+        await raceWithDeadline(
+          context.close(),
+          Date.now() + DEFAULT_DISPOSAL_TIMEOUT_MS,
+          'Timed out closing context after route installation failed.',
+          {},
+        );
+      } catch (closeErr) {
+        if (closeErr instanceof DkCloudTimeoutError) {
+          options?.onBrowserWedged?.();
+        }
+        // Preserve original route error.
       }
-      if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
-        await route.continue();
-        return;
-      }
-      if (parsed.origin === baseOrigin) {
-        await route.continue();
-        return;
-      }
-      if (
-        parsed.origin === JQUERY_CDN_ORIGIN &&
-        parsed.pathname.startsWith(JQUERY_CDN_PATH_PREFIX)
-      ) {
-        await route.continue();
-        return;
-      }
-      await route.abort('blockedbyclient');
-    });
+      throw err;
+    }
 
     return context;
   }
@@ -368,12 +436,12 @@ export class DoorKingSession {
 
     let page: Page | null = null;
     try {
-      page = await context.newPage();
-      throwIfAborted();
-      page.setDefaultTimeout(timeoutMs);
-
       const loginDeadlineAt = Date.now() + timeoutMs;
       const loginBudget = (action: string): PageBudget => ({ deadlineAt: loginDeadlineAt, action });
+
+      page = await contextNewPage(context, loginBudget('opening login page'));
+      throwIfAborted();
+      page.setDefaultTimeout(timeoutMs);
 
       await pageGoto(
         page,
@@ -488,7 +556,10 @@ export class DoorKingSession {
     });
     let context: BrowserContext | undefined;
     try {
-      context = await DoorKingSession.createContext(managed.browser, { baseUrl: options.baseUrl });
+      context = await DoorKingSession.createContext(managed.browser, {
+        baseUrl: options.baseUrl,
+        timeoutMs: options.timeoutMs,
+      });
       const session = await DoorKingSession.loginOnContext(context, {
         username: options.username,
         password: options.password,
@@ -569,8 +640,10 @@ export class DoorKingSession {
   }
 
   /**
-   * Verifies that the portal session is still authenticated server-side by forcing an
-   * `EntrySystems` tree refresh. Throws {@link DkCloudSessionExpiredError} when expired.
+   * Verifies that the portal session is still authenticated server-side by issuing a fresh
+   * GET of `/EntrySystemManager.aspx`. Called only on lease acquisition/re-auth (never between
+   * operation steps, because a GET clears the selected system and unsaved form fields).
+   * Throws {@link DkCloudSessionExpiredError} when expired.
    */
   async ensureAuthenticated(options?: { signal?: AbortSignal }): Promise<void> {
     const signal = options?.signal;
@@ -585,12 +658,12 @@ export class DoorKingSession {
     if (isLoginUrl(this.page.url())) {
       throw new DkCloudSessionExpiredError('DK Cloud redirected back to the login page.');
     }
-    const nav = navigateTree(this.page, 'EntrySystems', undefined, {
+    const nav = reloadEntrySystemsPage(this.page, this.baseUrl, {
       timeoutMs: this.timeoutMs,
-      refresh: true,
     });
     if (signal === undefined) {
       await nav;
+      this.clearDirectoryStale();
       return;
     }
     const aborted = Promise.withResolvers<never>();
@@ -608,12 +681,40 @@ export class DoorKingSession {
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       await Promise.race([nav, aborted.promise]);
+      this.clearDirectoryStale();
     } finally {
       signal.removeEventListener('abort', onAbort);
       nav.catch(() => {
         // Suppress late rejection after abort won the race.
       });
     }
+  }
+
+  /** Marks a directory tab (or both tabs when omitted) stale after a portal write. */
+  markDirectoryStale(tab?: DirectoryTab): void {
+    if (tab === undefined) {
+      this.staleDirectoryTabs.add('resident');
+      this.staleDirectoryTabs.add('vendor');
+      return;
+    }
+    this.staleDirectoryTabs.add(tab);
+  }
+
+  /** Clears the stale marker for a directory tab (or both tabs after a fresh tree load). */
+  clearDirectoryStale(tab?: DirectoryTab): void {
+    if (tab === undefined) {
+      this.staleDirectoryTabs.clear();
+      return;
+    }
+    this.staleDirectoryTabs.delete(tab);
+  }
+
+  /** Returns `true` when the given tab (or either tab when omitted) was written since the last fresh load. */
+  isDirectoryStale(tab?: DirectoryTab): boolean {
+    if (tab === undefined) {
+      return this.staleDirectoryTabs.size > 0;
+    }
+    return this.staleDirectoryTabs.has(tab);
   }
 
   /** Builds a query-authenticated URL for a standalone DK Cloud popup `.aspx` page. */

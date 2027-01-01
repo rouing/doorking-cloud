@@ -7,12 +7,15 @@
 import type { Page } from 'playwright-core';
 import { verifyOnclickConfirmContract } from './directory.ts';
 import {
+  HOLIDAY_TOGGLE_ONCLICK_PATTERN,
   NO_FIELD_FINAL_CHECK,
   assertSafeExportResponse,
   assertWithinDeadline,
   cellBoolean,
   cellString,
   dispatchWrite,
+  extractConfirmPrompt,
+  navigateScheduledTransfers,
   navigateTree,
   readControls,
   readSelectLabels,
@@ -57,7 +60,7 @@ import {
   assertSecurityLevel,
   FIELD_LIMITS,
 } from './limits.ts';
-import { assertPortalContractVerified } from './portal-contract.ts';
+import { assertHolidayToggleContract, assertSuccessMessageContract } from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
   AllowUploadResult,
@@ -361,6 +364,7 @@ export async function updateSystemInfo(
   patch: SystemInfoUpdate,
   options?: MutatorOptions<SystemInfo>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'systemInfoSaved');
   if (patch.relays) {
     for (const r of patch.relays) {
       const i = r.relayIndex;
@@ -487,6 +491,7 @@ export async function updateSystemInfo(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedFields.length > 0
             ? { kind: 'form', screen: 'SysInfo', fields: expectedFields }
@@ -597,6 +602,7 @@ export async function updateHoldOpen(
   slots: HoldOpenSlot[],
   options?: MutatorOptions<HoldOpenSlot[]>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'holdOpenSaved');
   const page = session.getPage();
   await navigateTree(page, 'HoldOpen', entrySystemId, {
     timeoutMs: session.timeoutMs,
@@ -643,6 +649,7 @@ export async function updateHoldOpen(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedFields.length > 0
             ? { kind: 'form', screen: 'HoldOpen', fields: expectedFields }
@@ -913,6 +920,10 @@ export async function updateSecurityLevel(
   config: SecurityLevelConfig,
   options?: MutatorOptions<SecurityLevelConfig>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'securityLevelSaved',
+  );
   assertSecurityLevel(config.level);
   assertMaxLength(
     'securityLevel.description',
@@ -988,7 +999,10 @@ export async function updateSecurityLevel(
       'clicking #btn_SecurityLevel_Save',
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
-      { finalCheck: { kind: 'form', screen: 'Security', fields: expectedFields } },
+      {
+        expectedSuccessMessage,
+        finalCheck: { kind: 'form', screen: 'Security', fields: expectedFields },
+      },
     ),
   );
 }
@@ -1115,6 +1129,10 @@ export async function updateAntiPassBack(
   patch: AntiPassBackUpdate,
   options?: MutatorOptions<AntiPassBackConfig>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'antiPassBackSaved',
+  );
   if (patch.resyncAllDevices !== undefined && patch.enableResyncList !== undefined) {
     assertAntiPassBackExclusivity(patch.resyncAllDevices, patch.enableResyncList);
   }
@@ -1311,6 +1329,7 @@ export async function updateAntiPassBack(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedFields.length > 0
             ? { kind: 'form', screen: 'AntiPassBack', fields: expectedFields }
@@ -1386,13 +1405,14 @@ export async function readScheduledTransfersFromPage(
   return { systems, slots };
 }
 
-/** Reads `ScheduledTransfers` systems and slot definitions (`A..D`) via a forced refresh. */
+/** Reads `ScheduledTransfers` systems and slot definitions (`A..D`) for `entrySystemId`. */
 export async function getScheduledTransfers(
   session: DoorKingSession,
+  entrySystemId: string,
   options?: { deadlineAt?: number },
 ): Promise<ScheduledTransfersData> {
   const page = session.getPage();
-  await navigateTree(page, 'ScheduledTransfers', undefined, {
+  await navigateScheduledTransfers(page, entrySystemId, {
     timeoutMs: session.timeoutMs,
     refresh: true,
     deadlineAt: options?.deadlineAt,
@@ -1400,9 +1420,10 @@ export async function getScheduledTransfers(
   return readScheduledTransfersFromPage(page, session.timeoutMs, options?.deadlineAt);
 }
 
-/** Updates `ScheduledTransfers` enrollment flags and/or slot definitions. */
+/** Updates `ScheduledTransfers` enrollment flags and/or slot definitions for `entrySystemId`. */
 export async function updateScheduledTransfers(
   session: DoorKingSession,
+  entrySystemId: string,
   update: {
     systems?: Array<{
       entrySystemId: string;
@@ -1416,8 +1437,12 @@ export async function updateScheduledTransfers(
   },
   options?: WriteDispatchOptions,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'scheduledTransfersSaved',
+  );
   const page = session.getPage();
-  await navigateTree(page, 'ScheduledTransfers', undefined, {
+  await navigateScheduledTransfers(page, entrySystemId, {
     timeoutMs: session.timeoutMs,
     refresh: true,
     deadlineAt: options?.deadlineAt,
@@ -1454,6 +1479,7 @@ export async function updateScheduledTransfers(
         { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
         options,
         {
+          expectedSuccessMessage,
           finalCheck: {
             kind: 'form',
             screen: 'ScheduledTransfers',
@@ -1526,6 +1552,7 @@ export async function updateScheduledTransfers(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       options,
       {
+        expectedSuccessMessage,
         finalCheck:
           expectedSlotFields.length > 0
             ? { kind: 'form', screen: 'ScheduledTransfers', fields: expectedSlotFields }
@@ -1687,6 +1714,7 @@ async function setTrackerBoardState(
   startTimeoutMs: number,
   answerTimeoutMs: number,
   readDeadlineAt: number | undefined,
+  expectedSuccessMessage: string,
   options?: WriteDispatchOptions,
 ): Promise<void> {
   const id = `chkAddlRelaysTracker_${boardIndex}`;
@@ -1713,6 +1741,7 @@ async function setTrackerBoardState(
     popup,
     { kind: 'click', locator },
     toDispatchOptions(`toggling #${id}`, { startTimeoutMs, answerTimeoutMs }, options, {
+      expectedSuccessMessage,
       finalCheck: NO_FIELD_FINAL_CHECK,
     }),
   );
@@ -1725,6 +1754,7 @@ export async function updateRelays(
   relays: Array<Partial<RelayConfig> & { index: number }>,
   options: UpdateRelaysOptions & MutatorOptions<RelaysPageConfig> = {},
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'relaysSaved');
   for (const r of relays) {
     assertRelayIndex(r.index);
     const hasValue =
@@ -1769,6 +1799,7 @@ export async function updateRelays(
             session.timeoutMs,
             session.timeoutMs,
             options.deadlineAt,
+            expectedSuccessMessage,
             options,
           );
         }
@@ -1809,6 +1840,7 @@ export async function updateRelays(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'Relays.aspx', fields: expectedFields }
@@ -1954,7 +1986,7 @@ export async function checkRelays(
           'clicking #btnCheck on RelayControl.aspx',
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
-          { finalCheck: NO_FIELD_FINAL_CHECK },
+          { deferMessageCheck: true, finalCheck: NO_FIELD_FINAL_CHECK },
         ),
       );
       return readRelayControlFromPage(popup, {
@@ -1973,6 +2005,10 @@ export async function setRelayControl(
   commands: Array<{ relayCode: string; active: boolean }>,
   options?: WriteDispatchOptions,
 ): Promise<RelayControlState> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'relayControlApplied',
+  );
   const url = await getRelayControlUrl(session, entrySystemId);
   return withPopupPage(
     session.getContext(),
@@ -2011,6 +2047,7 @@ export async function setRelayControl(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'RelayControl.aspx', fields: expectedFields }
@@ -2100,6 +2137,10 @@ export async function updateDeviceAssociations(
   entries: DeviceAssociationEntry[],
   options?: WriteDispatchOptions,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'deviceAssociationsSaved',
+  );
   for (const e of entries) {
     assertMaxLength(
       `deviceAssociation[${e.index}].device`,
@@ -2143,6 +2184,7 @@ export async function updateDeviceAssociations(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'DeviceAssociation.aspx', fields: expectedFields }
@@ -2230,6 +2272,10 @@ export async function updateFacilityCodes(
   config: Partial<FacilityCodesConfig>,
   options?: MutatorOptions<FacilityCodesConfig>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'facilityCodesSaved',
+  );
   if (config.codes) {
     for (const c of config.codes) {
       assertMaxLength(
@@ -2260,7 +2306,7 @@ export async function updateFacilityCodes(
             'toggling #chkEnableFacilityCode',
             { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
             options,
-            { finalCheck: NO_FIELD_FINAL_CHECK },
+            { expectedSuccessMessage, finalCheck: NO_FIELD_FINAL_CHECK },
           ),
         );
       }
@@ -2284,6 +2330,7 @@ export async function updateFacilityCodes(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'FacilityCodes.aspx', fields: expectedFields }
@@ -2375,6 +2422,10 @@ export async function updateHolidaySchedule(
   update: HolidayEntry[] | Partial<HolidayScheduleConfig>,
   options?: MutatorOptions<HolidayScheduleConfig>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'holidayScheduleSaved',
+  );
   const holidays = Array.isArray(update) ? update : (update.holidays ?? []);
   const holidaysForSecurityLevels = Array.isArray(update)
     ? undefined
@@ -2401,14 +2452,57 @@ export async function updateHolidaySchedule(
         holidaysForSecurityLevels !== undefined &&
         current.holidaysForSecurityLevels !== holidaysForSecurityLevels
       ) {
-        const expectedConfirm = assertPortalContractVerified(session.contract).holidayToggleConfirm;
+        const expectedConfirm = assertHolidayToggleContract(session.contract);
         const toggle = popup.locator('#chkHolidaysForSecurityLevels');
-        const confirmText = await verifyOnclickConfirmContract(
-          toggle,
-          expectedConfirm,
-          '#chkHolidaysForSecurityLevels',
-          { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
-        );
+        let confirmText: string | undefined;
+        let finalCheck = NO_FIELD_FINAL_CHECK;
+        if (expectedConfirm.kind === 'function') {
+          const checkBudget: PageBudget = {
+            deadlineAt: options?.deadlineAt,
+            timeoutMs: session.timeoutMs,
+            action: 'verifying holiday toggle handler before click',
+          };
+          const liveHandler = await pageEvaluate(
+            popup,
+            (fnName: string) => {
+              const el = document.getElementById('chkHolidaysForSecurityLevels');
+              const fn = (window as unknown as Record<string, unknown>)[fnName];
+              return {
+                onclick: el?.getAttribute('onclick') ?? null,
+                fnSource: typeof fn === 'function' ? Function.prototype.toString.call(fn) : null,
+              };
+            },
+            expectedConfirm.functionName,
+            checkBudget,
+          );
+          const match =
+            liveHandler.onclick !== null
+              ? HOLIDAY_TOGGLE_ONCLICK_PATTERN.exec(liveHandler.onclick.trim())
+              : null;
+          const callsFn = match !== null && match[1] === expectedConfirm.functionName;
+          const prompt =
+            liveHandler.fnSource !== null ? extractConfirmPrompt(liveHandler.fnSource) : null;
+          if (!callsFn || prompt === null || !expectedConfirm.enableConfirmPattern.test(prompt)) {
+            throw new DkCloudIncompleteReadError(
+              'Holiday toggle handler or confirmation wording does not match the portal contract.',
+              { reason: 'unexpected_confirm_text', selector: '#chkHolidaysForSecurityLevels' },
+            );
+          }
+          confirmText = holidaysForSecurityLevels ? prompt : undefined;
+          finalCheck = {
+            kind: 'holidayToggle',
+            elementId: 'chkHolidaysForSecurityLevels',
+            functionName: expectedConfirm.functionName,
+            expectedPrompt: prompt,
+          };
+        } else {
+          confirmText = await verifyOnclickConfirmContract(
+            toggle,
+            expectedConfirm,
+            '#chkHolidaysForSecurityLevels',
+            { deadlineAt: options?.deadlineAt, timeoutMs: session.timeoutMs },
+          );
+        }
         await dispatchWrite(
           popup,
           { kind: 'click', locator: toggle },
@@ -2417,11 +2511,27 @@ export async function updateHolidaySchedule(
             { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
             options,
             {
-              finalCheck: NO_FIELD_FINAL_CHECK,
+              expectedSuccessMessage: assertSuccessMessageContract(
+                session.contract,
+                'holidayToggleSaved',
+              ),
+              finalCheck,
               ...(confirmText !== undefined ? { confirmText } : {}),
             },
           ),
         );
+        const checkedAfter = await locatorIsChecked(toggle, {
+          deadlineAt: options?.deadlineAt,
+          timeoutMs: session.timeoutMs,
+          action: 'reading back #chkHolidaysForSecurityLevels',
+          markOnPreExpiry: true,
+        });
+        if (checkedAfter !== holidaysForSecurityLevels) {
+          throw new DkCloudTransportError(
+            `#chkHolidaysForSecurityLevels read back as ${String(checkedAfter)}, expected ${String(holidaysForSecurityLevels)}.`,
+            { screen: 'HolidaySchedule.aspx', reason: 'holiday_toggle_mismatch' },
+          );
+        }
       }
       const expectedFields: FormFieldExpectation[] = [];
       for (const h of holidays) {
@@ -2469,6 +2579,7 @@ export async function updateHolidaySchedule(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? {
@@ -2700,6 +2811,10 @@ export async function updateSystemMessage(
   config: SystemMessageUpdate,
   options?: MutatorOptions<SystemMessageConfig>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'systemMessageSaved',
+  );
   validateSystemMessageUpdate(config);
 
   const url = await session.buildPopupUrl('SysMsg.aspx', { id: entrySystemId });
@@ -2775,6 +2890,7 @@ export async function updateSystemMessage(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'SysMsg.aspx', fields: expectedFields }
@@ -2855,6 +2971,10 @@ export async function updateRelayElevator(
   data: RelayElevatorMatrix,
   options?: MutatorOptions<RelayElevatorMatrix>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'relayElevatorSaved',
+  );
   const url = await session.buildPopupUrl('RelayElevator.aspx', { id: entrySystemId });
   await withPopupPage(
     session.getContext(),
@@ -2890,6 +3010,7 @@ export async function updateRelayElevator(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'RelayElevator.aspx', fields: expectedFields }
@@ -2987,6 +3108,10 @@ export async function updateElevatorReferences(
   refs: ElevatorReferenceEntry[],
   options?: MutatorOptions<ElevatorReferenceEntry[]>,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    'elevatorReferencesSaved',
+  );
   for (const ref of refs) {
     assertIntegerRange('elevatorReference.index', ref.index, 1, 16);
     assertMaxLength(
@@ -3035,6 +3160,7 @@ export async function updateElevatorReferences(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck:
               expectedFields.length > 0
                 ? { kind: 'form', screen: 'ElevatorReference.aspx', fields: expectedFields }
@@ -3075,6 +3201,7 @@ export async function getTransactions(
     columns: TRANSACTION_REQUIRED_COLUMNS,
     nonNullColumns: TRANSACTION_NON_NULL_COLUMNS,
     allPages: options.allPages ?? true,
+    allowUnboundEmpty: true,
     timeoutMs: session.timeoutMs,
   });
   return rows.map((r) => ({
@@ -3125,6 +3252,7 @@ export async function getDataCommHistory(
       const rows = await readWebDataGrid(popup, 'grdDataCommHist', {
         columns: [],
         allPages: options.allPages ?? false,
+        allowUnboundEmpty: true,
         timeoutMs: session.timeoutMs,
         deadlineAt: popupDeadlineAt,
       });
@@ -3174,6 +3302,7 @@ export async function getServerMessages(session: DoorKingSession): Promise<Serve
       readWebDataGrid(popup, 'grdMessageLog', {
         columns: [],
         allPages: true,
+        allowUnboundEmpty: true,
         timeoutMs: session.timeoutMs,
         deadlineAt: popupDeadlineAt,
       }),
@@ -3292,6 +3421,7 @@ export async function updatePreferences(
   historyEntries: number,
   options?: WriteDispatchOptions,
 ): Promise<void> {
+  const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'preferencesSaved');
   assertPreferencesHistoryEntries(historyEntries);
   const url = await session.buildPopupUrl('Preferences.aspx');
   await withPopupPage(
@@ -3313,6 +3443,7 @@ export async function updatePreferences(
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
           {
+            expectedSuccessMessage,
             finalCheck: {
               kind: 'form',
               screen: 'Preferences.aspx',
@@ -3383,7 +3514,7 @@ export async function allowUpload(
           'clicking #btnOK on AllowUpload.aspx',
           { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
           options,
-          { finalCheck: NO_FIELD_FINAL_CHECK },
+          { deferMessageCheck: true, finalCheck: NO_FIELD_FINAL_CHECK },
         ),
       );
       const { message } = await readControls(
@@ -3445,6 +3576,7 @@ export async function changePhoneOrMasterCode(
           options,
           {
             allowRedirect: true,
+            deferMessageCheck: true,
             finalCheck: {
               kind: 'form',
               screen: 'EntrySystemChangePhoneMC.aspx',
@@ -3512,6 +3644,7 @@ export async function resetLastTransactionAddress(
           options,
           {
             allowRedirect: true,
+            deferMessageCheck: true,
             finalCheck: {
               kind: 'form',
               screen: 'ResetLastTransactionAddress.aspx',
