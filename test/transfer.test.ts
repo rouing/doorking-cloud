@@ -1249,6 +1249,92 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     }
   });
 
+  test('transmitAndSettle handles Processing row with empty text and NN-NN-NNN session ID ending in Failure (Connection)', async () => {
+    const session = await openMockSession(browser, portal.baseUrl);
+    const prevNextSessionId = portal.state.nextDataCommSessionId;
+    try {
+      portal.state.nextDataCommSessionId = '7002345';
+      portal.state.sessionLog = [
+        {
+          date: '12/31/2026',
+          time: '13:30:00',
+          session: '12-34-500',
+          event: 'Send Data',
+          status: 'Succeeded',
+          log: '100% complete',
+        },
+      ];
+      portal.state.sessionLogHits = 0;
+      portal.state.onSessionLogLoad = (hit, state) => {
+        if (hit === 2) {
+          state.sessionLog = [
+            ...state.sessionLog,
+            {
+              date: '01/01/2027',
+              time: '13:37:13',
+              session: '12-34-567',
+              event: 'Send Data',
+              status: 'Processing',
+              log: '',
+            },
+          ];
+        } else if (hit >= 3) {
+          state.sessionLog = state.sessionLog.map((entry) =>
+            entry.session === '12-34-567'
+              ? {
+                  ...entry,
+                  status: 'Failed',
+                  log: '192.0.2.1:2000 is not open\r\nCOM done: 01/01/27\r\nSession Complete: Failure (Connection)',
+                }
+              : entry,
+          );
+        }
+      };
+      const seenIds: string[] = [];
+      const seenLogs: string[] = [];
+      const statusEvents: Array<{ event: string; sessionLogId: string; status: string }> = [];
+      const now = Date.now();
+      await assert.rejects(
+        () =>
+          transmitAndSettle(session, '10001', 'delta', {
+            deadlineAt: now + 10_000,
+            settleDeadlineAt: now + 25_000,
+            signal: new AbortController().signal,
+            onDispatch: () => {},
+            onSessionId: (id) => {
+              seenIds.push(id);
+            },
+            onSessionLog: (text) => {
+              seenLogs.push(text);
+            },
+            onSessionLogStatus: (event, info) => {
+              statusEvents.push({ event, sessionLogId: info.sessionLogId, status: info.status });
+            },
+          }),
+        (err: unknown) =>
+          err instanceof DkCloudTransportError &&
+          err.details?.reason === 'session_log_failed' &&
+          err.details?.sessionLogId === '12-34-567' &&
+          err.details?.sessionLogLastLine === 'Session Complete: Failure (Connection)' &&
+          err.details?.sessionLogMatched === true,
+      );
+      assert.deepEqual(seenIds, ['12-34-567']);
+      assert.equal(seenLogs.length, 1);
+      assert.equal(
+        seenLogs[0],
+        '192.0.2.1:2000 is not open\nCOM done: 01/01/27\nSession Complete: Failure (Connection)',
+      );
+      assert.deepEqual(statusEvents, [
+        { event: 'appeared', sessionLogId: '12-34-567', status: 'running' },
+        { event: 'status_change', sessionLogId: '12-34-567', status: 'failed' },
+      ]);
+    } finally {
+      portal.state.onSessionLogLoad = undefined;
+      portal.state.nextDataCommSessionId = prevNextSessionId;
+      await session.close();
+    }
+  });
+
   test('transmitAndSettle correlates by new matching SessionLog ID distinct from 7-digit receipt', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     const context = session.getContext();

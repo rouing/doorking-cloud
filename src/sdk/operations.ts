@@ -1624,9 +1624,15 @@ export class OperationManager<TSession = DoorKingSession> {
           op.sessionLog = logText;
         },
         onSessionLogStatus: (event, info) => {
-          const safeSessionLogId = /^\d{1,18}$/.test(info.sessionLogId)
-            ? info.sessionLogId
-            : 'non-numeric';
+          const rawId = info.sessionLogId;
+          const safeSessionLogId =
+            rawId.length <= 18 &&
+            /^[\d-]+$/.test(rawId) &&
+            !rawId.startsWith('-') &&
+            !rawId.endsWith('-') &&
+            !rawId.includes('--')
+              ? rawId
+              : 'non-numeric';
           this.onDiagnostic?.(
             `dk-cloud sessionLog event=${event} sessionLogId=${safeSessionLogId} status=${info.status} rows=${info.rows} elapsedS=${info.elapsedS}`,
           );

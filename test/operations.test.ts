@@ -366,6 +366,12 @@ describe('OperationManager', () => {
             elapsedS: '1.2',
           });
           opts.onSessionLogStatus?.('status_change', {
+            sessionLogId: '12-34-567',
+            status: 'running',
+            rows: 1,
+            elapsedS: '1.8',
+          });
+          opts.onSessionLogStatus?.('status_change', {
             sessionLogId: '900000042',
             status: 'succeeded',
             rows: 1,
@@ -404,6 +410,7 @@ describe('OperationManager', () => {
     assert.equal(done.dataCommSessionId, 'abc\nsecret-token');
     assert.deepEqual(diagnostics, [
       'dk-cloud sessionLog event=appeared sessionLogId=non-numeric status=running rows=1 elapsedS=1.2',
+      'dk-cloud sessionLog event=status_change sessionLogId=12-34-567 status=running rows=1 elapsedS=1.8',
       'dk-cloud sessionLog event=status_change sessionLogId=900000042 status=succeeded rows=1 elapsedS=2.4',
     ]);
   });
