@@ -64,6 +64,7 @@ import {
   type WriteDispatchOptions,
 } from './dom-helpers.ts';
 import { getEntrySystems, getStatistics, verifyGateBinding } from './entry-systems.ts';
+import { assertStagedFloor } from './limits.ts';
 import {
   DkCloudBusyError,
   DkCloudConflictError,
@@ -2041,7 +2042,7 @@ function initialResidentFields(data: StagedResidentInput): Record<string, unknow
     directoryCode: data.directoryCode ?? '',
     entryCode: data.entryCode ?? '',
     securityLevel: data.securityLevel ?? '',
-    floor: '',
+    floor: data.floor ?? '',
     elevatorRefno: data.elevatorRefno ?? '',
     notes: data.notes ?? '',
   };
@@ -2053,7 +2054,7 @@ function initialVendorFields(data: StagedVendorInput): Record<string, unknown> {
     directoryCode: data.directoryCode ?? '',
     entryCode: data.entryCode ?? '',
     securityLevel: data.securityLevel ?? '',
-    floor: '',
+    floor: data.floor ?? '',
     elevatorRefno: data.elevatorRefno ?? '',
     notes: data.notes ?? '',
   };
@@ -2144,6 +2145,14 @@ export async function executeApplyPlan(
     ) {
       assertHolidayToggleContract(session.contract);
       assertSuccessMessageContract(session.contract, 'holidayToggleSaved');
+    }
+    if (
+      step.kind === 'add_resident' ||
+      step.kind === 'add_vendor' ||
+      step.kind === 'update_resident' ||
+      step.kind === 'update_vendor'
+    ) {
+      assertStagedFloor(step.data.floor);
     }
     if (
       (step.kind === 'update_resident' || step.kind === 'update_vendor') &&

@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import { Writable } from 'node:stream';
 import { describe, it } from 'node:test';
-import { DkCloudAuthError, DkCloudBusyError, DkCloudTimeoutError } from '../src/sdk/errors.ts';
+import {
+  DkCloudAuthError,
+  DkCloudBusyError,
+  DkCloudTimeoutError,
+  DkCloudValidationError,
+} from '../src/sdk/errors.ts';
 import { OperationManager, type OperationBackend } from '../src/sdk/operations.ts';
-import type { ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
+import type { DoorKingSession } from '../src/sdk/session.ts';
+import { executeApplyPlan, type ProjectionDirectoryIndex } from '../src/sdk/transfer.ts';
 import type { EntrySystem, GateBinding } from '../src/sdk/types.ts';
 import { evaluateEntrySystemAccess } from '../src/sdk/entry-systems.ts';
 import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
@@ -648,16 +654,28 @@ describe('sidecar auth and HTTP server', () => {
       await operationManager.waitForIdle();
 
       const badSteps: unknown[] = [
-        // Staged floor rejected on resident and vendor.
+        // Invalid staged floor rejected on resident and vendor.
         {
-          stepId: 's-floor-res',
+          stepId: 's-floor-zero',
           kind: 'add_resident',
-          data: { name: 'Alice', directoryCode: '101', floor: '2' },
+          data: { name: 'Alice', directoryCode: '101', floor: '0' },
         },
         {
-          stepId: 's-floor-ven',
+          stepId: 's-floor-high',
           kind: 'add_vendor',
-          data: { name: 'Plumber', directoryCode: '901', floor: '3' },
+          data: { name: 'Plumber', directoryCode: '901', floor: '65' },
+        },
+        {
+          stepId: 's-floor-leading-zero',
+          kind: 'update_resident',
+          directoryCode: '101',
+          data: { floor: '05' },
+        },
+        {
+          stepId: 's-floor-space',
+          kind: 'update_vendor',
+          directoryCode: '901',
+          data: { floor: ' 5' },
         },
         // Portal IDs rejected.
         {
@@ -1601,5 +1619,45 @@ describe('sidecar auth and HTTP server', () => {
       await app.close();
       await sessionPool.shutdown();
     }
+  });
+
+  it('refuses invalid staged floor in a later step before the first portal write', async () => {
+    const dispatched: string[] = [];
+    const fakeSession = {
+      contract: PRODUCTION_PORTAL_CONTRACT,
+      getPage: () => {
+        throw new Error('portal must not be touched when pre-write validation fails');
+      },
+    } as unknown as DoorKingSession;
+    await assert.rejects(
+      () =>
+        executeApplyPlan(
+          fakeSession,
+          BINDING.entrySystemId,
+          [],
+          [
+            {
+              stepId: 's-valid',
+              kind: 'add_resident',
+              data: { name: 'Alice', directoryCode: '101', floor: '5' },
+            },
+            {
+              stepId: 's-bad-floor',
+              kind: 'add_vendor',
+              data: { name: 'Plumber', directoryCode: '901', floor: '65' },
+            },
+          ],
+          {
+            stepTimeoutMs: 30_000,
+            expectedDirectory: EMPTY_DIRECTORY_INDEX,
+            onDispatch: (step) => {
+              dispatched.push(step.stepId);
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudValidationError && err.details?.['fieldName'] === 'floor',
+    );
+    assert.deepEqual(dispatched, []);
   });
 });

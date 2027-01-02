@@ -99,6 +99,24 @@ export function assertMaxLength(fieldName: string, value: string | undefined, ma
   }
 }
 
+/** Matches `""` (none) or `"1".."64"` without leading zeros or whitespace. */
+export const STAGED_FLOOR_REGEX = /^(?:|[1-9]|[1-5][0-9]|6[0-4])$/;
+
+/** True when `value` is `""` (none) or `"1".."64"` without leading zeros or whitespace. */
+export function isValidStagedFloor(value: string): boolean {
+  return STAGED_FLOOR_REGEX.test(value);
+}
+
+/** Asserts that an optional staged floor is `""` or `"1".."64"` without leading zeros. */
+export function assertStagedFloor(value: string | undefined): void {
+  if (value !== undefined && !isValidStagedFloor(value)) {
+    throw new DkCloudValidationError(
+      'floor must be empty or an integer between 1 and 64 without leading zeros.',
+      { fieldName: 'floor' },
+    );
+  }
+}
+
 /** Asserts that an optional elevator reference is empty or an integer in `1..8`. */
 export function assertElevatorRef(value: string | number | undefined): void {
   if (value === undefined || value === '') {

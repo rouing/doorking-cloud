@@ -57,25 +57,25 @@ Each entry in `appliedSteps` records `status: 'applied'` or `'indeterminate'`. `
 
 All 18 step kinds accepted by `POST /internal/v1/operations/:id/apply` (`cloudStepSchema` in `src/server/routes.ts`). Every step includes `stepId` (`1..128` chars).
 
-| `kind`                       | Purpose                                                                                   |
-| ---------------------------- | ----------------------------------------------------------------------------------------- |
-| `delete_resident`            | Delete resident by `directoryCode`.                                                       |
-| `delete_vendor`              | Delete vendor by `directoryCode`.                                                         |
-| `add_resident`               | Add resident (`data` omits `floor`).                                                      |
-| `add_vendor`                 | Add vendor (`data` omits `floor`).                                                        |
-| `update_resident`            | Update resident by `directoryCode` (cannot change `directoryCode`; omits `floor`).        |
-| `update_vendor`              | Update vendor by `directoryCode` (cannot change `directoryCode`; omits `floor`).          |
-| `delete_device`              | Delete card/device from `resident` or `vendor` tab.                                       |
-| `add_device`                 | Add card/device to `resident` or `vendor` tab.                                            |
-| `update_system_info`         | Update non-destructive system info fields with `expectedBefore`.                          |
-| `update_relays`              | Update relay entries (`index: 0..18`) and optional tracker toggles with `expectedBefore`. |
-| `update_hold_open`           | Update one hold-open slot with `expectedBefore`.                                          |
-| `update_security_level`      | Update one security level config with `expectedBefore`.                                   |
-| `update_anti_pass_back`      | Update anti-passback settings (excluding read-only options) with `expectedBefore`.        |
-| `update_facility_codes`      | Update facility codes with `expectedBefore`.                                              |
-| `update_holidays`            | Update holiday schedule with `expectedBefore`.                                            |
-| `update_system_message`      | Update `Single Line` or `8 Line` system message with `expectedBefore`.                    |
-| `update_relay_elevator`      | Update relay-elevator matrix with `expectedBefore`.                                       |
-| `update_elevator_references` | Update elevator reference list with `expectedBefore`.                                     |
+| `kind`                       | Purpose                                                                                                                           |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `delete_resident`            | Delete resident by `directoryCode`.                                                                                               |
+| `delete_vendor`              | Delete vendor by `directoryCode`.                                                                                                 |
+| `add_resident`               | Add resident (`data.floor` optional: `""` or `1`..`64`; absent = none).                                                           |
+| `add_vendor`                 | Add vendor (`data.floor` optional: `""` or `1`..`64`; absent = none).                                                             |
+| `update_resident`            | Update resident by `directoryCode` (cannot change `directoryCode`; `data.floor` optional: `""` or `1`..`64`, absent = unchanged). |
+| `update_vendor`              | Update vendor by `directoryCode` (cannot change `directoryCode`; `data.floor` optional: `""` or `1`..`64`, absent = unchanged).   |
+| `delete_device`              | Delete card/device from `resident` or `vendor` tab.                                                                               |
+| `add_device`                 | Add card/device to `resident` or `vendor` tab.                                                                                    |
+| `update_system_info`         | Update non-destructive system info fields with `expectedBefore`.                                                                  |
+| `update_relays`              | Update relay entries (`index: 0..18`) and optional tracker toggles with `expectedBefore`.                                         |
+| `update_hold_open`           | Update one hold-open slot with `expectedBefore`.                                                                                  |
+| `update_security_level`      | Update one security level config with `expectedBefore`.                                                                           |
+| `update_anti_pass_back`      | Update anti-passback settings (excluding read-only options) with `expectedBefore`.                                                |
+| `update_facility_codes`      | Update facility codes with `expectedBefore`.                                                                                      |
+| `update_holidays`            | Update holiday schedule with `expectedBefore`.                                                                                    |
+| `update_system_message`      | Update `Single Line` or `8 Line` system message with `expectedBefore`.                                                            |
+| `update_relay_elevator`      | Update relay-elevator matrix with `expectedBefore`.                                                                               |
+| `update_elevator_references` | Update elevator reference list with `expectedBefore`.                                                                             |
 
 Duplicate owners in `owners` (normalized by tab and `directoryCode`) are rejected with `400 VALIDATION_ERROR`.

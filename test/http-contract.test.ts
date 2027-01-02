@@ -573,13 +573,13 @@ describe('HTTP contract fixture (/internal/v1/*)', () => {
         {
           stepId: 's2-add-res',
           kind: 'add_resident',
-          data: { name: 'Bob', directoryCode: '102', securityLevel: '02' },
+          data: { name: 'Bob', directoryCode: '102', securityLevel: '02', floor: '5' },
         },
         {
           stepId: 's3-upd-res',
           kind: 'update_resident',
           directoryCode: '101',
-          data: { name: 'Alice Updated', securityLevel: '02' },
+          data: { name: 'Alice Updated', securityLevel: '02', floor: '2' },
         },
         {
           stepId: 's4-add-dev',

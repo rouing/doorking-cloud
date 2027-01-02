@@ -5,6 +5,7 @@
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
+import { STAGED_FLOOR_REGEX } from '../sdk/limits.ts';
 import type { OperationManager } from '../sdk/operations.ts';
 import { normalizeDirectoryCodeKey } from '../sdk/transfer.ts';
 import type {
@@ -157,6 +158,8 @@ const daysOfWeekSchema = z.strictObject({
 
 const boolByIndexSchema = z.record(z.string().regex(/^\d+$/), z.boolean());
 
+const stagedFloorSchema = z.string().regex(STAGED_FLOOR_REGEX);
+
 const stagedResidentInputSchema = z.strictObject({
   name: z.string().optional(),
   hide: z.boolean().optional(),
@@ -165,6 +168,7 @@ const stagedResidentInputSchema = z.strictObject({
   directoryCode: z.string().optional(),
   entryCode: z.string().optional(),
   securityLevel: z.string().optional(),
+  floor: stagedFloorSchema.optional(),
   elevatorRefno: z.union([z.string(), z.number()]).optional(),
   notes: z.string().optional(),
 });
@@ -174,6 +178,7 @@ const stagedVendorInputSchema = z.strictObject({
   directoryCode: z.string().optional(),
   entryCode: z.string().optional(),
   securityLevel: z.string().optional(),
+  floor: stagedFloorSchema.optional(),
   elevatorRefno: z.union([z.string(), z.number()]).optional(),
   notes: z.string().optional(),
 });

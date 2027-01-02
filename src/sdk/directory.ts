@@ -52,7 +52,7 @@ import {
   type PageBudget,
 } from './page-io.ts';
 import { getStatistics } from './entry-systems.ts';
-import { assertElevatorRef, assertMaxLength, FIELD_LIMITS } from './limits.ts';
+import { assertElevatorRef, assertMaxLength, assertStagedFloor, FIELD_LIMITS } from './limits.ts';
 import {
   assertDeleteConfirmContract,
   assertDeviceDeleteContract,
@@ -701,7 +701,9 @@ function validateOwnerInput(
         { fieldName: `${tab}.${key}`, reason: 'required_on_add' },
       );
     }
-    if (flag === 'elevatorRef' && (typeof value === 'string' || typeof value === 'number')) {
+    if (key === 'floor' && typeof value === 'string') {
+      assertStagedFloor(value);
+    } else if (flag === 'elevatorRef' && (typeof value === 'string' || typeof value === 'number')) {
       assertElevatorRef(value);
     } else if (maxLength !== undefined && typeof value === 'string') {
       assertMaxLength(`${tab}.${key}`, value, maxLength);

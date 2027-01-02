@@ -624,11 +624,11 @@ export interface PortalProjection {
   fetchedAt: string;
 }
 
-/** Staged resident mutation input excluding unverified `floor` writes. */
-export type StagedResidentInput = Omit<ResidentInput, 'floor'>;
+/** Staged resident mutation input. */
+export type StagedResidentInput = ResidentInput;
 
-/** Staged vendor mutation input excluding unverified `floor` writes. */
-export type StagedVendorInput = Omit<VendorInput, 'floor'>;
+/** Staged vendor mutation input. */
+export type StagedVendorInput = VendorInput;
 
 /** Full resident form fields and card multiset expected before an update or delete step. */
 export interface ResidentBeforeState {
