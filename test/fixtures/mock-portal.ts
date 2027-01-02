@@ -2087,9 +2087,10 @@ function renderPopup(
             for (const i of idxs) {
               const r = __relayData[i] || { header: String(i), holdOpen: false, description: 'Relay ' + i, time: '' };
               html += '<input id="txtRelay_' + i + '_Hdr" value="' + esc(r.header) + '" />';
-              html += '<input id="chkRelayHoldOpen_' + i + '" type="checkbox"' + (r.holdOpen ? ' checked' : '') + ' disabled />';
               html += '<input id="txtRelayDescription_' + i + '" value="' + esc(r.description) + '" />';
+              // Tracker rows have neither a hold-open indicator nor a time field on the real portal.
               if (i <= 2) {
+                html += '<input id="chkRelayHoldOpen_' + i + '" type="checkbox"' + (r.holdOpen ? ' checked' : '') + ' disabled />';
                 html += '<input id="txtRelayTime_' + i + '" value="' + esc(r.time) + '" />';
               }
             }

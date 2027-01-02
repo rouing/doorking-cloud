@@ -1565,7 +1565,7 @@ export async function updateScheduledTransfers(
 /**
  * Reads relays and Tracker expansion board state from an already loaded `Relays.aspx` page.
  * Fails closed if no relay rows exist, if a present relay lacks required controls, or if a
- * primary relay (`0..2`) lacks `txtRelayTime_{i}`.
+ * primary relay (`0..2`) lacks `txtRelayTime_{i}` or `chkRelayHoldOpen_{i}`.
  */
 export async function readRelaysConfigFromPage(
   page: Page,
@@ -1626,19 +1626,24 @@ export async function readRelaysConfigFromPage(
       page,
       {
         header: { id: `txtRelay_${i}_Hdr`, kind: 'value' },
-        holdOpen: { id: `chkRelayHoldOpen_${i}`, kind: 'checked' },
         description: { id: `txtRelayDescription_${i}`, kind: 'value' },
       },
       { screen: 'Relays.aspx', deadlineAt: budget.deadlineAt, timeoutMs: budget.timeoutMs },
     );
     let time: string;
+    // Tracker rows have no hold-open indicator (3-10 verified 2027-01-01, 11-18 assumed the same).
+    let holdOpen = false;
     if (i <= 2) {
-      const timeCtrl = await readControls(
+      const primary = await readControls(
         page,
-        { time: { id: `txtRelayTime_${i}`, kind: 'value' } },
+        {
+          holdOpen: { id: `chkRelayHoldOpen_${i}`, kind: 'checked' },
+          time: { id: `txtRelayTime_${i}`, kind: 'value' },
+        },
         { screen: 'Relays.aspx', deadlineAt: budget.deadlineAt, timeoutMs: budget.timeoutMs },
       );
-      time = timeCtrl.time;
+      holdOpen = primary.holdOpen;
+      time = primary.time;
     } else {
       const optTime = await pageEvaluate(
         page,
@@ -1666,7 +1671,7 @@ export async function readRelaysConfigFromPage(
     relays.push({
       index: i,
       header: row.header,
-      holdOpen: row.holdOpen,
+      holdOpen,
       description: row.description,
       time,
     });

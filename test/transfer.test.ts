@@ -2381,7 +2381,6 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         `<input id="chkAddlRelaysTracker_1" type="checkbox" />
           <input id="chkAddlRelaysTracker_2" type="checkbox" checked />
           <input id="txtRelay_3_Hdr" value="3" />
-          <input id="chkRelayHoldOpen_3" type="checkbox" />
           <input id="txtRelayDescription_3" value="Tracker 2 Relay" />
           <button id="btnSave"`,
       );

@@ -708,11 +708,13 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
       DkCloudIncompleteReadError,
     );
 
-    const relaysMissing = createFakeConfigEnv({ missingIds: ['txtRelayTime_0'] });
-    await assert.rejects(
-      () => readRelaysConfigFromPage(relaysMissing.page),
-      DkCloudIncompleteReadError,
-    );
+    for (const missingId of ['txtRelayTime_0', 'chkRelayHoldOpen_0']) {
+      const relaysMissing = createFakeConfigEnv({ missingIds: [missingId] });
+      await assert.rejects(
+        () => readRelaysConfigFromPage(relaysMissing.page),
+        DkCloudIncompleteReadError,
+      );
+    }
 
     const prefsMissing = createFakeConfigEnv({ missingIds: ['txtHistoryEntries'] });
     await assert.rejects(
@@ -2280,6 +2282,35 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       );
       assert.equal(dispatched, 0);
     } finally {
+      await session.close();
+    }
+  });
+
+  test('getRelaysConfig reads Tracker rows, which have a name but no hold-open indicator and no time field', async () => {
+    const prevTracker = portal.state.trackerEnabled;
+    const prevT2 = portal.state.tracker2Enabled;
+    portal.state.trackerEnabled = true;
+    portal.state.tracker2Enabled = true;
+    const session = await openMockSession(browser, portal.baseUrl, 5_000);
+    try {
+      const config = await getRelaysConfig(session, '10001');
+      assert.equal(config.tracker2Enabled, true);
+      assert.deepEqual(
+        config.relays.map((relay) => relay.index),
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+      );
+      for (const relay of config.relays.filter((row) => row.index >= 3)) {
+        assert.deepEqual(relay, {
+          index: relay.index,
+          header: String(relay.index),
+          holdOpen: false,
+          description: `Relay ${relay.index}`,
+          time: '',
+        });
+      }
+    } finally {
+      portal.state.trackerEnabled = prevTracker;
+      portal.state.tracker2Enabled = prevT2;
       await session.close();
     }
   });
