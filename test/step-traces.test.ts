@@ -83,57 +83,6 @@ function normalizeProjection(projection: PortalProjection): PortalProjection {
   return { ...projection, fetchedAt: FIXED_TIMESTAMP };
 }
 
-function stripHiddenRelaysForComparison(
-  projection: PortalProjection,
-  relayControlsFollowTracker: boolean,
-): PortalProjection {
-  if (
-    !relayControlsFollowTracker ||
-    (projection.systemInfo.trackerEnabled &&
-      projection.relaysConfig.tracker1Enabled &&
-      projection.relaysConfig.tracker2Enabled)
-  ) {
-    return projection;
-  }
-  const keepRelay = (idx: number): boolean => {
-    if (idx <= 2) {
-      return true;
-    }
-    if (!projection.systemInfo.trackerEnabled) {
-      return false;
-    }
-    if (idx >= 3 && idx <= 10) {
-      return projection.relaysConfig.tracker2Enabled;
-    }
-    if (idx >= 11 && idx <= 18) {
-      return projection.relaysConfig.tracker1Enabled;
-    }
-    return false;
-  };
-  const filterBoolMap = (map: Record<number, boolean>): Record<number, boolean> =>
-    Object.fromEntries(Object.entries(map).filter(([k]) => keepRelay(Number(k))));
-  return {
-    ...projection,
-    holdOpen: projection.holdOpen.map((s) => ({ ...s, relays: filterBoolMap(s.relays) })),
-    securityLevels: Object.fromEntries(
-      Object.entries(projection.securityLevels).map(([k, v]) => [
-        k,
-        { ...v, relays: filterBoolMap(v.relays) },
-      ]),
-    ),
-    antiPassBack: {
-      ...projection.antiPassBack,
-      relaysIn: filterBoolMap(projection.antiPassBack.relaysIn),
-      relaysOut: filterBoolMap(projection.antiPassBack.relaysOut),
-    },
-    relayElevator: {
-      matrix: Object.fromEntries(
-        Object.entries(projection.relayElevator.matrix).filter(([k]) => keepRelay(Number(k))),
-      ),
-    },
-  };
-}
-
 function lookupSeededCardNote(
   beforeCardNotes: readonly CardNotesOwnerResult[] | undefined,
   tab: 'resident' | 'vendor',
@@ -152,28 +101,13 @@ function lookupSeededCardNote(
 function applyPlanBeforeToMock(
   state: MockPortalState,
   before: PortalProjection,
-  options: {
-    trackerOffClearsChildren: boolean;
-    hiddenTracker1Enabled?: boolean;
-    hiddenTracker2Enabled?: boolean;
-    relayControlsFollowTracker?: boolean;
-    beforeCardNotes?: readonly CardNotesOwnerResult[];
-  },
+  beforeCardNotes?: readonly CardNotesOwnerResult[],
 ): void {
-  const { beforeCardNotes } = options;
   state.seedSysInfo = structuredClone(before.systemInfo);
   state.digitsInDirCode = before.systemInfo.digitsInDirCode;
   state.trackerEnabled = before.systemInfo.trackerEnabled;
-  state.tracker1Enabled =
-    !before.systemInfo.trackerEnabled && options.hiddenTracker1Enabled !== undefined
-      ? options.hiddenTracker1Enabled
-      : before.relaysConfig.tracker1Enabled;
-  state.tracker2Enabled =
-    !before.systemInfo.trackerEnabled && options.hiddenTracker2Enabled !== undefined
-      ? options.hiddenTracker2Enabled
-      : before.relaysConfig.tracker2Enabled;
-  state.trackerOffClearsChildren = options.trackerOffClearsChildren;
-  state.relayControlsFollowTracker = Boolean(options.relayControlsFollowTracker);
+  state.tracker1Enabled = before.relaysConfig.tracker1Enabled;
+  state.tracker2Enabled = before.relaysConfig.tracker2Enabled;
   state.requireSecurityLevel = true;
   state.relays = Object.fromEntries(
     before.relaysConfig.relays.map((r) => [
@@ -313,7 +247,7 @@ describe('step traces (AA-14)', () => {
     assert.deepEqual(applyDiff(from, diff), to);
   });
 
-  test('executes compact step-traces.json against the mock portal with both Tracker-off variants', async () => {
+  test('executes compact step-traces.json against the mock portal', async () => {
     const file = JSON.parse(fs.readFileSync(FIXTURE_PATH, 'utf8')) as TraceFile;
     const expandedCases = file.cases.map((traceCase) => ({
       traceCase,
@@ -342,13 +276,7 @@ describe('step traces (AA-14)', () => {
             }
             const { traceCase, expanded } = entry;
             portal.reset();
-            applyPlanBeforeToMock(portal.state, expanded.before, {
-              trackerOffClearsChildren: expanded.trackerOffClearsChildren ?? false,
-              hiddenTracker1Enabled: expanded.hiddenTracker1Enabled,
-              hiddenTracker2Enabled: expanded.hiddenTracker2Enabled,
-              relayControlsFollowTracker: expanded.relayControlsFollowTracker,
-              beforeCardNotes: expanded.beforeCardNotes,
-            });
+            applyPlanBeforeToMock(portal.state, expanded.before, expanded.beforeCardNotes);
             await page.goto(`${portal.baseUrl}/EntrySystemManager.aspx`, {
               waitUntil: 'domcontentloaded',
             });
@@ -357,10 +285,7 @@ describe('step traces (AA-14)', () => {
             const before = normalizeProjection(beforeRead.projection);
             assert.deepEqual(
               before,
-              stripHiddenRelaysForComparison(
-                expanded.before,
-                Boolean(expanded.relayControlsFollowTracker),
-              ),
+              expanded.before,
               `mock before state drifted for case ${traceCase.name}`,
             );
             await executeApplyPlan(

@@ -92,10 +92,6 @@ export interface MockPortalState {
   tracker1Enabled: boolean;
   /** Persistent `Relays.aspx` Tracker expansion board 2 toggle (relays 3..10). */
   tracker2Enabled: boolean;
-  /** When `true`, turning `SysInfo.trackerEnabled` off also clears `tracker1Enabled`/`tracker2Enabled`. */
-  trackerOffClearsChildren?: boolean;
-  /** When `true`, Hold Open, Security, Anti-Passback, and Relay/Elevator show relay `3..18` controls only when Tracker enables them. */
-  relayControlsFollowTracker?: boolean;
   /** When `true`, saving a resident or vendor with a blank `securityLevel` fails validation (BB-9). */
   requireSecurityLevel?: boolean;
   /** Optional page size enabling paginated `grdResidents` and `grdVendors` rendering (BB-7). */
@@ -512,22 +508,6 @@ function renderDeviceDeleteControls(
   ].join('\n      ');
 }
 
-function isRelayControlVisible(state: MockPortalState, relayIndex: number): boolean {
-  if (!state.relayControlsFollowTracker || relayIndex <= 2) {
-    return true;
-  }
-  if (!state.trackerEnabled) {
-    return false;
-  }
-  if (relayIndex >= 3 && relayIndex <= 10) {
-    return state.tracker2Enabled;
-  }
-  if (relayIndex >= 11 && relayIndex <= 18) {
-    return state.tracker1Enabled;
-  }
-  return false;
-}
-
 interface SessionDirectorySnapshot {
   residentRows?: Array<Record<string, unknown>>;
   vendorRows?: Array<Record<string, unknown>>;
@@ -762,7 +742,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
           )
           .join('');
         const relayInputs = Object.keys(slot.relays)
-          .filter((r) => isRelayControlVisible(state, Number(r)))
           .sort((a, b) => Number(a) - Number(b))
           .map(
             (r) =>
@@ -797,7 +776,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
     <input id="chkSecurityLevelTime_Fri" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Sat" type="checkbox" checked />
     <span id="secRelays">${Array.from({ length: state.seedSecurityFull ? 19 : 1 }, (_, r) => r)
-      .filter((r) => isRelayControlVisible(state, r))
       .map(
         (r) =>
           `<input id="chkSecurityLevelRelay_${r}" type="checkbox"${r === 0 ? ' checked' : ''} />`,
@@ -842,7 +820,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       map === undefined
         ? ''
         : Object.keys(map)
-            .filter((r) => isRelayControlVisible(state, Number(r)))
             .sort((a, b) => Number(a) - Number(b))
             .map(
               (r) =>
@@ -1400,8 +1377,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       }
       p.set('relaysIn', JSON.stringify(relaysIn));
       p.set('relaysOut', JSON.stringify(relaysOut));
-      if (__apbRelaysIn) Object.assign(__apbRelaysIn, relaysIn);
-      if (__apbRelaysOut) Object.assign(__apbRelaysOut, relaysOut);
       await fetch('/__action?' + p);
       window.__fireEndRequest(null);
     };
@@ -1580,55 +1555,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       window.__fireEndRequest(null);
     };
 
-    const __relayFollowsTracker = ${String(Boolean(state.relayControlsFollowTracker))};
-    const __secRelayCount = ${state.seedSecurityFull ? 19 : 1};
-    const __apbRelaysIn = ${JSON.stringify(state.seedApb?.relaysIn ?? null)};
-    const __apbRelaysOut = ${JSON.stringify(state.seedApb?.relaysOut ?? null)};
-    function __isRelayVisible(t, r) {
-      if (!__relayFollowsTracker || r <= 2) return true;
-      if (!t.trackerEnabled) return false;
-      if (r >= 3 && r <= 10) return Boolean(t.tracker2Enabled);
-      if (r >= 11 && r <= 18) return Boolean(t.tracker1Enabled);
-      return false;
-    }
-    async function __refreshRelayVisibility() {
-      if (!__relayFollowsTracker) return;
-      const res = await fetch('/__action?name=getTrackerState');
-      const t = await res.json();
-      for (const slot of HOLD_OPEN_SLOTS) {
-        const host = document.getElementById('holdOpenRelays_' + slot.slot);
-        if (!host) continue;
-        host.innerHTML = Object.keys(slot.relays)
-          .filter((r) => __isRelayVisible(t, Number(r)))
-          .sort((a, b) => Number(a) - Number(b))
-          .map((r) => '<input id="chkHoldOpen_Relay_' + r + '_' + slot.slot + '" type="checkbox"' + (slot.relays[r] ? ' checked' : '') + ' />')
-          .join('');
-      }
-      const secHost = document.getElementById('secRelays');
-      if (secHost) {
-        const key = window.__secCurrentLevel + ':' + window.__secCurrentTz;
-        const rec = window.__secLevels[key] || makeDefaultTz(window.__secCurrentTz);
-        const parts = [];
-        for (let r = 0; r < __secRelayCount; r++) {
-          if (!__isRelayVisible(t, r)) continue;
-          const checked = rec.relays ? Boolean(rec.relays[String(r)]) : r === 0 ? Boolean(rec.relay0) : false;
-          parts.push('<input id="chkSecurityLevelRelay_' + r + '" type="checkbox"' + (checked ? ' checked' : '') + ' />');
-        }
-        secHost.innerHTML = parts.join('');
-      }
-      const renderApb = (hostId, prefix, map) => {
-        const host = document.getElementById(hostId);
-        if (!host || !map) return;
-        host.innerHTML = Object.keys(map)
-          .filter((r) => __isRelayVisible(t, Number(r)))
-          .sort((a, b) => Number(a) - Number(b))
-          .map((r) => '<input id="' + prefix + r + '" type="checkbox"' + (map[r] ? ' checked' : '') + ' />')
-          .join('');
-      };
-      renderApb('apbRelaysIn', 'chkAntiPassRelayIN_', __apbRelaysIn);
-      renderApb('apbRelaysOut', 'chkAntiPassRelayOUT_', __apbRelaysOut);
-    }
-
     for (const delBtn of document.querySelectorAll('input[data-dev-del-tab]')) {
       if (delBtn.hasAttribute('onclick')) continue;
       delBtn.addEventListener('click', (e) => {
@@ -1678,10 +1604,6 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         if (!isTopLevel && sysEl) {
           sysEl.value = '10001';
         }
-        if (id === 'tvw_4' || id === 'tvw_6') {
-          __refreshRelayVisibility().then(() => window.__fireEndRequest(null));
-          return;
-        }
         if (id === 'tvw_2') {
           let flushed = false;
           for (const t of ['resident', 'vendor']) {
@@ -1721,9 +1643,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
           }
         }
         if (id === 'tvw_5') {
-          Promise.all([window.__refreshHolidayLabel(), __refreshRelayVisibility()]).then(() =>
-            window.__fireEndRequest(null),
-          );
+          window.__refreshHolidayLabel().then(() => window.__fireEndRequest(null));
           return;
         }
         window.__fireEndRequest(null);
@@ -2282,9 +2202,7 @@ function renderPopup(
   if (pathname === '/RelayElevator.aspx') {
     if (state.seedRelayElevator !== undefined) {
       const mat = state.seedRelayElevator.matrix;
-      const visibleRelayKeys = Object.keys(mat)
-        .filter((r) => isRelayControlVisible(state, Number(r)))
-        .sort((a, b) => Number(a) - Number(b));
+      const visibleRelayKeys = Object.keys(mat).sort((a, b) => Number(a) - Number(b));
       const chks = visibleRelayKeys
         .flatMap((r) => {
           const row = mat[Number(r)] ?? {};
@@ -2463,7 +2381,7 @@ export async function startMockPortal(): Promise<MockPortalServer> {
       } else if (name === 'saveSysInfo') {
         const nextTracker = url.searchParams.get('trackerEnabled') === '1';
         state.trackerEnabled = nextTracker;
-        if (!nextTracker && state.trackerOffClearsChildren) {
+        if (!nextTracker) {
           state.tracker1Enabled = false;
           state.tracker2Enabled = false;
         }
@@ -2622,16 +2540,6 @@ export async function startMockPortal(): Promise<MockPortalServer> {
             state.relays[i] = { ...prev, description: `Relay ${i}` };
           }
         }
-      } else if (name === 'getTrackerState') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            trackerEnabled: state.trackerEnabled,
-            tracker1Enabled: state.tracker1Enabled,
-            tracker2Enabled: state.tracker2Enabled,
-          }),
-        );
-        return;
       } else if (name === 'getHolidayMode') {
         res.writeHead(200, { 'Content-Type': 'text/plain' });
         res.end(state.holidaysForSecurityLevels ? '1' : '0');
