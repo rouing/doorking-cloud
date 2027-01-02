@@ -8,7 +8,15 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { errors, type Browser, type Route } from 'playwright-core';
-import { getRelaysConfig, getScheduledTransfers } from '../src/sdk/configuration.ts';
+import {
+  getHoldOpen,
+  getHolidaySchedule,
+  getRelaysConfig,
+  getScheduledTransfers,
+  getSecurityLevel,
+  getSystemInfo,
+  getSystemMessage,
+} from '../src/sdk/configuration.ts';
 import { getEntrySystems } from '../src/sdk/entry-systems.ts';
 import {
   getDirectoryDevices,
@@ -8435,6 +8443,540 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       }
     } finally {
       await switchOnPortal.close();
+    }
+  });
+
+  test('PRODUCTION_PORTAL_CONTRACT allows the six proven settings saves with read-back', async () => {
+    const prodPortal = await startMockPortal();
+    try {
+      const session = await openMockSession(
+        browser,
+        prodPortal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        const expectedDirectory = await readDirectoryIndex(session);
+
+        // 1. update_system_info (non-Tracker, non-sensitive); seed server state so mock persists Talk Time
+        const sysBefore = await getSystemInfo(session, '10001');
+        prodPortal.state.seedSysInfo = sysBefore;
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-sysinfo',
+              kind: 'update_system_info',
+              data: { talkTime: '1:01' },
+              expectedBefore: sysBefore,
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+
+        // 2. update_hold_open (normalizes <br> in lblHoldOpenMsg)
+        const holdBefore = await getHoldOpen(session, '10001');
+        const slot1 = holdBefore.find((slot) => slot.slot === 1);
+        assert.ok(slot1);
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-holdopen',
+              kind: 'update_hold_open',
+              slot: { ...slot1, beginTime: '08:00 AM', endTime: '08:05 AM' },
+              expectedBefore: holdBefore,
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+
+        // 3. update_security_level
+        const secBefore = await getSecurityLevel(session, '10001', '02', 1);
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-seclevel',
+              kind: 'update_security_level',
+              config: { ...secBefore, beginTime: '08:00 AM', endTime: '08:05 AM' },
+              expectedBefore: secBefore,
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+
+        // 4. update_relays (no Tracker switch)
+        const relaysBefore = await getRelaysConfig(session, '10001');
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-relays',
+              kind: 'update_relays',
+              relays: [{ index: 0, description: 'Main Gate', time: '02' }],
+              expectedBefore: {
+                tracker1Available: relaysBefore.tracker1Available,
+                tracker2Available: relaysBefore.tracker2Available,
+                tracker1Enabled: relaysBefore.tracker1Enabled,
+                tracker2Enabled: relaysBefore.tracker2Enabled,
+                relays: relaysBefore.relays.map(({ index, header, description, time }) => ({
+                  index,
+                  header,
+                  description,
+                  time,
+                })),
+              },
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+
+        // 5. update_holidays (toggle unchanged)
+        const holBefore = await getHolidaySchedule(session, '10001');
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-holidays',
+              kind: 'update_holidays',
+              config: {
+                holidaysForSecurityLevels: holBefore.holidaysForSecurityLevels,
+                holidays: [{ seq: 1, name: 'Founders Day', month: '01', day: '02' }],
+              },
+              expectedBefore: holBefore,
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+
+        // 6. update_system_message
+        const msgBefore = await getSystemMessage(session, '10001');
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 's-sysmsg',
+              kind: 'update_system_message',
+              config: {
+                mode: 'Single Line',
+                singleLineMessage: 'Welcome Home',
+                singleLineInstructions: msgBefore.singleLineInstructions,
+              },
+              expectedBefore: msgBefore,
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+      } finally {
+        await session.close();
+      }
+
+      // Read all six values back through a fresh session to prove server-side persistence.
+      const verifySession = await openMockSession(
+        browser,
+        prodPortal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        assert.equal((await getSystemInfo(verifySession, '10001')).talkTime, '1:01');
+        const holdAfter = await getHoldOpen(verifySession, '10001');
+        assert.equal(holdAfter.find((s) => s.slot === 1)?.beginTime, '08:00 AM');
+        assert.equal(holdAfter.find((s) => s.slot === 1)?.endTime, '08:05 AM');
+        const secAfter = await getSecurityLevel(verifySession, '10001', '02', 1);
+        assert.equal(secAfter.beginTime, '08:00 AM');
+        assert.equal(secAfter.endTime, '08:05 AM');
+        const relaysAfter = await getRelaysConfig(verifySession, '10001');
+        assert.equal(relaysAfter.relays.find((r) => r.index === 0)?.description, 'Main Gate');
+        assert.equal(relaysAfter.relays.find((r) => r.index === 0)?.time, '02');
+        const holAfter = await getHolidaySchedule(verifySession, '10001');
+        assert.equal(holAfter.holidays.find((h) => h.seq === 1)?.name, 'Founders Day');
+        assert.equal(holAfter.holidays.find((h) => h.seq === 1)?.month, '01');
+        assert.equal(holAfter.holidays.find((h) => h.seq === 1)?.day, '02');
+        assert.equal(
+          (await getSystemMessage(verifySession, '10001')).singleLineMessage,
+          'Welcome Home',
+        );
+      } finally {
+        await verifySession.close();
+      }
+    } finally {
+      await prodPortal.close();
+    }
+  });
+
+  test('PRODUCTION_PORTAL_CONTRACT refuses every locked settings step alone and mixed with zero writes', async () => {
+    const emptySysInfo = {
+      memory: '1',
+      talkTime: '1:00',
+      digitsInDirCode: '4',
+      antiPassBackEnabled: false,
+      serviceType: '1',
+      modelNumber: '1835',
+      areaCodes: '10',
+      areaCodesOptions: ['10'],
+      dialFirst: '',
+      relays: [],
+      transactionsEnabled: true,
+      interfaceWith: false,
+      trackerEnabled: false,
+      multipleSystems: false,
+      baudRate: '9600',
+      timeZone: 'CST',
+    };
+    const emptyRelays = {
+      tracker1Available: true,
+      tracker2Available: true,
+      tracker1Enabled: false,
+      tracker2Enabled: false,
+      relays: [],
+    };
+    const emptySysMsg = {
+      mode: 'Single Line' as const,
+      singleLineMessage: '',
+      singleLineInstructions: '',
+      eightLineMessages: ['', '', '', ''] as [string, string, string, string],
+      eightLineInstructions: ['', '', '', ''] as [string, string, string, string],
+    };
+    const residentStep: CloudStep = {
+      stepId: 'res-open',
+      kind: 'add_resident',
+      data: {
+        name: 'Open Res',
+        directoryCode: '889',
+        securityLevel: '00',
+        elevatorRefno: '1',
+      },
+    };
+    const openSettingsStep: CloudStep = {
+      stepId: 'msg-open',
+      kind: 'update_system_message',
+      config: { mode: 'Single Line', singleLineMessage: 'Open', singleLineInstructions: '' },
+      expectedBefore: emptySysMsg,
+    };
+
+    const sensitiveCase = (
+      field: string,
+      data: Partial<typeof emptySysInfo>,
+    ): { label: string; step: CloudStep; expectedMissing: string } => ({
+      label: `sensitive sysinfo ${field}`,
+      step: {
+        stepId: `lock-sens-${field}`,
+        kind: 'update_system_info',
+        data,
+        expectedBefore: emptySysInfo,
+      },
+      expectedMissing: 'acceptedSuccessMessages.systemSensitiveFieldsSaved',
+    });
+
+    const lockedCases: Array<{ label: string; step: CloudStep; expectedMissing: string }> = [
+      {
+        label: 'tracker master on',
+        step: {
+          stepId: 'lock-trk-on',
+          kind: 'update_system_info',
+          data: { trackerEnabled: true },
+          expectedBefore: emptySysInfo,
+        },
+        expectedMissing: 'acceptedSuccessMessages.systemTrackerToggleSaved',
+      },
+      {
+        label: 'tracker master off',
+        step: {
+          stepId: 'lock-trk-off',
+          kind: 'update_system_info',
+          data: { trackerEnabled: false },
+          expectedBefore: { ...emptySysInfo, trackerEnabled: true },
+        },
+        expectedMissing: 'acceptedSuccessMessages.systemTrackerToggleSaved',
+      },
+      {
+        label: 'tracker board 1 on',
+        step: {
+          stepId: 'lock-t1-on',
+          kind: 'update_relays',
+          options: { tracker1Enabled: true },
+          relays: [],
+          expectedBefore: emptyRelays,
+        },
+        expectedMissing: 'allowedTrackerSwitches.tracker1',
+      },
+      {
+        label: 'tracker board 1 off',
+        step: {
+          stepId: 'lock-t1-off',
+          kind: 'update_relays',
+          options: { tracker1Enabled: false },
+          relays: [],
+          expectedBefore: { ...emptyRelays, tracker1Enabled: true },
+        },
+        expectedMissing: 'allowedTrackerSwitches.tracker1',
+      },
+      {
+        label: 'tracker board 2 on',
+        step: {
+          stepId: 'lock-t2-on',
+          kind: 'update_relays',
+          options: { tracker2Enabled: true },
+          relays: [],
+          expectedBefore: emptyRelays,
+        },
+        expectedMissing: 'allowedTrackerSwitches.tracker2',
+      },
+      {
+        label: 'tracker board 2 off',
+        step: {
+          stepId: 'lock-t2-off',
+          kind: 'update_relays',
+          options: { tracker2Enabled: false },
+          relays: [],
+          expectedBefore: { ...emptyRelays, tracker2Enabled: true },
+        },
+        expectedMissing: 'allowedTrackerSwitches.tracker2',
+      },
+      sensitiveCase('areaCodes', { areaCodes: '10' }),
+      sensitiveCase('antiPassBackEnabled', { antiPassBackEnabled: true }),
+      sensitiveCase('transactionsEnabled', { transactionsEnabled: false }),
+      sensitiveCase('interfaceWith', { interfaceWith: true }),
+      sensitiveCase('multipleSystems', { multipleSystems: true }),
+      sensitiveCase('serviceType', { serviceType: '2' }),
+      sensitiveCase('baudRate', { baudRate: '19200' }),
+      sensitiveCase('timeZone', { timeZone: 'PST' }),
+      {
+        label: 'facility codes on',
+        step: {
+          stepId: 'lock-fc-on',
+          kind: 'update_facility_codes',
+          config: { enabled: true, codes: [] },
+          expectedBefore: { enabled: false, codes: [] },
+        },
+        expectedMissing: 'acceptedSuccessMessages.facilityCodesSaved',
+      },
+      {
+        label: 'facility codes off',
+        step: {
+          stepId: 'lock-fc-off',
+          kind: 'update_facility_codes',
+          config: { enabled: false, codes: [] },
+          expectedBefore: { enabled: true, codes: [] },
+        },
+        expectedMissing: 'acceptedSuccessMessages.facilityCodesSaved',
+      },
+      {
+        label: 'holiday switch on',
+        step: {
+          stepId: 'lock-hol-toggle-on',
+          kind: 'update_holidays',
+          config: { holidaysForSecurityLevels: true, holidays: [] },
+          expectedBefore: { holidaysForSecurityLevels: false, holidays: [] },
+        },
+        expectedMissing: 'acceptedSuccessMessages.holidayToggleSaved',
+      },
+      {
+        label: 'holiday switch off',
+        step: {
+          stepId: 'lock-hol-toggle-off',
+          kind: 'update_holidays',
+          config: { holidaysForSecurityLevels: false, holidays: [] },
+          expectedBefore: { holidaysForSecurityLevels: true, holidays: [] },
+        },
+        expectedMissing: 'acceptedSuccessMessages.holidayToggleSaved',
+      },
+      {
+        label: 'anti-passback',
+        step: {
+          stepId: 'lock-apb',
+          kind: 'update_anti_pass_back',
+          config: {
+            mode: 'Off',
+            recordFacilityCounterEvery: 'Never',
+            resyncAllDevices: false,
+            enableResyncList: false,
+            resyncList: ['', '', '', '', ''],
+            resetFacilityCounter: false,
+            facilityCounter: '0',
+            enableScheduledResyncAll: false,
+            scheduledResyncDays: {
+              sun: false,
+              mon: false,
+              tue: false,
+              wed: false,
+              thu: false,
+              fri: false,
+              sat: false,
+            },
+            scheduledResyncTime: '',
+            relaysIn: {},
+            relaysOut: {},
+          },
+          expectedBefore: {
+            mode: 'Off',
+            recordFacilityCounterEvery: 'Never',
+            resyncAllDevices: false,
+            enableResyncList: false,
+            resyncList: ['', '', '', '', ''],
+            resetFacilityCounter: false,
+            facilityCounter: '0',
+            enableScheduledResyncAll: false,
+            scheduledResyncDays: {
+              sun: false,
+              mon: false,
+              tue: false,
+              wed: false,
+              thu: false,
+              fri: false,
+              sat: false,
+            },
+            scheduledResyncTime: '',
+            relaysIn: {},
+            relaysOut: {},
+            modeOptions: ['Off'],
+            recordFacilityCounterEveryOptions: ['Never'],
+          },
+        },
+        expectedMissing: 'acceptedSuccessMessages.antiPassBackSaved',
+      },
+      {
+        label: 'relay elevator',
+        step: {
+          stepId: 'lock-rel-elev',
+          kind: 'update_relay_elevator',
+          config: { matrix: {} },
+          expectedBefore: { matrix: {} },
+        },
+        expectedMissing: 'acceptedSuccessMessages.relayElevatorSaved',
+      },
+      {
+        label: 'elevator references',
+        step: {
+          stepId: 'lock-elev-refs',
+          kind: 'update_elevator_references',
+          references: [],
+          expectedBefore: [],
+        },
+        expectedMissing: 'acceptedSuccessMessages.elevatorReferencesSaved',
+      },
+    ];
+
+    const fakeSession = {
+      contract: PRODUCTION_PORTAL_CONTRACT,
+      page: {
+        isClosed: () => false,
+        goto: () => {
+          throw new Error('must not navigate before contract gate');
+        },
+      },
+      assertAlive: () => {},
+      defaultTimeoutMs: 5_000,
+    } as unknown as DoorKingSession;
+
+    for (const locked of lockedCases) {
+      const plans: Array<[string, CloudStep[]]> = [
+        ['alone', [locked.step]],
+        ['mixed', [residentStep, openSettingsStep, locked.step]],
+      ];
+      for (const [planLabel, plan] of plans) {
+        const dispatched: string[] = [];
+        await assert.rejects(
+          () =>
+            executeApplyPlan(fakeSession, '10001', [], plan, {
+              stepTimeoutMs: 10_000,
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onDispatch: (step) => {
+                dispatched.push(step.stepId);
+              },
+            }),
+          (err: unknown) =>
+            err instanceof DkCloudIncompleteReadError &&
+            err.details?.reason === 'portal_contract_unverified' &&
+            Array.isArray(err.details?.missing) &&
+            err.details.missing.includes(locked.expectedMissing),
+          `${locked.label} (${planLabel})`,
+        );
+        assert.deepEqual(dispatched, [], `${locked.label} (${planLabel})`);
+      }
+    }
+  });
+
+  test('executeApplyPlan refuses midnight-crossing security level and hold-open windows alone and after add_resident with zero writes', async () => {
+    const days = { sun: true, mon: true, tue: true, wed: true, thu: true, fri: true, sat: true };
+    const before = {
+      level: '02',
+      timeZone: 1 as const,
+      description: 'Standard',
+      beginTime: '08:00 AM',
+      endTime: '05:00 PM',
+      days,
+      relays: {},
+      floors: {},
+    };
+    const badStep: CloudStep = {
+      stepId: 'sec-midnight',
+      kind: 'update_security_level',
+      config: { ...before, beginTime: '01:00 PM', endTime: '12:00 AM' },
+      expectedBefore: before,
+    };
+    const row = { slot: 7 as const, beginTime: '', endTime: '', days, relays: {} };
+    const badRow: CloudStep = {
+      stepId: 'hold-midnight',
+      kind: 'update_hold_open',
+      slot: { ...row, beginTime: '10:00 PM', endTime: '06:00 AM' },
+      expectedBefore: [row],
+    };
+    const addRes: CloudStep = {
+      stepId: 'res-before',
+      kind: 'add_resident',
+      data: { name: 'Before', directoryCode: '889', securityLevel: '02', elevatorRefno: '1' },
+    };
+    const fakeSession = {
+      contract: PRODUCTION_PORTAL_CONTRACT,
+      page: {
+        isClosed: () => false,
+        goto: () => {
+          throw new Error('must not navigate before midnight validation');
+        },
+      },
+      assertAlive: () => {},
+      defaultTimeoutMs: 5_000,
+    } as unknown as DoorKingSession;
+
+    const plans: Array<[string, string, CloudStep[]]> = [
+      ['security alone', 'securityLevel.endTime', [badStep]],
+      ['security mixed', 'securityLevel.endTime', [addRes, badStep]],
+      ['hold open alone', 'holdOpen.7.endTime', [badRow]],
+      ['hold open mixed', 'holdOpen.7.endTime', [addRes, badRow]],
+    ];
+    for (const [label, fieldName, plan] of plans) {
+      const dispatched: string[] = [];
+      await assert.rejects(
+        () =>
+          executeApplyPlan(fakeSession, '10001', [], plan, {
+            stepTimeoutMs: 10_000,
+            expectedDirectory: EMPTY_DIRECTORY_INDEX,
+            onDispatch: (step) => {
+              dispatched.push(step.stepId);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof DkCloudValidationError &&
+          err.details?.fieldName === fieldName &&
+          err.details?.reason === 'time_span_crosses_midnight',
+        label,
+      );
+      assert.deepEqual(dispatched, [], label);
     }
   });
 });

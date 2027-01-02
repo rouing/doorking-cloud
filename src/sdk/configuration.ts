@@ -320,10 +320,10 @@ export async function readSystemInfoFromPage(
     );
     relays.push({
       relayIndex: i,
-      momentary: r.momentary,
-      hold: r.hold,
-      release: r.release,
-      hold1Hr: r.hold1Hr,
+      momentary: r.momentary.trim(),
+      hold: r.hold.trim(),
+      release: r.release.trim(),
+      hold1Hr: r.hold1Hr.trim(),
       postal: r.postal,
       rotary: r.rotary,
       entryCodeFrom: r.entryCodeFrom.trim(),
@@ -632,6 +632,40 @@ export async function getHoldOpen(
   });
 }
 
+/** Minutes since midnight of `h:mm AM/PM`; `null` when unset (`""`, `00:00 AM`) or unreadable. */
+function parseTimeMinutes(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === '' || /^00:00\s*AM$/i.test(trimmed)) {
+    return null;
+  }
+  const match = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(trimmed);
+  if (match === null) {
+    return null;
+  }
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 1 || hour > 12 || minute > 59) {
+    return null;
+  }
+  const isPm = match[3]?.toUpperCase() === 'PM';
+  return ((hour % 12) + (isPm ? 12 : 0)) * 60 + minute;
+}
+
+/**
+ * Rejects a time window whose end is before its begin, when both are set. The portal refuses these on
+ * security levels and hold-open rows: "Time Span cannot cross midnight hour." (verified 2027-01-01).
+ */
+export function assertTimeSpan(fieldName: string, beginTime: string, endTime: string): void {
+  const begin = parseTimeMinutes(beginTime);
+  const end = parseTimeMinutes(endTime);
+  if (begin !== null && end !== null && end < begin) {
+    throw new DkCloudValidationError(
+      `End time "${endTime}" cannot precede begin time "${beginTime}": the portal refuses windows that cross midnight.`,
+      { fieldName, reason: 'time_span_crosses_midnight' },
+    );
+  }
+}
+
 /** Updates one or more hold-open schedule slots, failing closed on any missing control. */
 export async function updateHoldOpen(
   session: DoorKingSession,
@@ -640,6 +674,9 @@ export async function updateHoldOpen(
   options?: MutatorOptions<HoldOpenSlot[]>,
 ): Promise<void> {
   const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'holdOpenSaved');
+  for (const s of slots) {
+    assertTimeSpan(`holdOpen.${s.slot}.endTime`, s.beginTime, s.endTime);
+  }
   const page = session.getPage();
   await navigateTree(page, 'HoldOpen', entrySystemId, {
     timeoutMs: session.timeoutMs,
@@ -962,6 +999,7 @@ export async function updateSecurityLevel(
     'securityLevelSaved',
   );
   assertSecurityLevel(config.level);
+  assertTimeSpan('securityLevel.endTime', config.beginTime, config.endTime);
   assertMaxLength(
     'securityLevel.description',
     config.description,

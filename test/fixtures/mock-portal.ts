@@ -707,10 +707,10 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
     const toneHtml = ([0, 1, 2] as const)
       .map((i) => {
         const r = si?.relays.find((row) => row.relayIndex === i);
-        const mom = r ? r.momentary : i === 0 ? '9' : '';
-        const hold = r ? r.hold : i === 0 ? '8' : '';
-        const rel = r ? r.release : i === 0 ? '7' : '';
-        const h1 = r ? r.hold1Hr : i === 0 ? '6' : '';
+        const mom = r ? (r.momentary === '' ? ' ' : r.momentary) : i === 0 ? '9' : ' ';
+        const hold = r ? (r.hold === '' ? ' ' : r.hold) : i === 0 ? '8' : ' ';
+        const rel = r ? (r.release === '' ? ' ' : r.release) : i === 0 ? '7' : ' ';
+        const h1 = r ? (r.hold1Hr === '' ? ' ' : r.hold1Hr) : i === 0 ? '6' : ' ';
         return `<input id="txtSysInfoMomentary_${i}" value="${escapeHtml(mom)}" /><input id="txtSysInfoHold_${i}" value="${escapeHtml(hold)}" /><input id="txtSysInfoRelease_${i}" value="${escapeHtml(rel)}" /><input id="txtSysInfoHold1Hr_${i}" value="${escapeHtml(h1)}" /><input id="chkSysInfoPostal${i}" type="checkbox"${r?.postal ? ' checked' : ''} /><input id="chkSysInfoRotary${i}" type="checkbox"${r?.rotary ? ' checked' : ''} /><input id="txtSysInfoEntryCodeFrom${i}" value="${escapeHtml(r?.entryCodeFrom ?? '')}" /><input id="txtSysInfoEntryCodeTo${i}" value="${escapeHtml(r?.entryCodeTo ?? '')}" />`;
       })
       .join('');
@@ -722,7 +722,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
     ${renderSelect('ddlSysInfoServiceType', [si?.serviceType ?? 'IP'], si?.serviceType ?? 'IP')}
     ${renderSelect('ddlSysInfoModelNumber', [si?.modelNumber ?? '1835'], si?.modelNumber ?? '1835')}
     ${renderSelect('ddlSysInfoAreaCodes', si?.areaCodesOptions ?? ['10 Area Codes'], si?.areaCodes ?? '10 Area Codes')}
-    <input id="txtSysInfoDialFirst" value="${escapeHtml(si?.dialFirst ?? '')}" />
+    <input id="txtSysInfoDialFirst" value="${escapeHtml(si?.dialFirst ?? '')}" onchange="if (this.value === '') { this.value = '_'; }" onblur="if (this.value === '_') { this.value = ''; }" />
     <input id="chkSysInfoTransactions" type="checkbox"${(si?.transactionsEnabled ?? true) ? ' checked' : ''} />
     <input id="chkSysInfoInterfaceWith" type="checkbox"${si?.interfaceWith ? ' checked' : ''} />
     <input id="chkSysInfoTracker" type="checkbox"${(si?.trackerEnabled ?? state.trackerEnabled) ? ' checked' : ''} />
@@ -730,6 +730,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
     ${renderSelect('ddlSysInfoBaudRate', [si?.baudRate ?? '9600'], si?.baudRate ?? '9600')}
     ${renderSelect('ddlSysInfoTimeZone', [si?.timeZone ?? 'CST'], si?.timeZone ?? 'CST')}
     ${toneHtml}
+    <span id="lblSysInfoMsg"></span>
     <button id="btn_SysInfo_Save" type="button" onclick="window.__saveSysInfo()">Save</button>
   </div>`;
   })()}
@@ -771,6 +772,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         return `<input id="txtHoldOpenBeginTime_${s}" value="${escapeHtml(begin)}" /><input id="txtHoldOpenEndTime_${s}" value="${escapeHtml(end)}" />${dayInputs}<span id="holdOpenRelays_${s}">${relayInputs}</span>`;
       })
       .join('')}
+    <span id="lblHoldOpenMsg"></span>
     <button id="btn_HoldOpen_Save" type="button" onclick="window.__saveHoldOpen()">Save</button>
   </div>
 
@@ -809,6 +811,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
           }).join('')
         : ''
     }
+    <span id="lblSecurityLevelMsg"></span>
     <button id="btn_SecurityLevel_Save" type="button" onclick="window.__saveSecTz()">Save</button>
   </div>
 
@@ -1344,7 +1347,22 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         baudRate: document.getElementById('ddlSysInfoBaudRate').value,
         timeZone: document.getElementById('ddlSysInfoTimeZone').value,
       });
+      for (const i of [0, 1, 2]) {
+        for (const [key, prefix] of [
+          ['mom', 'txtSysInfoMomentary_'],
+          ['hold', 'txtSysInfoHold_'],
+          ['rel', 'txtSysInfoRelease_'],
+          ['h1', 'txtSysInfoHold1Hr_'],
+        ]) {
+          const el = document.getElementById(prefix + i);
+          if (el) p.set(key + i, el.value);
+        }
+      }
       await fetch('/__action?' + p);
+      const msgEl = document.getElementById('lblSysInfoMsg');
+      if (msgEl) {
+        msgEl.textContent = 'System Information Saved';
+      }
       window.__fireEndRequest(null);
     };
 
@@ -1390,7 +1408,35 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
 
     const DAY_KEYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const HOLD_OPEN_SLOTS = ${JSON.stringify(state.holdOpenSlots)};
+    const parseMin = (raw) => {
+      const t = String(raw || '').trim();
+      if (t === '' || /^00:00\\s*AM$/i.test(t)) return null;
+      const m12 = /^(\\d{1,2}):(\\d{2})\\s*(AM|PM)$/i.exec(t);
+      if (m12) {
+        const h = Number(m12[1]);
+        const min = Number(m12[2]);
+        if (h < 1 || h > 12 || min > 59) return null;
+        const pm = m12[3].toUpperCase() === 'PM';
+        return (h === 12 ? (pm ? 12 : 0) : pm ? h + 12 : h) * 60 + min;
+      }
+      return null;
+    };
+    const crossesMidnight = (begin, end) => {
+      const from = parseMin(begin);
+      const to = parseMin(end);
+      return from !== null && to !== null && to < from;
+    };
     window.__saveHoldOpen = async () => {
+      for (const { slot } of HOLD_OPEN_SLOTS) {
+        const begin = document.getElementById('txtHoldOpenBeginTime_' + slot);
+        const end = document.getElementById('txtHoldOpenEndTime_' + slot);
+        if (begin && end && crossesMidnight(begin.value, end.value)) {
+          document.getElementById('lblHoldOpenMsg').textContent =
+            'Time Span cannot cross midnight hour for Time ' + slot;
+          window.__fireEndRequest(null);
+          return;
+        }
+      }
       const updated = HOLD_OPEN_SLOTS.map((slot) => {
         const s = slot.slot;
         const beginEl = document.getElementById('txtHoldOpenBeginTime_' + s);
@@ -1418,6 +1464,11 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         };
       });
       await fetch('/__action?name=saveHoldOpen&slots=' + encodeURIComponent(JSON.stringify(updated)));
+      const msgEl = document.getElementById('lblHoldOpenMsg');
+      if (msgEl) {
+        msgEl.innerHTML =
+          "Hold Open Information Saved to Cloud Database.<br>Use the 'Snd Data' button above to send to Entry System.";
+      }
       window.__fireEndRequest(null);
     };
 
@@ -1496,10 +1547,20 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         const chk = document.getElementById('chkSecurityLevelFloor_' + pad);
         if (txt && chk) floors[String(f)] = { label: txt.value, enabled: chk.checked };
       }
+      const beginTime = document.getElementById('txtSecurityLevelBeginTime').value;
+      const endTime = document.getElementById('txtSecurityLevelEndTime').value;
+      if (crossesMidnight(beginTime, endTime)) {
+        const msgEl = document.getElementById('lblSecurityLevelMsg');
+        if (msgEl) {
+          msgEl.textContent = 'Time Span cannot cross midnight hour.';
+        }
+        window.__fireEndRequest(null);
+        return;
+      }
       const rec = {
         description: document.getElementById('txtSecurityLevelDescription').value,
-        beginTime: document.getElementById('txtSecurityLevelBeginTime').value,
-        endTime: document.getElementById('txtSecurityLevelEndTime').value,
+        beginTime,
+        endTime,
         days,
         relay0: Boolean(relays['0']),
         relays,
@@ -1512,6 +1573,10 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
           '&rec=' +
           encodeURIComponent(JSON.stringify(rec)),
       );
+      const msgEl = document.getElementById('lblSecurityLevelMsg');
+      if (msgEl) {
+        msgEl.textContent = 'Security Level Information Saved';
+      }
       window.__fireEndRequest(null);
     };
 
@@ -1901,6 +1966,7 @@ function renderPopup(
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
         <input id="chkHolidaysForSecurityLevels" type="checkbox"${state.holidaysForSecurityLevels ? ' checked' : ''} onclick="${holidayOnclick}" />
         ${holidayInputs}
+        <span id="lblMsg"></span>
         <button id="btnSave" type="button" onclick="window.__saveHolidays()">Save</button>
         <script>
           const __holSeqs = ${JSON.stringify(holidaySeqs)};
@@ -1934,6 +2000,10 @@ function renderPopup(
               rows: JSON.stringify(rows),
             });
             await fetch('/__action?' + p);
+            const msgEl = document.getElementById('lblMsg');
+            if (msgEl) {
+              msgEl.textContent = 'Holidays Saved';
+            }
             window.__fireEndRequest(null);
           };
         </script>
@@ -2029,6 +2099,7 @@ function renderPopup(
         <input id="rblLines_0" type="radio" name="rblLines" ${is8 ? '' : 'checked'} onclick="window.__switchSysMsgMode('Single Line', this)" />
         <input id="rblLines_1" type="radio" name="rblLines" ${is8 ? 'checked' : ''} onclick="window.__switchSysMsgMode('8 Line', this)" />
         <div id="sysMsgFields">${fieldsHtml}</div>
+        <span id="lblMsg"></span>
         <button id="btnSave" type="button" onclick="window.__saveSysMsg()">Save</button>
         <script>
           const __sysMsgSingleHtml = ${JSON.stringify(singleHtml)};
@@ -2049,6 +2120,10 @@ function renderPopup(
               params.set(input.id, input.value);
             }
             await fetch('/__action?' + params);
+            const msgEl = document.getElementById('lblMsg');
+            if (msgEl) {
+              msgEl.textContent = 'System Messages Saved';
+            }
             window.__fireEndRequest(null);
           };
         </script>
@@ -2406,6 +2481,21 @@ export async function startMockPortal(): Promise<MockPortalServer> {
             multipleSystems: url.searchParams.get('multipleSystems') === '1',
             baudRate: url.searchParams.get('baudRate') ?? state.seedSysInfo.baudRate,
             timeZone: url.searchParams.get('timeZone') ?? state.seedSysInfo.timeZone,
+            relays: state.seedSysInfo.relays.map((r) => {
+              const i = r.relayIndex;
+              const readTone = (param: string, fallback: string) => {
+                const raw = url.searchParams.get(param);
+                if (raw === null) return fallback;
+                return raw === '' ? ' ' : raw;
+              };
+              return {
+                ...r,
+                momentary: readTone(`mom${i}`, r.momentary),
+                hold: readTone(`hold${i}`, r.hold),
+                release: readTone(`rel${i}`, r.release),
+                hold1Hr: readTone(`h1${i}`, r.hold1Hr),
+              };
+            }),
           };
         }
       } else if (name === 'saveApb' && state.seedApb !== undefined) {

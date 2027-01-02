@@ -183,8 +183,16 @@ export interface PortalContract {
  *   `No` (`tc_tpVendors_btnVendorDeviceDeleteNo`) so deleted cards do not stay enabled.
  * - Owner delete and card delete produce no new message text (`''`).
  *
+ * Confirmed by live write tests with these save functions (portal only, nothing sent, verified 2027-01-01):
+ * - `SysMsg.aspx` (`#lblMsg`), `Relays.aspx` (`#lblMsg`), `SysInfo` (`#lblSysInfoMsg`, non-Tracker/non-sensitive fields),
+ *   `Security` (`#lblSecurityLevelMsg`), `HolidaySchedule.aspx` (`#lblMsg`), and `HoldOpen` (`#lblHoldOpenMsg`,
+ *   `<br>` between sentences normalizes to no space in `textContent`). Popups stay open after Save.
+ *
  * Still unset (fail closed before the first portal write or send for operations requiring them):
- * - All settings `acceptedSuccessMessages` (settings pages were not write-tested live).
+ * - `systemTrackerToggleSaved`, `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`,
+ *   `scheduledTransfersSaved`, `relayControlApplied`, `deviceAssociationsSaved`, `facilityCodesSaved`,
+ *   `holidayToggleSaved`, `relayElevatorSaved`, `elevatorReferencesSaved`, `preferencesSaved`.
+ * - `allowedTrackerSwitches.tracker1` and `allowedTrackerSwitches.tracker2` (both `false`).
  * - `sendSessionEvents.delta`: only full sends (`Send All Data`) were observed live.
  */
 export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
@@ -246,20 +254,26 @@ export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
     residentDeleted: { selector: '#tc_tpResidents_lblResidentsMsg', text: '' },
     vendorDeleted: { selector: '#tc_tpVendors_lblVendorsMsg', text: '' },
     residentSettingsSaved: null,
-    systemInfoSaved: null,
+    systemInfoSaved: { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
     systemTrackerToggleSaved: null,
     systemSensitiveFieldsSaved: null,
-    holdOpenSaved: null,
-    securityLevelSaved: null,
+    holdOpenSaved: {
+      selector: '#lblHoldOpenMsg',
+      text: "Hold Open Information Saved to Cloud Database.Use the 'Snd Data' button above to send to Entry System.",
+    },
+    securityLevelSaved: {
+      selector: '#lblSecurityLevelMsg',
+      text: 'Security Level Information Saved',
+    },
     antiPassBackSaved: null,
     scheduledTransfersSaved: null,
-    relaysSaved: null,
+    relaysSaved: { selector: '#lblMsg', text: 'Relays Saved' },
     relayControlApplied: null,
     deviceAssociationsSaved: null,
     facilityCodesSaved: null,
     holidayToggleSaved: null,
-    holidayScheduleSaved: null,
-    systemMessageSaved: null,
+    holidayScheduleSaved: { selector: '#lblMsg', text: 'Holidays Saved' },
+    systemMessageSaved: { selector: '#lblMsg', text: 'System Messages Saved' },
     relayElevatorSaved: null,
     elevatorReferencesSaved: null,
     preferencesSaved: null,

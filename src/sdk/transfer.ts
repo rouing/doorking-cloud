@@ -19,6 +19,7 @@ import {
   getRelayElevator,
   getRelaysConfig,
   getScheduledTransfers,
+  assertTimeSpan,
   getSecurityLevel,
   getSystemInfo,
   getSystemMessage,
@@ -2154,6 +2155,12 @@ export async function executeApplyPlan(
     ) {
       assertHolidayToggleContract(session.contract);
       assertSuccessMessageContract(session.contract, 'holidayToggleSaved');
+    }
+    if (step.kind === 'update_security_level') {
+      assertTimeSpan('securityLevel.endTime', step.config.beginTime, step.config.endTime);
+    }
+    if (step.kind === 'update_hold_open') {
+      assertTimeSpan(`holdOpen.${step.slot.slot}.endTime`, step.slot.beginTime, step.slot.endTime);
     }
     if (
       step.kind === 'add_resident' ||

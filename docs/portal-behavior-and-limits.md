@@ -2,9 +2,9 @@
 
 ## Live send gate
 
-> **Partial live verification; not approved for live sends.** `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is verified per capability (`assertEntrySystemContract`, `assertSendGridContract`, `assertSendSessionEventContract`, `assertDeleteConfirmContract`, `assertDeviceDeleteContract`, `assertHolidayToggleContract`, `assertTrackerSwitchContract`, `assertSuccessMessageContract`).
+> **Partial live verification.** Full sends are in use; anything not proven on the live portal is refused. `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is verified per capability (`assertEntrySystemContract`, `assertSendGridContract`, `assertSendSessionEventContract`, `assertDeleteConfirmContract`, `assertDeviceDeleteContract`, `assertHolidayToggleContract`, `assertTrackerSwitchContract`, `assertSuccessMessageContract`).
 
-An unset field throws `CLOUD_INCOMPLETE_READ` with `reason: 'portal_contract_unverified'` and blocks only operations requiring it (plans are checked before the first portal write). Resident and vendor `deviceDeletes.*.panel` and `acceptedSuccessMessages` are enabled. Still unset: all settings `acceptedSuccessMessages`, `allowedTrackerSwitches` (`tracker1` and `tracker2`, both `false`), and `sendSessionEvents.delta`.
+An unset field throws `CLOUD_INCOMPLETE_READ` with `reason: 'portal_contract_unverified'` and blocks only operations requiring it (plans are checked before the first portal write). Resident and vendor `deviceDeletes.*.panel` and `acceptedSuccessMessages`, plus six settings pages (`systemInfoSaved` for non-Tracker/non-sensitive fields, `holdOpenSaved`, `securityLevelSaved`, `relaysSaved`, `holidayScheduleSaved`, and `systemMessageSaved`), are enabled. Still unset and refused: `systemTrackerToggleSaved`, `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`, `scheduledTransfersSaved`, `relayControlApplied`, `deviceAssociationsSaved`, `facilityCodesSaved`, `holidayToggleSaved`, `relayElevatorSaved`, `elevatorReferencesSaved`, `preferencesSaved`, `allowedTrackerSwitches` (`tracker1` and `tracker2`, both `false`), and `sendSessionEvents.delta`.
 
 ## What the sidecar reads and writes
 
@@ -24,6 +24,7 @@ In `transmit`, the sidecar triggers `Send Data` in either `delta` (`sendall=n`) 
 - **No pulls or live relay control:** Receive Transactions and live relay triggers stay on SOAP in `doorking-api`. There is no cloud-only push.
 - **No durable storage:** Operation state lives in process memory only. PostgreSQL in `doorking-api` is the system of record.
 - **No `directoryCode` renames on update:** `update_resident` and `update_vendor` reject any `data.directoryCode` that differs from the normalized target `directoryCode`.
+- **No time windows across midnight:** The portal refuses a security-level or hold-open window whose end is before its begin. The sidecar rejects it before the first write (`CLOUD_VALIDATION_ERROR`, `reason: 'time_span_crosses_midnight'`).
 - **No destructive system-info changes:** `update_system_info` omits `memory`, `digitsInDirCode`, and `modelNumber` so it cannot wipe resident/device data.
 - **No `--no-sandbox`:** Chromium runs with the OS sandbox enabled under `seccomp.json`.
 - **No self-extended leases:** Only `doorking-api` extends `grantUntil` via `POST /internal/v1/operations/:id/lease`.

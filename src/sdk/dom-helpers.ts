@@ -4558,6 +4558,10 @@ export async function writeFormControl(
         el.value = op.value;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        // Masked inputs (e.g. MaskedEditBehavior) show placeholder '_' after change and clear only on blur (verified 2027-01-01).
+        if (el.value !== op.value) {
+          el.dispatchEvent(new Event('blur', { bubbles: false }));
+        }
         return { ok: true, value: null };
       }
       if (op.kind === 'checkbox') {

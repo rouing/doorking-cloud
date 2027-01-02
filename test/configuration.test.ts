@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import type { Browser, BrowserContext, Locator, Page } from 'playwright-core';
 import {
+  assertTimeSpan,
   changePhoneOrMasterCode,
   exportTransactions,
   getActiveSendSlots,
@@ -21,6 +22,7 @@ import {
   getRelaysConfig,
   getScheduledTransfers,
   getSecurityLevel,
+  getSystemInfo,
   getSystemMessage,
   readAntiPassBackFromPage,
   readDeviceAssociationsFromPage,
@@ -237,6 +239,9 @@ function createFakeConfigEnv(opts?: {
     new FakeInput('hdnEntrySystemID', { value: '10001' }),
     new FakeInput('tvw_SelectedNode', { value: 'tvw_3' }),
     new FakeInput('lblMsg', { type: 'span' }),
+    new FakeInput('lblSysInfoMsg', { type: 'span' }),
+    new FakeInput('lblHoldOpenMsg', { type: 'span' }),
+    new FakeInput('lblSecurityLevelMsg', { type: 'span' }),
     new FakeInput('btnSave', { type: 'button' }),
     new FakeInput('btn_SysInfo_Save', { type: 'button' }),
     new FakeInput('btn_HoldOpen_Save', { type: 'button' }),
@@ -573,11 +578,27 @@ function createFakeConfigEnv(opts?: {
           });
         }
       }
-      if (el.id === 'btnSave' && currentUrl.includes('/Relays.aspx')) {
-        const msg = elements.get('lblMsg');
+      const setLabel = (labelId: string, text: string) => {
+        const msg = elements.get(labelId);
         if (msg instanceof FakeInput) {
-          msg.textContent = 'Relays Saved';
+          msg.textContent = text;
         }
+      };
+      if (el.id === 'btn_SysInfo_Save') {
+        setLabel('lblSysInfoMsg', 'System Information Saved');
+      } else if (el.id === 'btn_HoldOpen_Save') {
+        setLabel(
+          'lblHoldOpenMsg',
+          "Hold Open Information Saved to Cloud Database.Use the 'Snd Data' button above to send to Entry System.",
+        );
+      } else if (el.id === 'btn_SecurityLevel_Save') {
+        setLabel('lblSecurityLevelMsg', 'Security Level Information Saved');
+      } else if (el.id === 'btnSave' && currentUrl.includes('/Relays.aspx')) {
+        setLabel('lblMsg', 'Relays Saved');
+      } else if (el.id === 'btnSave' && currentUrl.includes('/HolidaySchedule.aspx')) {
+        setLabel('lblMsg', 'Holidays Saved');
+      } else if (el.id === 'btnSave' && currentUrl.includes('/SysMsg.aspx')) {
+        setLabel('lblMsg', 'System Messages Saved');
       }
       fireEndRequest(el);
     };
@@ -1434,11 +1455,19 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
     );
     assert.equal(noneDispatched, 2);
 
-    // Unproven holidayScheduleSaved refuses before clicking on PRODUCTION_PORTAL_CONTRACT.
-    const prodEnv = createFakeConfigEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
+    // When holidayScheduleSaved is null, updateHolidaySchedule refuses before clicking.
+    const lockedEnv = createFakeConfigEnv({
+      contract: {
+        ...PRODUCTION_PORTAL_CONTRACT,
+        acceptedSuccessMessages: {
+          ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+          holidayScheduleSaved: null,
+        },
+      },
+    });
     await assert.rejects(
       () =>
-        updateHolidaySchedule(prodEnv.session, '10001', {
+        updateHolidaySchedule(lockedEnv.session, '10001', {
           holidaysForSecurityLevels: false,
           holidays: [],
         }),
@@ -1447,16 +1476,8 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
         err.details?.reason === 'portal_contract_unverified',
     );
 
-    // Once holidayScheduleSaved is proven, an unchanged toggle still skips holidayToggleConfirm.
-    const unchangedEnv = createFakeConfigEnv({
-      contract: {
-        ...PRODUCTION_PORTAL_CONTRACT,
-        acceptedSuccessMessages: {
-          ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
-          holidayScheduleSaved: { selector: '#lblMsg', text: '' },
-        },
-      },
-    });
+    // With PRODUCTION_PORTAL_CONTRACT, an unchanged toggle still skips holidayToggleConfirm.
+    const unchangedEnv = createFakeConfigEnv({ contract: PRODUCTION_PORTAL_CONTRACT });
     await updateHolidaySchedule(unchangedEnv.session, '10001', {
       holidaysForSecurityLevels: false,
       holidays: [],
@@ -3037,5 +3058,166 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       );
     }
     assert.equal(opened, false);
+  });
+
+  test('assertTimeSpan rejects end before begin and allows valid/equal/unset windows', async () => {
+    for (const [begin, end] of [
+      ['01:00 PM', '12:00 AM'],
+      ['12:30 PM', '12:15 AM'],
+      ['08:05 AM', '08:00 AM'],
+    ] as const) {
+      assert.throws(
+        () => assertTimeSpan('securityLevel.endTime', begin, end),
+        (err: unknown) =>
+          err instanceof DkCloudValidationError &&
+          err.details?.fieldName === 'securityLevel.endTime' &&
+          err.details?.reason === 'time_span_crosses_midnight',
+        `${begin} -> ${end}`,
+      );
+    }
+    for (const [begin, end] of [
+      ['01:00 PM', '11:45 PM'],
+      ['08:00 AM', '08:00 AM'],
+      ['', '12:00 AM'],
+      ['01:00 PM', ''],
+      ['00:00 AM', '12:00 AM'],
+      ['01:00 PM', '00:00 AM'],
+      ['bad', '01:00 AM'],
+    ] as const) {
+      assert.doesNotThrow(
+        () => assertTimeSpan('securityLevel.endTime', begin, end),
+        `${begin} -> ${end}`,
+      );
+    }
+
+    let openedPage = false;
+    const fakeSession = {
+      contract: PRODUCTION_PORTAL_CONTRACT,
+      getPage: () => {
+        openedPage = true;
+        throw new Error('must not open a page for a midnight-crossing window');
+      },
+    } as unknown as DoorKingSession;
+    await assert.rejects(
+      () =>
+        updateSecurityLevel(fakeSession, '10001', {
+          level: '02',
+          timeZone: 1,
+          description: 'Night',
+          beginTime: '01:00 PM',
+          endTime: '12:00 AM',
+          days: { sun: true, mon: true, tue: true, wed: true, thu: true, fri: true, sat: true },
+          relays: {},
+          floors: {},
+        }),
+      (err: unknown) =>
+        err instanceof DkCloudValidationError &&
+        err.details?.reason === 'time_span_crosses_midnight',
+    );
+    const days = {
+      sun: false,
+      mon: true,
+      tue: false,
+      wed: false,
+      thu: false,
+      fri: false,
+      sat: false,
+    };
+    await assert.rejects(
+      () =>
+        updateHoldOpen(fakeSession, '10001', [
+          { slot: 1, beginTime: '08:00 AM', endTime: '05:00 PM', days, relays: {} },
+          { slot: 7, beginTime: '10:00 PM', endTime: '06:00 AM', days, relays: {} },
+        ]),
+      (err: unknown) =>
+        err instanceof DkCloudValidationError &&
+        err.details?.fieldName === 'holdOpen.7.endTime' &&
+        err.details?.reason === 'time_span_crosses_midnight',
+    );
+    assert.equal(openedPage, false);
+  });
+
+  test('SysInfo trims single-space unset tones and blurs masked dialFirst on clear; sticky mask value still fails', async () => {
+    const portal = await startMockPortal();
+    try {
+      const session = await openMockSession(
+        browser,
+        portal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        const before = await getSystemInfo(session, '10001');
+        // Mock serves unset tones on relay 1 as single spaces (' ').
+        const relay1Before = before.relays.find((r) => r.relayIndex === 1);
+        assert.equal(relay1Before?.momentary, '');
+        assert.equal(relay1Before?.hold, '');
+        assert.equal(relay1Before?.release, '');
+        assert.equal(relay1Before?.hold1Hr, '');
+
+        // Seed server state with dialFirst='1' and tone='5'.
+        portal.state.seedSysInfo = {
+          ...before,
+          dialFirst: '1',
+          relays: before.relays.map((r) => (r.relayIndex === 1 ? { ...r, momentary: '5' } : r)),
+        };
+      } finally {
+        await session.close();
+      }
+
+      // Reopen a writer session so the browser actually loads '1' and '5' before clearing.
+      const writerSession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        const seeded = await getSystemInfo(writerSession, '10001');
+        assert.equal(seeded.dialFirst, '1');
+        assert.equal(seeded.relays.find((r) => r.relayIndex === 1)?.momentary, '5');
+        await updateSystemInfo(writerSession, '10001', {
+          dialFirst: '',
+          relays: [{ relayIndex: 1, momentary: '' }],
+        });
+      } finally {
+        await writerSession.close();
+      }
+
+      // Verify dialFirst cleared and tone stayed empty in a fresh session.
+      const verifySession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        const after = await getSystemInfo(verifySession, '10001');
+        assert.equal(after.dialFirst, '');
+        assert.equal(after.relays.find((r) => r.relayIndex === 1)?.momentary, '');
+
+        // Confirm that a masked field keeping a wrong value after blur still fails strictly.
+        const page = verifySession.getPage();
+        await page.evaluate(() => {
+          const el = document.getElementById('txtSysInfoDialFirst');
+          if (el instanceof HTMLInputElement) {
+            el.onchange = () => {
+              if (el.value === '') el.value = '_';
+            };
+            el.onblur = () => {
+              el.value = 'STUCK';
+            };
+          }
+        });
+        await assert.rejects(
+          () => updateSystemInfo(verifySession, '10001', { dialFirst: '' }),
+          (err: unknown) => err instanceof DkCloudValidationError,
+        );
+      } finally {
+        await verifySession.close();
+      }
+    } finally {
+      await portal.close();
+    }
   });
 });
