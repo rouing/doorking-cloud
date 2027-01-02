@@ -1,0 +1,14 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "DoorKing Cloud Sidecar",
+  "description": "Internal Playwright sidecar (doorking-cloud) executing opt-in DK Cloud Web full Send All Data workflows for DoorKing Gate Manager on Series 30 SOAP gates.",
+  "branch": "main",
+  "folders": ["docs7"],
+  "excludeFolders": ["dist", "test", "node_modules"],
+  "rules": [
+    "doorking-cloud is an internal Playwright sidecar reachable only by doorking-api over the private Docker network with no published host port; never describe or treat it as a standalone SDK.",
+    "All DK Cloud sends perform a full Send All Data transfer for Series 30 SOAP gates; pulls and live relays remain on SOAP.",
+    "Interpret DoorKing portal vocabulary only inside doorking-cloud; expose usable and unusableReason rather than duplicating portal labels in callers.",
+    "Use synthetic fixtures and RFC 2606/5737 placeholders exclusively in documentation and examples; never include live credentials, private hostnames, or real phone numbers."
+  ]
+}

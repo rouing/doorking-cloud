@@ -278,7 +278,10 @@ function createFakeConfigEnv(opts?: {
     ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(
       (d) => new FakeInput(`chkHoldOpen_${d}_1`, { type: 'checkbox', checked: d === 'Mon' }),
     ),
-    new FakeInput('chkHoldOpen_Relay_0_1', { type: 'checkbox', checked: true }),
+    ...Array.from(
+      { length: 19 },
+      (_, r) => new FakeInput(`chkHoldOpen_Relay_${r}_1`, { type: 'checkbox', checked: r === 0 }),
+    ),
     // Security
     new FakeSelect('ddlSecurityLevel', {
       value: '02',
@@ -291,12 +294,21 @@ function createFakeConfigEnv(opts?: {
     ...['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(
       (d) => new FakeInput(`chkSecurityLevelTime_${d}`, { type: 'checkbox', checked: true }),
     ),
-    new FakeInput('chkSecurityLevelRelay_0', { type: 'checkbox', checked: true }),
+    ...Array.from(
+      { length: 19 },
+      (_, r) => new FakeInput(`chkSecurityLevelRelay_${r}`, { type: 'checkbox', checked: r === 0 }),
+    ),
     // AntiPassBack
     new FakeSelect('ddlTrueAntiPassBack', { value: '0' }),
     new FakeSelect('ddlRecordFacilityCounterEvery', { value: '0' }),
-    new FakeInput('chkAntiPassRelayIN_0', { type: 'checkbox', checked: true }),
-    new FakeInput('chkAntiPassRelayOUT_2', { type: 'checkbox', checked: false }),
+    ...Array.from(
+      { length: 19 },
+      (_, r) => new FakeInput(`chkAntiPassRelayIN_${r}`, { type: 'checkbox', checked: r === 0 }),
+    ),
+    ...Array.from(
+      { length: 19 },
+      (_, r) => new FakeInput(`chkAntiPassRelayOUT_${r}`, { type: 'checkbox', checked: false }),
+    ),
     new FakeInput('chkResyncAllDevices', { type: 'checkbox', checked: false }),
     new FakeInput('chkEnableResyncList', { type: 'checkbox', checked: false }),
     ...[1, 2, 3, 4, 5].map((i) => new FakeInput(`txtResyncList_${i}`, { value: '' })),
@@ -719,7 +731,7 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
     );
   });
 
-  test('W-12: page readers fail closed on missing controls and omit absent relay keys', async () => {
+  test('W-12: page readers fail closed on missing controls and missing relay 0..18 boxes', async () => {
     const sysInfoMissing = createFakeConfigEnv({ missingIds: ['txtSysInfoTalkTime'] });
     await assert.rejects(
       () => readSystemInfoFromPage(sysInfoMissing.page),
@@ -752,24 +764,48 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
       DkCloudIncompleteReadError,
     );
 
-    const sparseEnv = createFakeConfigEnv();
-    const sec = await readSecurityLevelFromPage(sparseEnv.page, '02', 1);
-    assert.deepEqual(Object.keys(sec.relays), ['0']);
-    assert.equal(sec.relays[0], true);
-    assert.equal(1 in sec.relays, false);
+    const holdMissingRelay = createFakeConfigEnv({ missingIds: ['chkHoldOpen_Relay_10_1'] });
+    await assert.rejects(
+      () => readHoldOpenFromPage(holdMissingRelay.page),
+      DkCloudIncompleteReadError,
+    );
 
-    const apb = await readAntiPassBackFromPage(sparseEnv.page);
-    assert.deepEqual(Object.keys(apb.relaysIn), ['0']);
-    assert.deepEqual(Object.keys(apb.relaysOut), ['2']);
-    assert.equal(1 in apb.relaysIn, false);
+    const secMissingRelay = createFakeConfigEnv({ missingIds: ['chkSecurityLevelRelay_11'] });
+    await assert.rejects(
+      () => readSecurityLevelFromPage(secMissingRelay.page, '02', 1),
+      DkCloudIncompleteReadError,
+    );
+
+    const apbMissingIn = createFakeConfigEnv({ missingIds: ['chkAntiPassRelayIN_3'] });
+    await assert.rejects(
+      () => readAntiPassBackFromPage(apbMissingIn.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const apbMissingOut = createFakeConfigEnv({ missingIds: ['chkAntiPassRelayOUT_18'] });
+    await assert.rejects(
+      () => readAntiPassBackFromPage(apbMissingOut.page),
+      DkCloudIncompleteReadError,
+    );
+
+    const fullEnv = createFakeConfigEnv();
+    const sec = await readSecurityLevelFromPage(fullEnv.page, '02', 1);
+    assert.equal(Object.keys(sec.relays).length, 19);
+    assert.equal(sec.relays[0], true);
+    assert.equal(sec.relays[18], false);
+
+    const apb = await readAntiPassBackFromPage(fullEnv.page);
+    assert.equal(Object.keys(apb.relaysIn).length, 19);
+    assert.equal(Object.keys(apb.relaysOut).length, 19);
     assert.equal(apb.mode, '0');
     assert.deepEqual(apb.modeOptions, ['0']);
     assert.equal(apb.recordFacilityCounterEvery, '0');
     assert.deepEqual(apb.recordFacilityCounterEveryOptions, ['0']);
 
-    const hold = await readHoldOpenFromPage(sparseEnv.page);
-    assert.deepEqual(Object.keys(hold[0]?.relays ?? {}), ['0']);
-    assert.equal(1 in (hold[0]?.relays ?? {}), false);
+    const hold = await readHoldOpenFromPage(fullEnv.page);
+    assert.equal(Object.keys(hold[0]?.relays ?? {}).length, 19);
+    assert.equal(hold[0]?.relays[0], true);
+    assert.equal(hold[0]?.relays[18], false);
   });
 
   test('W-12 & D-16: sparse rows continue past gaps but fail if a present row lacks paired controls', async () => {
@@ -1691,6 +1727,9 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
           ]),
         DkCloudValidationError,
       );
+      await session.getPage().evaluate(() => {
+        document.getElementById('chkSecurityLevelRelay_18')?.remove();
+      });
       await assert.rejects(
         () =>
           updateSecurityLevel(session, '10001', {
@@ -2943,6 +2982,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
       acceptedSuccessMessages: {
         ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
         systemInfoSaved: { selector: '#lblMsg', text: '' },
+        systemTrackerToggleSaved: null,
       },
     };
     const sensitivePatches = [
@@ -3027,6 +3067,7 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
     const lockedSession = {
       contract: {
         ...PRODUCTION_PORTAL_CONTRACT,
+        allowedTrackerSwitches: { tracker1: false, tracker2: false },
         acceptedSuccessMessages: {
           ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
           relaysSaved: { selector: '#lblMsg', text: 'Relays Saved' },
@@ -3215,6 +3256,35 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
         );
       } finally {
         await verifySession.close();
+      }
+    } finally {
+      await portal.close();
+    }
+  });
+
+  test('RelayElevator requires all 19x8 (152) boxes and rejects a single missing cell', async () => {
+    const portal = await startMockPortal();
+    try {
+      const session = await openMockSession(browser, portal.baseUrl, 5_000);
+      try {
+        const full = await getRelayElevator(session, '10001');
+        assert.equal(Object.keys(full.matrix).length, 19);
+        assert.equal(Object.keys(full.matrix[5] ?? {}).length, 8);
+
+        await session.getContext().route('**/RelayElevator.aspx*', async (route) => {
+          const res = await route.fetch();
+          const body = (await res.text()).replace('<input id="chk_5_4" type="checkbox" />', '');
+          await route.fulfill({ response: res, body });
+        });
+        await assert.rejects(
+          () => getRelayElevator(session, '10001'),
+          (err: unknown) =>
+            err instanceof DkCloudIncompleteReadError &&
+            Array.isArray(err.details?.missingIds) &&
+            err.details.missingIds.includes('chk_5_4'),
+        );
+      } finally {
+        await session.close();
       }
     } finally {
       await portal.close();

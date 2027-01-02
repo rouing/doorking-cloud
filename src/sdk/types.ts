@@ -263,7 +263,7 @@ export interface SecurityLevelConfig {
   beginTime: string;
   endTime: string;
   days: DaysOfWeek;
-  /** Relay index `0..18` -> enabled (absent relay controls are omitted). */
+  /** Relay index `0..18` -> enabled (all `0..18` boxes required). */
   relays: Record<number, boolean>;
   /** Floor `1..64` -> `{ label, enabled }` (sparse; absent floor rows are omitted). */
   floors: Record<number, { label: string; enabled: boolean }>;
@@ -275,9 +275,9 @@ export interface AntiPassBackConfig {
   modeOptions: string[];
   recordFacilityCounterEvery: string;
   recordFacilityCounterEveryOptions: string[];
-  /** Relay index `0..18` -> enabled (absent relay controls are omitted). */
+  /** Relay index `0..18` -> enabled (all `0..18` boxes required). */
   relaysIn: Record<number, boolean>;
-  /** Relay index `0..18` -> enabled (absent relay controls are omitted). */
+  /** Relay index `0..18` -> enabled (all `0..18` boxes required). */
   relaysOut: Record<number, boolean>;
   resyncAllDevices: boolean;
   enableResyncList: boolean;
@@ -365,28 +365,19 @@ export interface UpdateRelaysOptions {
   tracker2Enabled?: boolean;
 }
 
-/** Tracker expansion board ranges toggled during an apply (`tracker2` = relays `3..10`, `tracker1` = relays `11..18`). */
-export type TrackerRange = 'tracker1' | 'tracker2';
-
-/**
- * Relay row expected before an `update_relays` step (omits derived `holdOpen`).
- * When Tracker child switches were hidden before enabling, `time` on relays `1..2`
- * may be omitted and is skipped during pre-write comparison.
- */
-export type RelayExpectedBeforeRow = Omit<RelayConfig, 'holdOpen' | 'time'> & { time?: string };
+/** Relay row expected before an `update_relays` step (omits derived `holdOpen`). */
+export type RelayExpectedBeforeRow = Omit<RelayConfig, 'holdOpen'>;
 
 /**
  * Expected state before an `update_relays` step.
  * Relay `holdOpen` indicators are derived from Hold Open slots and omitted.
- * When Tracker is off, `tracker1Enabled`/`tracker2Enabled` and availability flags
- * may be omitted and are skipped during pre-write comparison.
  */
 export interface RelaysExpectedBefore {
   relays: RelayExpectedBeforeRow[];
-  tracker1Available?: boolean;
-  tracker1Enabled?: boolean;
-  tracker2Available?: boolean;
-  tracker2Enabled?: boolean;
+  tracker1Available: boolean;
+  tracker1Enabled: boolean;
+  tracker2Available: boolean;
+  tracker2Enabled: boolean;
 }
 
 /** Live relay control status item. */
@@ -727,19 +718,16 @@ export type CloudStep =
       kind: 'update_hold_open';
       slot: HoldOpenSlot;
       expectedBefore: HoldOpenSlot[];
-      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_security_level';
       config: SecurityLevelConfig;
       expectedBefore: SecurityLevelConfig;
-      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_anti_pass_back';
       config: Omit<AntiPassBackConfig, 'modeOptions' | 'recordFacilityCounterEveryOptions'>;
       expectedBefore: AntiPassBackConfig;
-      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_facility_codes';
@@ -760,7 +748,6 @@ export type CloudStep =
       kind: 'update_relay_elevator';
       config: RelayElevatorMatrix;
       expectedBefore: RelayElevatorMatrix;
-      toggledTrackerRanges?: TrackerRange[];
     })
   | (CloudStepBase & {
       kind: 'update_elevator_references';

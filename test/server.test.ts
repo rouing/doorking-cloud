@@ -407,7 +407,7 @@ describe('sidecar auth and HTTP server', () => {
       assert.equal(missingAppliedProj.statusCode, 409);
       assert.equal(missingAppliedProj.json<{ code: string }>().code, 'PROJECTION_NOT_READY');
 
-      // W-18, AA-4, AA-6, AA-10: owners carried once; directory/device steps drop expectedBefore; relays omit holdOpen and hidden tracker flags.
+      // W-18, AA-4, AA-6, AA-10: owners carried once; directory/device steps drop expectedBefore; relays omit holdOpen.
       const apply = await app.inject({
         method: 'POST',
         url: '/internal/v1/operations/http-op-1/apply',
@@ -473,7 +473,11 @@ describe('sidecar auth and HTTP server', () => {
               kind: 'update_relays',
               relays: [{ index: 0, time: '07' }],
               expectedBefore: {
-                relays: [{ index: 0, header: '0', description: 'Main Gate' }],
+                tracker1Available: false,
+                tracker1Enabled: false,
+                tracker2Available: false,
+                tracker2Enabled: false,
+                relays: [{ index: 0, header: '0', description: 'Main Gate', time: '05' }],
               },
             },
             {
@@ -481,7 +485,6 @@ describe('sidecar auth and HTTP server', () => {
               kind: 'update_relay_elevator',
               config: { matrix: { 0: { 1: true } } },
               expectedBefore: { matrix: { 0: { 1: false } } },
-              toggledTrackerRanges: ['tracker1', 'tracker2'],
             },
           ],
           transferMode: 'delta',
@@ -705,6 +708,10 @@ describe('sidecar auth and HTTP server', () => {
           kind: 'update_relays',
           relays: [{ index: 0, time: '05' }],
           expectedBefore: {
+            tracker1Available: false,
+            tracker1Enabled: false,
+            tracker2Available: false,
+            tracker2Enabled: false,
             relays: [
               { index: 0, header: '0', holdOpen: true, description: 'Main Gate', time: '05' },
             ],

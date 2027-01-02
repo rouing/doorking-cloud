@@ -265,7 +265,7 @@ function createInitialState(): MockPortalState {
           fri: false,
           sat: false,
         },
-        relays: { '0': true },
+        relays: Object.fromEntries(Array.from({ length: 19 }, (_, r) => [String(r), r === 0])),
       },
       {
         slot: 2,
@@ -280,7 +280,7 @@ function createInitialState(): MockPortalState {
           fri: false,
           sat: false,
         },
-        relays: { '0': false },
+        relays: Object.fromEntries(Array.from({ length: 19 }, (_, r) => [String(r), false])),
       },
     ],
     securityLevels: {},
@@ -748,7 +748,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
               `<input id="chkHoldOpen_Relay_${r}_${s}" type="checkbox"${slot.relays[r] ? ' checked' : ''} />`,
           )
           .join('');
-        return `<input id="txtHoldOpenBeginTime_${s}" value="${escapeHtml(begin)}" /><input id="txtHoldOpenEndTime_${s}" value="${escapeHtml(end)}" />${dayInputs}<span id="holdOpenRelays_${s}">${relayInputs}</span>`;
+        return `<input id="txtHoldOpenBeginTime_${s}" value="${escapeHtml(begin)}" /><input id="txtHoldOpenEndTime_${s}" value="${escapeHtml(end)}" />${dayInputs}${relayInputs}`;
       })
       .join('')}
     <span id="lblHoldOpenMsg"></span>
@@ -775,12 +775,12 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
     <input id="chkSecurityLevelTime_Thu" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Fri" type="checkbox" checked />
     <input id="chkSecurityLevelTime_Sat" type="checkbox" checked />
-    <span id="secRelays">${Array.from({ length: state.seedSecurityFull ? 19 : 1 }, (_, r) => r)
+    ${Array.from({ length: 19 }, (_, r) => r)
       .map(
         (r) =>
           `<input id="chkSecurityLevelRelay_${r}" type="checkbox"${r === 0 ? ' checked' : ''} />`,
       )
-      .join('')}</span>
+      .join('')}
     ${
       state.seedSecurityFull
         ? Array.from({ length: 64 }, (_, idx) => {
@@ -816,21 +816,21 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       fri: false,
       sat: false,
     };
-    const renderRelayChecks = (prefix: string, map: Record<number, boolean> | undefined) =>
-      map === undefined
-        ? ''
-        : Object.keys(map)
-            .sort((a, b) => Number(a) - Number(b))
-            .map(
-              (r) =>
-                `<input id="${prefix}${r}" type="checkbox"${map[Number(r)] ? ' checked' : ''} />`,
-            )
-            .join('');
+    const renderRelayChecks = (prefix: string, map: Record<number, boolean> | undefined) => {
+      const resolved = map ?? Object.fromEntries(Array.from({ length: 19 }, (_, r) => [r, false]));
+      return Object.keys(resolved)
+        .sort((a, b) => Number(a) - Number(b))
+        .map(
+          (r) =>
+            `<input id="${prefix}${r}" type="checkbox"${resolved[Number(r)] ? ' checked' : ''} />`,
+        )
+        .join('');
+    };
     return `<div id="view-antipass" style="display:none">
     <select id="ddlTrueAntiPassBack">${renderOpts(modeOpts, apb?.mode ?? state.apbModeLabel ?? 'Off')}</select>
     <select id="ddlRecordFacilityCounterEvery">${renderOpts(everyOpts, apb?.recordFacilityCounterEvery ?? state.apbCounterEveryLabel ?? 'Never')}</select>
-    <span id="apbRelaysIn">${renderRelayChecks('chkAntiPassRelayIN_', apb?.relaysIn)}</span>
-    <span id="apbRelaysOut">${renderRelayChecks('chkAntiPassRelayOUT_', apb?.relaysOut)}</span>
+    ${renderRelayChecks('chkAntiPassRelayIN_', apb?.relaysIn)}
+    ${renderRelayChecks('chkAntiPassRelayOUT_', apb?.relaysOut)}
     <input id="chkResyncAllDevices" type="checkbox"${apb?.resyncAllDevices ? ' checked' : ''} />
     <input id="chkEnableResyncList" type="checkbox"${apb?.enableResyncList ? ' checked' : ''} />
     <input id="txtResyncList_1" value="${escapeHtml(rl[0])}" /><input id="txtResyncList_2" value="${escapeHtml(rl[1])}" /><input id="txtResyncList_3" value="${escapeHtml(rl[2])}" /><input id="txtResyncList_4" value="${escapeHtml(rl[3])}" /><input id="txtResyncList_5" value="${escapeHtml(rl[4])}" />
@@ -2243,7 +2243,13 @@ function renderPopup(
       status: 200,
       headers: DEFAULT_HEADERS,
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
-        <input id="chk_0_1" type="checkbox"${state.relayElevator01 ? ' checked' : ''} />
+        ${Array.from({ length: 19 }, (_, r) =>
+          Array.from(
+            { length: 8 },
+            (_, idx) =>
+              `<input id="chk_${r}_${idx + 1}" type="checkbox"${r === 0 && idx === 0 && state.relayElevator01 ? ' checked' : ''} />`,
+          ).join(''),
+        ).join('')}
         <button id="btnSave" type="button" onclick="window.__saveRelElev()">Save</button>
         <script>
           window.__saveRelElev = async () => {

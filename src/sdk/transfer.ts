@@ -109,7 +109,6 @@ import type {
   SessionLogEntry,
   StagedResidentInput,
   StagedVendorInput,
-  TrackerRange,
   TransmitExecutionOptions,
   WaitForIdleOptions,
 } from './types.ts';
@@ -417,19 +416,14 @@ function diffRecords<T extends object>(
   expected: T,
   options: {
     ignoreUndefinedExpected?: readonly string[];
-    omitKeys?: readonly string[];
     normalize?: Record<string, FieldNormalizer>;
   } = {},
 ): string[] {
   const act = actual as Record<string, unknown>;
   const exp = expected as Record<string, unknown>;
   const optional = new Set(options.ignoreUndefinedExpected ?? []);
-  const omitted = new Set(options.omitKeys ?? []);
   const fields: string[] = [];
   for (const key of new Set([...Object.keys(act), ...Object.keys(exp)])) {
-    if (omitted.has(key)) {
-      continue;
-    }
     if (optional.has(key) && exp[key] === undefined) {
       continue;
     }
@@ -438,63 +432,6 @@ function diffRecords<T extends object>(
     const eVal = norm ? norm(exp[key]) : exp[key];
     if (canonicalJson(aVal) !== canonicalJson(eVal)) {
       fields.push(key);
-    }
-  }
-  return fields;
-}
-
-function isInToggledTrackerRange(
-  relayIndex: number,
-  ranges: readonly TrackerRange[] | undefined,
-): boolean {
-  if (ranges === undefined || ranges.length === 0) {
-    return false;
-  }
-  if (relayIndex >= 3 && relayIndex <= 10 && ranges.includes('tracker2')) {
-    return true;
-  }
-  if (relayIndex >= 11 && relayIndex <= 18 && ranges.includes('tracker1')) {
-    return true;
-  }
-  return false;
-}
-
-function diffRelayBoolMap(
-  actual: Record<number, boolean>,
-  expected: Record<number, boolean>,
-  toggledRanges: readonly TrackerRange[] | undefined,
-  prefix: string,
-): string[] {
-  const fields: string[] = [];
-  for (const key of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
-    const idx = Number(key);
-    const hasActual = Object.hasOwn(actual, key);
-    const hasExpected = Object.hasOwn(expected, key);
-    if (hasActual !== hasExpected && isInToggledTrackerRange(idx, toggledRanges)) {
-      continue;
-    }
-    if (actual[idx] !== expected[idx]) {
-      fields.push(`${prefix}:${key}`);
-    }
-  }
-  return fields;
-}
-
-function diffRelayElevatorMatrix(
-  actual: Record<number, Record<number, boolean>>,
-  expected: Record<number, Record<number, boolean>>,
-  toggledRanges: readonly TrackerRange[] | undefined,
-): string[] {
-  const fields: string[] = [];
-  for (const key of new Set([...Object.keys(actual), ...Object.keys(expected)])) {
-    const idx = Number(key);
-    const hasActual = Object.hasOwn(actual, key);
-    const hasExpected = Object.hasOwn(expected, key);
-    if (hasActual !== hasExpected && isInToggledTrackerRange(idx, toggledRanges)) {
-      continue;
-    }
-    if (canonicalJson(actual[idx]) !== canonicalJson(expected[idx])) {
-      fields.push(`relay:${key}`);
     }
   }
   return fields;
@@ -518,34 +455,17 @@ function diffKeyedList<T>(
 }
 
 function diffRelaysBefore(actual: RelaysPageConfig, expected: RelaysExpectedBefore): string[] {
-  const omitHidden =
-    expected.tracker1Available === undefined ||
-    expected.tracker2Available === undefined ||
-    expected.tracker1Enabled === undefined ||
-    expected.tracker2Enabled === undefined;
   const fields: string[] = [];
-  if (
-    expected.tracker1Available !== undefined &&
-    actual.tracker1Available !== expected.tracker1Available
-  ) {
+  if (actual.tracker1Available !== expected.tracker1Available) {
     fields.push('tracker1Available');
   }
-  if (
-    expected.tracker1Enabled !== undefined &&
-    actual.tracker1Enabled !== expected.tracker1Enabled
-  ) {
+  if (actual.tracker1Enabled !== expected.tracker1Enabled) {
     fields.push('tracker1Enabled');
   }
-  if (
-    expected.tracker2Available !== undefined &&
-    actual.tracker2Available !== expected.tracker2Available
-  ) {
+  if (actual.tracker2Available !== expected.tracker2Available) {
     fields.push('tracker2Available');
   }
-  if (
-    expected.tracker2Enabled !== undefined &&
-    actual.tracker2Enabled !== expected.tracker2Enabled
-  ) {
+  if (actual.tracker2Enabled !== expected.tracker2Enabled) {
     fields.push('tracker2Enabled');
   }
   // holdOpen indicators on Relays.aspx are derived from Hold Open slots.
@@ -557,18 +477,14 @@ function diffRelaysBefore(actual: RelaysPageConfig, expected: RelaysExpectedBefo
   }));
   const actByIndex = new Map(actualRows.map((row) => [row.index, row]));
   const expByIndex = new Map(expected.relays.map((row) => [row.index, row]));
-  const keys = omitHidden
-    ? new Set(expByIndex.keys())
-    : new Set([...actByIndex.keys(), ...expByIndex.keys()]);
-  for (const index of keys) {
+  for (const index of new Set([...actByIndex.keys(), ...expByIndex.keys()])) {
     const actRow = actByIndex.get(index);
     const expRow = expByIndex.get(index);
     if (actRow === undefined || expRow === undefined) {
       fields.push(`relay:${index}`);
       continue;
     }
-    // Omitted `time` skips pre-write time check when hidden Tracker child state is unknown.
-    const rowDiff = diffRecords(actRow, expRow, { ignoreUndefinedExpected: ['time'] });
+    const rowDiff = diffRecords(actRow, expRow);
     if (rowDiff.length > 0) {
       fields.push(`relay:${index}`);
     }
@@ -2809,10 +2725,7 @@ export async function executeApplyPlan(
                 fields.push(`slot:${slot}`);
                 continue;
               }
-              const slotFields = [
-                ...diffRecords(a, e, { omitKeys: ['relays'] }),
-                ...diffRelayBoolMap(a.relays, e.relays, step.toggledTrackerRanges, 'relay'),
-              ];
+              const slotFields = diffRecords(a, e);
               if (slotFields.length > 0) {
                 fields.push(`slot:${slot}`);
               }
@@ -2826,18 +2739,12 @@ export async function executeApplyPlan(
         await updateSecurityLevel(session, entrySystemId, step.config, {
           ...dispatch,
           verifyBefore: (actual) =>
-            assertSettingMatches(action, [
-              ...diffRecords(actual, step.expectedBefore, {
+            assertSettingMatches(
+              action,
+              diffRecords(actual, step.expectedBefore, {
                 ignoreUndefinedExpected: ['timeZoneLabel', 'isHolidayMode'],
-                omitKeys: ['relays'],
               }),
-              ...diffRelayBoolMap(
-                actual.relays,
-                step.expectedBefore.relays,
-                step.toggledTrackerRanges,
-                'relay',
-              ),
-            ]),
+            ),
         });
         break;
       }
@@ -2845,21 +2752,7 @@ export async function executeApplyPlan(
         await updateAntiPassBack(session, entrySystemId, step.config, {
           ...dispatch,
           verifyBefore: (actual) =>
-            assertSettingMatches(action, [
-              ...diffRecords(actual, step.expectedBefore, { omitKeys: ['relaysIn', 'relaysOut'] }),
-              ...diffRelayBoolMap(
-                actual.relaysIn,
-                step.expectedBefore.relaysIn,
-                step.toggledTrackerRanges,
-                'relaysIn',
-              ),
-              ...diffRelayBoolMap(
-                actual.relaysOut,
-                step.expectedBefore.relaysOut,
-                step.toggledTrackerRanges,
-                'relaysOut',
-              ),
-            ]),
+            assertSettingMatches(action, diffRecords(actual, step.expectedBefore)),
         });
         break;
       }
@@ -2901,14 +2794,7 @@ export async function executeApplyPlan(
         await updateRelayElevator(session, entrySystemId, step.config, {
           ...dispatch,
           verifyBefore: (actual) =>
-            assertSettingMatches(
-              action,
-              diffRelayElevatorMatrix(
-                actual.matrix,
-                step.expectedBefore.matrix,
-                step.toggledTrackerRanges,
-              ),
-            ),
+            assertSettingMatches(action, diffRecords(actual.matrix, step.expectedBefore.matrix)),
         });
         break;
       }

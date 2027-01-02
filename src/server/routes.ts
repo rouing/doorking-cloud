@@ -293,21 +293,19 @@ const systemInfoUpdateSchema = z.strictObject({
   timeZone: z.string().optional(),
 });
 
-const trackerRangesSchema = z.array(z.enum(['tracker1', 'tracker2']));
-
 const relaysExpectedBeforeSchema = z.strictObject({
   relays: z.array(
     z.strictObject({
       index: z.number().int().min(0).max(18),
       header: z.string(),
       description: z.string(),
-      time: z.string().optional(),
+      time: z.string(),
     }),
   ),
-  tracker1Available: z.boolean().optional(),
-  tracker1Enabled: z.boolean().optional(),
-  tracker2Available: z.boolean().optional(),
-  tracker2Enabled: z.boolean().optional(),
+  tracker1Available: z.boolean(),
+  tracker1Enabled: z.boolean(),
+  tracker2Available: z.boolean(),
+  tracker2Enabled: z.boolean(),
 });
 
 const holdOpenSlotSchema = z.strictObject({
@@ -500,21 +498,18 @@ const cloudStepSchema: z.ZodType<CloudStep> = z
       kind: z.literal('update_hold_open'),
       slot: holdOpenSlotSchema,
       expectedBefore: z.array(holdOpenSlotSchema),
-      toggledTrackerRanges: trackerRangesSchema.optional(),
     }),
     z.strictObject({
       ...stepBaseShape,
       kind: z.literal('update_security_level'),
       config: securityLevelConfigSchema,
       expectedBefore: securityLevelConfigSchema,
-      toggledTrackerRanges: trackerRangesSchema.optional(),
     }),
     z.strictObject({
       ...stepBaseShape,
       kind: z.literal('update_anti_pass_back'),
       config: antiPassBackUpdateSchema,
       expectedBefore: antiPassBackConfigSchema,
-      toggledTrackerRanges: trackerRangesSchema.optional(),
     }),
     z.strictObject({
       ...stepBaseShape,
@@ -539,7 +534,6 @@ const cloudStepSchema: z.ZodType<CloudStep> = z
       kind: z.literal('update_relay_elevator'),
       config: relayElevatorMatrixSchema,
       expectedBefore: relayElevatorMatrixSchema,
-      toggledTrackerRanges: trackerRangesSchema.optional(),
     }),
     z.strictObject({
       ...stepBaseShape,

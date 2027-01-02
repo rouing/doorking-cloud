@@ -2,12 +2,12 @@
 
 > **Status: partial live verification.** Full sends are in use; anything not proven on the live portal is refused. `PRODUCTION_PORTAL_CONTRACT` in `src/sdk/portal-contract.ts` is checked per capability, so unset fields block only the operations that require them (`CLOUD_INCOMPLETE_READ` with reason `portal_contract_unverified`).
 >
-> Currently proven and enabled: entry-system permission `use` and empty status `''`, `grdSendData` row key, full-send event `Send All Data`, resident/vendor owner delete prompts (`Are you sure?`), resident card delete panel (`tc_tpResidents_pnlResidentDeviceDeleteNonEnabled` with Yes/Cancel), vendor card delete panel (`tc_tpVendors_pnlVendorDeviceDelete` clicking No/Cancel so deleted cards do not stay enabled), resident/vendor post-write message contracts (`Resident Saved` / `Vendor Saved` for save and card add, `''` for owner delete and card delete), and six settings pages (`systemInfoSaved` for non-Tracker/non-sensitive fields, `holdOpenSaved`, `securityLevelSaved`, `relaysSaved`, `holidayScheduleSaved`, and `systemMessageSaved`).
+> Currently proven and enabled: entry-system permission `use` and empty status `''`, `grdSendData` row key, full-send event `Send All Data`, resident/vendor owner delete prompts (`Are you sure?`), resident card delete panel (`tc_tpResidents_pnlResidentDeviceDeleteNonEnabled` with Yes/Cancel), vendor card delete panel (`tc_tpVendors_pnlVendorDeviceDelete` clicking No/Cancel so deleted cards do not stay enabled), resident/vendor post-write message contracts (`Resident Saved` / `Vendor Saved` for save and card add, `''` for owner delete and card delete), six settings pages (`systemInfoSaved` for non-sensitive fields, `systemTrackerToggleSaved` for the Master Tracker switch in both directions, `holdOpenSaved`, `securityLevelSaved`, `relaysSaved`, `holidayScheduleSaved`, and `systemMessageSaved`), and `allowedTrackerSwitches.tracker2`.
 >
 > Still unset (fail closed before writes or sends):
 >
-> - Settings `acceptedSuccessMessages`: `systemTrackerToggleSaved`, `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`, `scheduledTransfersSaved`, `relayControlApplied`, `deviceAssociationsSaved`, `facilityCodesSaved`, `holidayToggleSaved`, `relayElevatorSaved`, `elevatorReferencesSaved`, and `preferencesSaved`
-> - `allowedTrackerSwitches.tracker1` and `allowedTrackerSwitches.tracker2` (both `false`)
+> - Settings `acceptedSuccessMessages`: `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`, `scheduledTransfersSaved`, `relayControlApplied`, `deviceAssociationsSaved`, `facilityCodesSaved`, `holidayToggleSaved`, `relayElevatorSaved`, `elevatorReferencesSaved`, and `preferencesSaved`
+> - `allowedTrackerSwitches.tracker1` (`false`)
 > - `sendSessionEvents.delta` (delta-send `SessionEvent` string not yet captured)
 >
 > `holidayToggleConfirm` is proven and enabled: `securityLevelWarning(this)` is verified before clicking, switching ON prompts with `TZ<digit>`, and switching OFF asks nothing.

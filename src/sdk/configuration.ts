@@ -145,9 +145,9 @@ const EXPORT_CONTENT_TYPES = [
 ];
 
 /**
- * Reads optional boolean checkboxes for relay indices `0..18`, omitting absent
- * controls instead of defaulting them to `false`. Throws
- * {@link DkCloudIncompleteReadError} if a matching element is not a checkbox/radio.
+ * Reads boolean checkboxes for relay indices `minIdx..maxIdx`.
+ * When `required` is `true`, throws {@link DkCloudIncompleteReadError} on any missing box;
+ * otherwise omits absent controls. Also throws if a matching element is not a checkbox/radio.
  */
 async function readSparseCheckboxes(
   page: Page,
@@ -157,6 +157,7 @@ async function readSparseCheckboxes(
   screen: string,
   idSuffix = '',
   budget: PageBudget = { timeoutMs: 30_000, action: `reading checkboxes on ${screen}` },
+  required = false,
 ): Promise<Record<number, boolean>> {
   const result = await pageEvaluate(
     page,
@@ -165,18 +166,24 @@ async function readSparseCheckboxes(
       suffix,
       min,
       max,
+      requireAll,
     }: {
       prefix: string;
       suffix: string;
       min: number;
       max: number;
+      requireAll: boolean;
     }) => {
+      const missingIds: string[] = [];
       const invalidIds: string[] = [];
       const values: Record<number, boolean> = {};
       for (let i = min; i <= max; i++) {
         const id = `${prefix}${i}${suffix}`;
         const el = document.getElementById(id);
         if (!el) {
+          if (requireAll) {
+            missingIds.push(id);
+          }
           continue;
         }
         if (!(el instanceof HTMLInputElement) || (el.type !== 'checkbox' && el.type !== 'radio')) {
@@ -185,11 +192,17 @@ async function readSparseCheckboxes(
         }
         values[i] = el.checked;
       }
-      return { invalidIds, values };
+      return { missingIds, invalidIds, values };
     },
-    { prefix: idPrefix, suffix: idSuffix, min: minIdx, max: maxIdx },
+    { prefix: idPrefix, suffix: idSuffix, min: minIdx, max: maxIdx, requireAll: required },
     budget,
   );
+  if (result.missingIds.length > 0) {
+    throw new DkCloudIncompleteReadError(
+      `Missing required checkbox control(s) on ${screen}: ${result.missingIds.join(', ')}.`,
+      { missingIds: result.missingIds, screen },
+    );
+  }
   if (result.invalidIds.length > 0) {
     throw new DkCloudIncompleteReadError(
       `Invalid portal control(s) on ${screen}: ${result.invalidIds.join(', ')}.`,
@@ -540,7 +553,7 @@ export async function updateSystemInfo(
 
 /**
  * Reads hold-open schedule slots (`1..7`, `999` holiday) from an already loaded `HoldOpen` view.
- * Absent relay checkboxes are omitted instead of defaulted to `false`.
+ * Every relay checkbox `0..18` is required on every present slot.
  * Throws {@link DkCloudIncompleteReadError} if no slot exists or a present slot lacks required fields.
  */
 export async function readHoldOpenFromPage(
@@ -594,6 +607,7 @@ export async function readHoldOpenFromPage(
       'HoldOpen',
       `_${s}`,
       budget,
+      true,
     );
     results.push({
       slot: s,
@@ -838,7 +852,7 @@ async function selectSecurityLevelAndTimeZone(
 
 /**
  * Reads a security-level time zone from an already loaded `Security` view.
- * Absent relay checkboxes and sparse floor rows are omitted instead of defaulted.
+ * Every relay checkbox `0..18` is required; sparse floor rows are omitted instead of defaulted.
  */
 export async function readSecurityLevelFromPage(
   page: Page,
@@ -903,6 +917,7 @@ export async function readSecurityLevelFromPage(
     'Security',
     '',
     secReadBudget,
+    true,
   );
 
   const floorResult = await pageEvaluate(
@@ -1084,7 +1099,7 @@ export async function updateSecurityLevel(
 
 /**
  * Reads Anti-Pass Back configuration from an already loaded `AntiPass` view.
- * Absent relay checkboxes are omitted instead of defaulted to `false`.
+ * Every IN and OUT relay checkbox `0..18` is required.
  */
 export async function readAntiPassBackFromPage(
   page: Page,
@@ -1131,6 +1146,7 @@ export async function readAntiPassBackFromPage(
     'AntiPassBack',
     '',
     apbBudget,
+    true,
   );
   const relaysOut = await readSparseCheckboxes(
     page,
@@ -1140,6 +1156,7 @@ export async function readAntiPassBackFromPage(
     'AntiPassBack',
     '',
     apbBudget,
+    true,
   );
 
   const mode = await readSelectLabels(page, 'ddlTrueAntiPassBack', 'AntiPassBack', true, apbBudget);
@@ -3023,6 +3040,21 @@ async function readRelayElevatorFromPage(
     throw new DkCloudIncompleteReadError(
       'No relay-elevator checkboxes found on RelayElevator.aspx.',
       { missingIds: ['chk_0_1'], screen: 'RelayElevator.aspx' },
+    );
+  }
+  const missingIds: string[] = [];
+  for (let r = 0; r <= FIELD_LIMITS.relay.maxIndex; r++) {
+    const row = matrix[r];
+    for (let e = 1; e <= 8; e++) {
+      if (row === undefined || !Object.hasOwn(row, e)) {
+        missingIds.push(`chk_${r}_${e}`);
+      }
+    }
+  }
+  if (missingIds.length > 0) {
+    throw new DkCloudIncompleteReadError(
+      `Missing required checkbox control(s) on RelayElevator.aspx: ${missingIds.join(', ')}.`,
+      { missingIds, screen: 'RelayElevator.aspx' },
     );
   }
   return { matrix };

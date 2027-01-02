@@ -2378,7 +2378,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     }
   });
 
-  test('update_relays accepts rows revealed by Tracker but still rejects a changed listed row', async () => {
+  test('update_relays ignores derived holdOpen and rejects changed relay rows or Tracker flags', async () => {
     const session = await openMockSession(browser, portal.baseUrl);
     const context = session.getContext();
     await context.route('**/Relays.aspx*', async (route) => {
@@ -2396,7 +2396,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     });
     try {
       // AA-6: holdOpen is derived from HoldOpen and ignored in diffRelaysBefore.
-      // AA-10: omitted tracker1Enabled/tracker2Enabled are skipped in diffRelaysBefore.
+      const before = await getRelaysConfig(session, '10001');
       await executeApplyPlan(
         session,
         '10001',
@@ -2407,7 +2407,16 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             kind: 'update_relays',
             relays: [{ index: 0, description: 'Main Gate', time: '05' }],
             expectedBefore: {
-              relays: [{ index: 0, header: '0', description: 'Main Gate', time: '05' }],
+              tracker1Available: before.tracker1Available,
+              tracker1Enabled: before.tracker1Enabled,
+              tracker2Available: before.tracker2Available,
+              tracker2Enabled: before.tracker2Enabled,
+              relays: before.relays.map(({ index, header, description, time }) => ({
+                index,
+                header,
+                description,
+                time,
+              })),
             },
           },
         ],
@@ -2427,7 +2436,9 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 relays: [{ index: 0, description: 'Updated', time: '05' }],
                 expectedBefore: {
                   relays: [{ index: 0, header: '0', description: 'Old Gate', time: '05' }],
+                  tracker1Available: true,
                   tracker1Enabled: false,
+                  tracker2Available: true,
                   tracker2Enabled: true,
                 },
               },
@@ -2453,7 +2464,9 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
                 relays: [{ index: 0, description: 'Main Gate', time: '05' }],
                 expectedBefore: {
                   relays: [{ index: 0, header: '0', description: 'Main Gate', time: '05' }],
+                  tracker1Available: true,
                   tracker1Enabled: false,
+                  tracker2Available: true,
                   tracker2Enabled: false,
                 },
               },
@@ -4445,20 +4458,21 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
     }
   });
 
-  test('BB-2, BB-5, BB-6, BB-9, BB-12 & KK-1: zero-grid-read readCardNotes from projection index, omitted relay times, toggledTrackerRanges, required securityLevel, and reload-once after add', async () => {
+  test('BB-2, BB-5, BB-6, BB-9, BB-12 & KK-1: zero-grid-read readCardNotes from projection index, strict relays expectedBefore, required securityLevel, and reload-once after add', async () => {
     const mock = await startMockPortal();
     mock.state.trackerEnabled = false;
     mock.state.tracker1Enabled = true;
     mock.state.tracker2Enabled = false;
     mock.state.relays[1] = { header: '1', holdOpen: false, description: 'Relay 1', time: '05' };
     mock.state.requireSecurityLevel = true;
+    const allApbOff = Object.fromEntries(Array.from({ length: 19 }, (_, r) => [r, false]));
     mock.state.seedApb = {
       mode: 'Off',
       modeOptions: ['Off'],
       recordFacilityCounterEvery: 'Never',
       recordFacilityCounterEveryOptions: ['Never'],
-      relaysIn: { 0: false, 3: true },
-      relaysOut: { 0: false, 11: true },
+      relaysIn: { ...allApbOff, 3: true },
+      relaysOut: { ...allApbOff, 11: true },
       resyncAllDevices: false,
       enableResyncList: false,
       resyncList: ['', '', '', '', ''],
@@ -4508,7 +4522,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         'readCardNotes must not perform a grid read when projection index hints match (KK-1)',
       );
 
-      // BB-5: omitted time on relays 1..2 passes pre-write check even when hidden T1 is true, and writes wanted time.
+      // BB-5: a full expected state passes the pre-write check and the wanted time is written.
       mock.state.trackerEnabled = true;
       const relaysBefore = await getRelaysConfig(session, '10001');
       await executeApplyPlan(
@@ -4522,10 +4536,15 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             options: { tracker1Enabled: true, tracker2Enabled: false },
             relays: [{ index: 1, time: '07' }],
             expectedBefore: {
-              relays: relaysBefore.relays.map(({ index, header, description }) => ({
+              tracker1Available: relaysBefore.tracker1Available,
+              tracker1Enabled: relaysBefore.tracker1Enabled,
+              tracker2Available: relaysBefore.tracker2Available,
+              tracker2Enabled: relaysBefore.tracker2Enabled,
+              relays: relaysBefore.relays.map(({ index, header, description, time }) => ({
                 index,
                 header,
                 description,
+                time,
               })),
             },
           },
@@ -4534,7 +4553,8 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       );
       assert.equal(mock.state.relays[1]?.time, '07');
 
-      // BB-6: toggledTrackerRanges ignores relay keys in 3..18 present on only one side.
+      // All relay boxes 0..18 are always present and compared strictly.
+      const allOff = Object.fromEntries(Array.from({ length: 19 }, (_, r) => [r, false]));
       await executeApplyPlan(
         session,
         '10001',
@@ -4543,12 +4563,11 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           {
             stepId: 'bb6-apb',
             kind: 'update_anti_pass_back',
-            toggledTrackerRanges: ['tracker1', 'tracker2'],
             config: {
               mode: 'Off',
               recordFacilityCounterEvery: 'Never',
-              relaysIn: { 0: true },
-              relaysOut: { 0: false },
+              relaysIn: { ...allOff, 0: true },
+              relaysOut: allOff,
               resyncAllDevices: false,
               enableResyncList: false,
               resyncList: ['', '', '', '', ''],
@@ -4568,8 +4587,8 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
             },
             expectedBefore: {
               ...mock.state.seedApb,
-              relaysIn: { 0: false },
-              relaysOut: { 0: false },
+              relaysIn: { ...allOff, 3: true },
+              relaysOut: { ...allOff, 11: true },
             },
           },
         ],
@@ -8218,13 +8237,20 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         },
       }) as unknown as DoorKingSession;
 
-    // Mixed [update_resident, update_system_info({ trackerEnabled: false/true })] against real PRODUCTION_PORTAL_CONTRACT -> 0 writes.
+    // Mixed [update_resident, update_system_info({ trackerEnabled: false/true })] when systemTrackerToggleSaved is null -> 0 writes.
+    const trackerMasterLocked = {
+      ...PRODUCTION_PORTAL_CONTRACT,
+      acceptedSuccessMessages: {
+        ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+        systemTrackerToggleSaved: null,
+      },
+    };
     for (const trackerEnabled of [false, true]) {
       const dispatched: string[] = [];
       await assert.rejects(
         () =>
           executeApplyPlan(
-            fakeSession(PRODUCTION_PORTAL_CONTRACT),
+            fakeSession(trackerMasterLocked),
             '10001',
             [],
             [
@@ -8684,26 +8710,6 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
 
     const lockedCases: Array<{ label: string; step: CloudStep; expectedMissing: string }> = [
       {
-        label: 'tracker master on',
-        step: {
-          stepId: 'lock-trk-on',
-          kind: 'update_system_info',
-          data: { trackerEnabled: true },
-          expectedBefore: emptySysInfo,
-        },
-        expectedMissing: 'acceptedSuccessMessages.systemTrackerToggleSaved',
-      },
-      {
-        label: 'tracker master off',
-        step: {
-          stepId: 'lock-trk-off',
-          kind: 'update_system_info',
-          data: { trackerEnabled: false },
-          expectedBefore: { ...emptySysInfo, trackerEnabled: true },
-        },
-        expectedMissing: 'acceptedSuccessMessages.systemTrackerToggleSaved',
-      },
-      {
         label: 'tracker board 1 on',
         step: {
           stepId: 'lock-t1-on',
@@ -8724,28 +8730,6 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
           expectedBefore: { ...emptyRelays, tracker1Enabled: true },
         },
         expectedMissing: 'allowedTrackerSwitches.tracker1',
-      },
-      {
-        label: 'tracker board 2 on',
-        step: {
-          stepId: 'lock-t2-on',
-          kind: 'update_relays',
-          options: { tracker2Enabled: true },
-          relays: [],
-          expectedBefore: emptyRelays,
-        },
-        expectedMissing: 'allowedTrackerSwitches.tracker2',
-      },
-      {
-        label: 'tracker board 2 off',
-        step: {
-          stepId: 'lock-t2-off',
-          kind: 'update_relays',
-          options: { tracker2Enabled: false },
-          relays: [],
-          expectedBefore: { ...emptyRelays, tracker2Enabled: true },
-        },
-        expectedMissing: 'allowedTrackerSwitches.tracker2',
       },
       sensitiveCase('areaCodes', { areaCodes: '10' }),
       sensitiveCase('antiPassBackEnabled', { antiPassBackEnabled: true }),
@@ -8977,6 +8961,263 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
         label,
       );
       assert.deepEqual(dispatched, [], label);
+    }
+  });
+
+  test('PRODUCTION_PORTAL_CONTRACT allows Tracker 2 switch-on and Master off and rejects a changed relay box per page with zero writes', async () => {
+    const portal = await startMockPortal();
+    try {
+      const allOff = Object.fromEntries(Array.from({ length: 19 }, (_, r) => [r, false]));
+      const allDays = {
+        sun: true,
+        mon: true,
+        tue: true,
+        wed: true,
+        thu: true,
+        fri: true,
+        sat: true,
+      };
+      portal.state.trackerEnabled = false;
+      portal.state.tracker1Enabled = false;
+      portal.state.tracker2Enabled = false;
+      portal.state.relays[2] = { header: '2', holdOpen: false, description: 'Relay 2', time: '05' };
+
+      const session = await openMockSession(
+        browser,
+        portal.baseUrl,
+        10_000,
+        PRODUCTION_PORTAL_CONTRACT,
+      );
+      try {
+        const expectedDirectory = await readDirectoryIndex(session);
+        const sysBefore = await getSystemInfo(session, '10001');
+        portal.state.seedSysInfo = sysBefore;
+        const relaysBefore = await getRelaysConfig(session, '10001');
+
+        // Master on + Tracker 2 on using PRODUCTION_PORTAL_CONTRACT.
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 'trk-master-on',
+              kind: 'update_system_info',
+              data: { trackerEnabled: true },
+              expectedBefore: sysBefore,
+            },
+            {
+              stepId: 'trk-board2-on',
+              kind: 'update_relays',
+              options: { tracker2Enabled: true },
+              relays: [],
+              expectedBefore: {
+                tracker1Available: true,
+                tracker2Available: true,
+                tracker1Enabled: false,
+                tracker2Enabled: false,
+                relays: relaysBefore.relays.map(({ index, header, description, time }) => ({
+                  index,
+                  header,
+                  description,
+                  time,
+                })),
+              },
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+        assert.equal(portal.state.trackerEnabled, true);
+        assert.equal(portal.state.tracker2Enabled, true);
+        assert.equal(portal.state.relays[2]?.time, '00');
+
+        // Master off using PRODUCTION_PORTAL_CONTRACT clears Tracker 2 in stored state, then restore relay 2 time.
+        const sysOn = await getSystemInfo(session, '10001');
+        const relaysOn = await getRelaysConfig(session, '10001');
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 'trk-master-off',
+              kind: 'update_system_info',
+              data: { trackerEnabled: false },
+              expectedBefore: sysOn,
+            },
+            {
+              stepId: 'trk-restore-time2',
+              kind: 'update_relays',
+              relays: [{ index: 2, time: '05' }],
+              expectedBefore: {
+                tracker1Available: false,
+                tracker1Enabled: false,
+                tracker2Available: false,
+                tracker2Enabled: false,
+                relays: relaysOn.relays
+                  .filter((r) => r.index <= 2)
+                  .map(({ index, header, description, time }) => ({
+                    index,
+                    header,
+                    description,
+                    time,
+                  })),
+              },
+            },
+          ],
+          { stepTimeoutMs: 10_000, expectedDirectory },
+        );
+        assert.equal(portal.state.trackerEnabled, false);
+        assert.equal(portal.state.tracker2Enabled, false);
+        assert.equal(portal.state.relays[2]?.time, '05');
+      } finally {
+        await session.close();
+      }
+
+      // One relay box changed after preflight gives zero writes on each of the four relay-bearing pages.
+      const apbBase = {
+        mode: 'Off',
+        modeOptions: ['Off'],
+        recordFacilityCounterEvery: 'Never',
+        recordFacilityCounterEveryOptions: ['Never'],
+        relaysIn: { ...allOff },
+        relaysOut: { ...allOff },
+        resyncAllDevices: false,
+        enableResyncList: false,
+        resyncList: ['', '', '', '', ''] as [string, string, string, string, string],
+        resetFacilityCounter: false,
+        facilityCounter: '',
+        enableScheduledResyncAll: false,
+        scheduledResyncDays: allDays,
+        scheduledResyncTime: '',
+      };
+      portal.state.seedApb = structuredClone(apbBase);
+      const makeElevMatrix = (checked?: readonly [number, number]) =>
+        Object.fromEntries(
+          Array.from({ length: 19 }, (_, r) => [
+            r,
+            Object.fromEntries(
+              Array.from({ length: 8 }, (_, idx) => [
+                idx + 1,
+                checked !== undefined && r === checked[0] && idx + 1 === checked[1],
+              ]),
+            ),
+          ]),
+        );
+      portal.state.seedRelayElevator = {
+        matrix: makeElevMatrix(),
+      };
+      const conflictSession = await openMockSession(
+        browser,
+        portal.baseUrl,
+        10_000,
+        SYNTHETIC_PORTAL_CONTRACT,
+      );
+      try {
+        const expectedDirectory = await readDirectoryIndex(conflictSession);
+        const holdBefore = await getHoldOpen(conflictSession, '10001');
+        const holdStale = holdBefore.map((s) =>
+          s.slot === 1 ? { ...s, relays: { ...s.relays, 5: true } } : s,
+        );
+        const slot1 = holdBefore[0];
+        assert.ok(slot1);
+        const secStale = {
+          level: '02',
+          timeZone: 1 as const,
+          description: 'Standard',
+          beginTime: '00:00',
+          endTime: '23:59',
+          days: allDays,
+          relays: { ...allOff, 0: true, 12: true },
+          floors: {},
+        };
+        const apbStale = { ...apbBase, relaysIn: { ...allOff, 7: true } };
+        const elevStale = {
+          matrix: makeElevMatrix([4, 1]),
+        };
+        const cases: Array<{ label: string; step: CloudStep; expectedFields: string[] }> = [
+          {
+            label: 'HoldOpen',
+            expectedFields: ['slot:1'],
+            step: {
+              stepId: 'c-hold',
+              kind: 'update_hold_open',
+              slot: { ...slot1, beginTime: '09:00 AM' },
+              expectedBefore: holdStale,
+            },
+          },
+          {
+            label: 'Security',
+            expectedFields: ['relays'],
+            step: {
+              stepId: 'c-sec',
+              kind: 'update_security_level',
+              config: { ...secStale, beginTime: '09:00 AM', relays: { ...allOff, 0: true } },
+              expectedBefore: secStale,
+            },
+          },
+          {
+            label: 'AntiPassBack',
+            expectedFields: ['relaysIn'],
+            step: {
+              stepId: 'c-apb',
+              kind: 'update_anti_pass_back',
+              config: {
+                mode: 'Off',
+                recordFacilityCounterEvery: 'Never',
+                relaysIn: { ...allOff },
+                relaysOut: { ...allOff },
+                resyncAllDevices: false,
+                enableResyncList: false,
+                resyncList: ['', '', '', '', ''],
+                resetFacilityCounter: false,
+                facilityCounter: '',
+                enableScheduledResyncAll: false,
+                scheduledResyncDays: allDays,
+                scheduledResyncTime: '',
+              },
+              expectedBefore: apbStale,
+            },
+          },
+          {
+            label: 'RelayElevator',
+            expectedFields: ['4'],
+            step: {
+              stepId: 'c-elev',
+              kind: 'update_relay_elevator',
+              config: {
+                matrix: makeElevMatrix(),
+              },
+              expectedBefore: elevStale,
+            },
+          },
+        ];
+        for (const c of cases) {
+          const dispatched: string[] = [];
+          await assert.rejects(
+            () =>
+              executeApplyPlan(conflictSession, '10001', [], [c.step], {
+                stepTimeoutMs: 10_000,
+                expectedDirectory,
+                onDispatch: (step) => {
+                  dispatched.push(step.stepId);
+                },
+              }),
+            (err: unknown) =>
+              err instanceof DkCloudConflictError &&
+              err.code === 'CLOUD_STATE_CONFLICT' &&
+              Array.isArray(err.conflicts) &&
+              err.conflicts.length === 1 &&
+              JSON.stringify(err.conflicts[0]?.fields) === JSON.stringify(c.expectedFields),
+            c.label,
+          );
+          assert.deepEqual(dispatched, [], c.label);
+        }
+      } finally {
+        await conflictSession.close();
+      }
+    } finally {
+      await portal.close();
     }
   });
 });

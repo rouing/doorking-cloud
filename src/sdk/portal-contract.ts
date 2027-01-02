@@ -183,16 +183,17 @@ export interface PortalContract {
  *   `No` (`tc_tpVendors_btnVendorDeviceDeleteNo`) so deleted cards do not stay enabled.
  * - Owner delete and card delete produce no new message text (`''`).
  *
- * Confirmed by live write tests with these save functions (portal only, nothing sent, verified 2027-01-01):
- * - `SysMsg.aspx` (`#lblMsg`), `Relays.aspx` (`#lblMsg`), `SysInfo` (`#lblSysInfoMsg`, non-Tracker/non-sensitive fields),
+ * Confirmed by live write tests (portal only, nothing sent, verified 2027-01-01):
+ * - `SysMsg.aspx` (`#lblMsg`), `Relays.aspx` (`#lblMsg`, including Tracker 2 board toggle + Save),
+ *   `SysInfo` (`#lblSysInfoMsg`, non-sensitive fields including Master Tracker toggle in both directions),
  *   `Security` (`#lblSecurityLevelMsg`), `HolidaySchedule.aspx` (`#lblMsg`), and `HoldOpen` (`#lblHoldOpenMsg`,
  *   `<br>` between sentences normalizes to no space in `textContent`). Popups stay open after Save.
  *
  * Still unset (fail closed before the first portal write or send for operations requiring them):
- * - `systemTrackerToggleSaved`, `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`,
+ * - `systemSensitiveFieldsSaved`, `residentSettingsSaved`, `antiPassBackSaved`,
  *   `scheduledTransfersSaved`, `relayControlApplied`, `deviceAssociationsSaved`, `facilityCodesSaved`,
  *   `holidayToggleSaved`, `relayElevatorSaved`, `elevatorReferencesSaved`, `preferencesSaved`.
- * - `allowedTrackerSwitches.tracker1` and `allowedTrackerSwitches.tracker2` (both `false`).
+ * - `allowedTrackerSwitches.tracker1` (`false`).
  * - `sendSessionEvents.delta`: only full sends (`Send All Data`) were observed live.
  */
 export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
@@ -242,7 +243,7 @@ export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
   },
   allowedTrackerSwitches: {
     tracker1: false,
-    tracker2: false,
+    tracker2: true,
   },
   acceptedSuccessMessages: {
     residentSaved: { selector: '#tc_tpResidents_lblResidentsMsg', text: 'Resident Saved' },
@@ -255,7 +256,7 @@ export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
     vendorDeleted: { selector: '#tc_tpVendors_lblVendorsMsg', text: '' },
     residentSettingsSaved: null,
     systemInfoSaved: { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
-    systemTrackerToggleSaved: null,
+    systemTrackerToggleSaved: { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
     systemSensitiveFieldsSaved: null,
     holdOpenSaved: {
       selector: '#lblHoldOpenMsg',
