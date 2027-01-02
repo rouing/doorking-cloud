@@ -561,6 +561,20 @@ const cloudStepSchema: z.ZodType<CloudStep> = z
         message: `${step.kind} cannot change directoryCode from "${step.directoryCode}" to "${step.data.directoryCode}".`,
       });
     }
+    if (
+      step.kind === 'update_system_info' &&
+      step.data.trackerEnabled !== undefined &&
+      Object.entries(step.data).some(
+        ([key, value]) => key !== 'trackerEnabled' && value !== undefined,
+      )
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['data', 'trackerEnabled'],
+        message:
+          'Cannot combine trackerEnabled with other SysInfo fields in one update_system_info step.',
+      });
+    }
   });
 
 const discoverBodySchema = z.strictObject({

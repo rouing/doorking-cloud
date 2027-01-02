@@ -3815,7 +3815,7 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
               startTimeoutMs: 5_000,
               answerTimeoutMs: 300,
               allowRedirect: true,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -8187,6 +8187,254 @@ describe('transfer (X-4, X-7, X-15, X-16, X-17, D-01, D-02, D-09, W-2, W-5, W-14
       }
     } finally {
       await driftPortal.close();
+    }
+  });
+
+  test('mixed resident + gated Tracker plans refuse before first write; Tracker 2 switch-on sets relay 2 time to 00 and makes 0 clicks when Tracker 1 is ticked', async () => {
+    const baseExpectedRelays = {
+      relays: [
+        { index: 0, header: '0', description: 'Relay 0', time: '02' },
+        { index: 1, header: '1', description: 'Relay 1', time: '03' },
+        { index: 2, header: '2', description: 'Relay 2', time: '05' },
+      ],
+      tracker1Available: true,
+      tracker1Enabled: false,
+      tracker2Available: true,
+      tracker2Enabled: false,
+    };
+    const fakeSession = (contract: typeof SYNTHETIC_PORTAL_CONTRACT) =>
+      ({
+        contract,
+        getPage: () => {
+          throw new Error('portal must not be touched when pre-write contract check fails');
+        },
+      }) as unknown as DoorKingSession;
+
+    // Mixed [update_resident, update_system_info({ trackerEnabled: false/true })] against real PRODUCTION_PORTAL_CONTRACT -> 0 writes.
+    for (const trackerEnabled of [false, true]) {
+      const dispatched: string[] = [];
+      await assert.rejects(
+        () =>
+          executeApplyPlan(
+            fakeSession(PRODUCTION_PORTAL_CONTRACT),
+            '10001',
+            [],
+            [
+              {
+                stepId: 'res-1',
+                kind: 'update_resident',
+                directoryCode: '101',
+                data: { notes: 'hi' },
+              },
+              {
+                stepId: 'sys-trk',
+                kind: 'update_system_info',
+                data: { trackerEnabled },
+                expectedBefore: {
+                  memory: '1',
+                  talkTime: '1:00',
+                  digitsInDirCode: '4',
+                  antiPassBackEnabled: false,
+                  serviceType: '1',
+                  modelNumber: '1835',
+                  areaCodes: '10',
+                  areaCodesOptions: ['10'],
+                  dialFirst: '',
+                  relays: [],
+                  transactionsEnabled: true,
+                  interfaceWith: false,
+                  trackerEnabled: !trackerEnabled,
+                  multipleSystems: false,
+                  baudRate: '9600',
+                  timeZone: '1',
+                },
+              },
+            ],
+            {
+              stepTimeoutMs: 10_000,
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onDispatch: (step) => {
+                dispatched.push(step.stepId);
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified' &&
+          Array.isArray(err.details?.missing) &&
+          err.details.missing.includes('acceptedSuccessMessages.systemTrackerToggleSaved'),
+      );
+      assert.deepEqual(dispatched, []);
+    }
+
+    // Mixed [update_resident, update_relays({ options: { tracker1Enabled: true/false } })] -> 0 writes.
+    const t1Locked = {
+      ...SYNTHETIC_PORTAL_CONTRACT,
+      allowedTrackerSwitches: { tracker1: false, tracker2: true },
+    };
+    for (const tracker1Enabled of [true, false]) {
+      const dispatched: string[] = [];
+      await assert.rejects(
+        () =>
+          executeApplyPlan(
+            fakeSession(t1Locked),
+            '10001',
+            [],
+            [
+              {
+                stepId: 'res-1',
+                kind: 'update_resident',
+                directoryCode: '101',
+                data: { notes: 'hi' },
+              },
+              {
+                stepId: 'rel-t1',
+                kind: 'update_relays',
+                options: { tracker1Enabled },
+                relays: [],
+                expectedBefore: baseExpectedRelays,
+              },
+            ],
+            {
+              stepTimeoutMs: 10_000,
+              expectedDirectory: EMPTY_DIRECTORY_INDEX,
+              onDispatch: (step) => {
+                dispatched.push(step.stepId);
+              },
+            },
+          ),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified' &&
+          Array.isArray(err.details?.missing) &&
+          err.details.missing.includes('allowedTrackerSwitches.tracker1'),
+      );
+      assert.deepEqual(dispatched, []);
+    }
+
+    // Real switch-on step shape ({ options: { tracker2Enabled: true }, relays: [] }) with tracker1: false, tracker2: true.
+    const switchOnPortal = await startMockPortal();
+    try {
+      switchOnPortal.state.trackerEnabled = true;
+      switchOnPortal.state.tracker1Enabled = false;
+      switchOnPortal.state.tracker2Enabled = false;
+      switchOnPortal.state.relays[0] = {
+        header: '0',
+        holdOpen: false,
+        description: 'Relay 0',
+        time: '02',
+      };
+      switchOnPortal.state.relays[1] = {
+        header: '1',
+        holdOpen: false,
+        description: 'Relay 1',
+        time: '03',
+      };
+      switchOnPortal.state.relays[2] = {
+        header: '2',
+        holdOpen: false,
+        description: 'Relay 2',
+        time: '05',
+      };
+
+      const session = await openMockSession(browser, switchOnPortal.baseUrl, 10_000, t1Locked);
+      try {
+        const expectedDirectory = await readDirectoryIndex(session);
+        let dispatchCount = 0;
+        let stateBeforeSave: {
+          saveRelaysCount: number;
+          tracker2Enabled: boolean;
+          relay2Time: string | undefined;
+        } | null = null;
+        await executeApplyPlan(
+          session,
+          '10001',
+          [],
+          [
+            {
+              stepId: 'trk2-on',
+              kind: 'update_relays',
+              options: { tracker2Enabled: true },
+              relays: [],
+              expectedBefore: baseExpectedRelays,
+            },
+          ],
+          {
+            stepTimeoutMs: 10_000,
+            expectedDirectory,
+            onDispatch: () => {
+              dispatchCount += 1;
+              if (dispatchCount === 2) {
+                stateBeforeSave = {
+                  saveRelaysCount: switchOnPortal.state.actions.filter((a) => a === 'saveRelays')
+                    .length,
+                  tracker2Enabled: switchOnPortal.state.tracker2Enabled,
+                  relay2Time: switchOnPortal.state.relays[2]?.time,
+                };
+              }
+            },
+          },
+        );
+        assert.deepEqual(stateBeforeSave, {
+          saveRelaysCount: 0,
+          tracker2Enabled: false,
+          relay2Time: '05',
+        });
+        assert.equal(switchOnPortal.state.actions.filter((a) => a === 'saveRelays').length, 1);
+        const after = await getRelaysConfig(session, '10001');
+        assert.equal(after.tracker2Enabled, true);
+        assert.equal(after.relays.find((r) => r.index === 2)?.time, '00');
+      } finally {
+        await session.close();
+      }
+
+      // When Tracker 1 is ticked unexpectedly, expectedBefore mismatch aborts with zero clicks.
+      switchOnPortal.state.tracker1Enabled = true;
+      switchOnPortal.state.tracker2Enabled = false;
+      switchOnPortal.state.relays[2].time = '05';
+      const tickedSession = await openMockSession(
+        browser,
+        switchOnPortal.baseUrl,
+        10_000,
+        t1Locked,
+      );
+      try {
+        const expectedDirectory = await readDirectoryIndex(tickedSession);
+        const dispatched: string[] = [];
+        await assert.rejects(
+          () =>
+            executeApplyPlan(
+              tickedSession,
+              '10001',
+              [],
+              [
+                {
+                  stepId: 'trk2-on',
+                  kind: 'update_relays',
+                  options: { tracker2Enabled: true },
+                  relays: [],
+                  expectedBefore: baseExpectedRelays,
+                },
+              ],
+              {
+                stepTimeoutMs: 10_000,
+                expectedDirectory,
+                onDispatch: (step) => {
+                  dispatched.push(step.stepId);
+                },
+              },
+            ),
+          (err: unknown) =>
+            err instanceof DkCloudConflictError && err.code === 'CLOUD_STATE_CONFLICT',
+        );
+        assert.deepEqual(dispatched, []);
+        assert.equal(switchOnPortal.state.tracker2Enabled, false);
+        assert.equal(switchOnPortal.state.relays[2].time, '05');
+      } finally {
+        await tickedSession.close();
+      }
+    } finally {
+      await switchOnPortal.close();
     }
   });
 });

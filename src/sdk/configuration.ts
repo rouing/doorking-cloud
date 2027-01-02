@@ -60,7 +60,11 @@ import {
   assertSecurityLevel,
   FIELD_LIMITS,
 } from './limits.ts';
-import { assertHolidayToggleContract, assertSuccessMessageContract } from './portal-contract.ts';
+import {
+  assertHolidayToggleContract,
+  assertSuccessMessageContract,
+  assertTrackerSwitchContract,
+} from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
   AllowUploadResult,
@@ -357,6 +361,36 @@ export async function getSystemInfo(
   });
 }
 
+const SYSTEM_INFO_ORDINARY_FIELDS: Record<string, true> = {
+  talkTime: true,
+  dialFirst: true,
+  relays: true,
+};
+
+/**
+ * Resolves the single {@link WriteAnswerKey} governing an `update_system_info` patch.
+ * Throws {@link DkCloudValidationError} when `trackerEnabled` is combined with any other defined field.
+ */
+export function resolveSystemInfoAnswerKey(
+  patch: SystemInfoUpdate,
+): 'systemTrackerToggleSaved' | 'systemSensitiveFieldsSaved' | 'systemInfoSaved' {
+  const otherDefinedKeys = Object.entries(patch)
+    .filter(([key, value]) => key !== 'trackerEnabled' && value !== undefined)
+    .map(([key]) => key);
+  if (patch.trackerEnabled !== undefined) {
+    if (otherDefinedKeys.length > 0) {
+      throw new DkCloudValidationError(
+        'Cannot combine trackerEnabled with other SysInfo fields in one update_system_info step.',
+      );
+    }
+    return 'systemTrackerToggleSaved';
+  }
+  if (otherDefinedKeys.some((key) => !Object.hasOwn(SYSTEM_INFO_ORDINARY_FIELDS, key))) {
+    return 'systemSensitiveFieldsSaved';
+  }
+  return 'systemInfoSaved';
+}
+
 /** Updates `SysInfo` fields and saves through `dispatchWrite`. */
 export async function updateSystemInfo(
   session: DoorKingSession,
@@ -364,7 +398,10 @@ export async function updateSystemInfo(
   patch: SystemInfoUpdate,
   options?: MutatorOptions<SystemInfo>,
 ): Promise<void> {
-  const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'systemInfoSaved');
+  const expectedSuccessMessage = assertSuccessMessageContract(
+    session.contract,
+    resolveSystemInfoAnswerKey(patch),
+  );
   if (patch.relays) {
     for (const r of patch.relays) {
       const i = r.relayIndex;
@@ -1719,7 +1756,6 @@ async function setTrackerBoardState(
   startTimeoutMs: number,
   answerTimeoutMs: number,
   readDeadlineAt: number | undefined,
-  expectedSuccessMessage: string,
   options?: WriteDispatchOptions,
 ): Promise<void> {
   const id = `chkAddlRelaysTracker_${boardIndex}`;
@@ -1746,7 +1782,7 @@ async function setTrackerBoardState(
     popup,
     { kind: 'click', locator },
     toDispatchOptions(`toggling #${id}`, { startTimeoutMs, answerTimeoutMs }, options, {
-      expectedSuccessMessage,
+      expectedSuccessMessage: { selector: '#lblMsg', text: '' },
       finalCheck: NO_FIELD_FINAL_CHECK,
     }),
   );
@@ -1759,6 +1795,12 @@ export async function updateRelays(
   relays: Array<Partial<RelayConfig> & { index: number }>,
   options: UpdateRelaysOptions & MutatorOptions<RelaysPageConfig> = {},
 ): Promise<void> {
+  if (options.tracker1Enabled !== undefined) {
+    assertTrackerSwitchContract(session.contract, 'tracker1');
+  }
+  if (options.tracker2Enabled !== undefined) {
+    assertTrackerSwitchContract(session.contract, 'tracker2');
+  }
   const expectedSuccessMessage = assertSuccessMessageContract(session.contract, 'relaysSaved');
   for (const r of relays) {
     assertRelayIndex(r.index);
@@ -1804,7 +1846,6 @@ export async function updateRelays(
             session.timeoutMs,
             session.timeoutMs,
             options.deadlineAt,
-            expectedSuccessMessage,
             options,
           );
         }

@@ -58,6 +58,7 @@ import {
   assertDeviceDeleteContract,
   assertSuccessMessageContract,
   type ConfirmDialogContract,
+  type PostWriteMessageContract,
 } from './portal-contract.ts';
 import type { DoorKingSession } from './session.ts';
 import type {
@@ -1103,7 +1104,7 @@ async function commitDirectoryDeviceModal(
   page: Page,
   tab: DirectoryTab,
   sel: TabSelectors,
-  expectedSuccessMessage: string | null,
+  expectedSuccessMessage: PostWriteMessageContract,
   timeoutMs: number,
   options?: WriteDispatchOptions,
   expectedFields: readonly FormFieldExpectation[] = [],
@@ -1739,7 +1740,10 @@ export async function deleteDirectoryDevice(
       { startTimeoutMs: session.timeoutMs, answerTimeoutMs: session.timeoutMs },
       withStaleOnDispatch(session, tab, options),
       {
-        expectedSuccessMessage: panel.kind === 'panel' ? '' : deleteSuccessMessage,
+        expectedSuccessMessage:
+          panel.kind === 'panel'
+            ? { selector: deleteSuccessMessage.selector, text: '' }
+            : deleteSuccessMessage,
         finalCheck: NO_FIELD_FINAL_CHECK,
         ...(confirmText !== undefined ? { confirmText } : {}),
       },

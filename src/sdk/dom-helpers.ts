@@ -44,6 +44,7 @@ import {
   safeUrlPath,
   type PageBudget,
 } from './page-io.ts';
+import type { PostWriteMessageContract } from './portal-contract.ts';
 
 export { assertWithinDeadline, isPageUnusable, raceWithDeadline, remainingTimeoutMs };
 
@@ -196,11 +197,11 @@ export interface DispatchWriteOptions extends WriteDispatchOptions, WriteBudgets
    */
   confirmText?: string;
   /**
-   * Known exact success text allowed in the portal message label after this write.
-   * Any other non-empty text is treated as indeterminate (`DkCloudTransportError`),
-   * regardless of colour or CSS class.
+   * Contracted portal message label and exact text expected after this write.
+   * When `text !== ''`, `selector` is cleared right before click and must match `text` afterward.
+   * When `text === ''`, nothing is cleared and any new text in any scanned label fails closed.
    */
-  expectedSuccessMessage?: string | null;
+  expectedSuccessMessage?: PostWriteMessageContract | null;
   /**
    * When `true`, `dispatchWrite` still validates `Page_IsValid` / `Page_Validators` but leaves
    * message-label inspection to the caller (for popups like `SendData.aspx` whose `#lblMsg` IS the receipt).
@@ -1321,6 +1322,14 @@ async function runAsyncPostBack(
             if (window.__dkPostBackStartTimers) {
               delete window.__dkPostBackStartTimers[id];
             }
+            const preClick = (
+              window as unknown as {
+                __dkPreClickMessages?: Record<string, Record<string, string>>;
+              }
+            ).__dkPreClickMessages;
+            if (preClick) {
+              delete preClick[id];
+            }
           },
           correlationId,
           { deadlineAt: answerDeadline, action: 'cleaning up async postback slot' },
@@ -1346,6 +1355,41 @@ async function runAsyncPostBack(
   }
 }
 
+const DEFAULT_MESSAGE_SELECTORS = [
+  '#lblMsg',
+  '#body_lblMsg',
+  '#tc_tpResidents_lblResidentsMsg',
+  '#tc_tpVendors_lblVendorsMsg',
+] as const;
+
+interface MessagePreClickPlan {
+  scanSelectors: string[];
+  clearSelector: string | null;
+}
+
+function buildMessageSelectors(extraSelector?: string): string[] {
+  const trimmed = extraSelector?.trim() ?? '';
+  if (trimmed === '' || (DEFAULT_MESSAGE_SELECTORS as readonly string[]).includes(trimmed)) {
+    return [...DEFAULT_MESSAGE_SELECTORS];
+  }
+  return [...DEFAULT_MESSAGE_SELECTORS, trimmed];
+}
+
+function buildMessagePreClickPlan(
+  expectedSuccessMessage: PostWriteMessageContract | null | undefined,
+  deferMessageCheck: boolean,
+): MessagePreClickPlan {
+  if (deferMessageCheck || !expectedSuccessMessage) {
+    return { scanSelectors: [...DEFAULT_MESSAGE_SELECTORS], clearSelector: null };
+  }
+  const selector = expectedSuccessMessage.selector.trim();
+  const text = expectedSuccessMessage.text.replace(/\s+/g, ' ').trim();
+  return {
+    scanSelectors: buildMessageSelectors(selector),
+    clearSelector: selector !== '' && text !== '' ? selector : null,
+  };
+}
+
 /**
  * Checks ASP.NET client validators, ValidationSummary elements, and server message labels
  * after a save/submit postback, failing fast with {@link DkCloudValidationError} on rejection.
@@ -1357,7 +1401,7 @@ export async function assertPostBackAccepted(
     action: 'checking postback result',
     markOnPreExpiry: true,
   },
-  expectedSuccessMessage?: string | null,
+  expectedSuccessMessage?: PostWriteMessageContract | null,
   deferMessageCheck = false,
   preClickSlotId?: string,
 ): Promise<void> {
@@ -1374,9 +1418,16 @@ export async function assertPostBackAccepted(
     );
   }
 
+  const targetSelector = expectedSuccessMessage?.selector.trim() ?? '';
+  const targetText =
+    expectedSuccessMessage !== undefined && expectedSuccessMessage !== null
+      ? expectedSuccessMessage.text.replace(/\s+/g, ' ').trim()
+      : '';
+  const scanSelectors = buildMessageSelectors(deferMessageCheck ? undefined : targetSelector);
+
   const check = await pageEvaluate(
     page,
-    (slotId: string | null) => {
+    ({ slotId, msgSelectors }: { slotId: string | null; msgSelectors: string[] }) => {
       const validationErrors: string[] = [];
       if (window.Page_IsValid === false) {
         for (const v of window.Page_Validators ?? []) {
@@ -1405,23 +1456,14 @@ export async function assertPostBackAccepted(
         }
       }
 
-      const msgSelectors = [
-        '#lblMsg',
-        '#body_lblMsg',
-        '#tc_tpResidents_lblResidentsMsg',
-        '#tc_tpVendors_lblVendorsMsg',
-      ];
-      const messages: Array<{ selector: string; text: string }> = [];
+      const messages: Array<{ selector: string; exists: boolean; text: string }> = [];
       for (const selector of msgSelectors) {
         const el = document.querySelector<HTMLElement>(selector);
-        if (!el) {
-          continue;
-        }
-        const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-        if (text === '') {
-          continue;
-        }
-        messages.push({ selector, text });
+        messages.push({
+          selector,
+          exists: el !== null,
+          text: (el?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+        });
       }
 
       const win = window as unknown as {
@@ -1437,7 +1479,7 @@ export async function assertPostBackAccepted(
 
       return { validationErrors, messages, preClickMessages };
     },
-    preClickSlotId ?? null,
+    { slotId: preClickSlotId ?? null, msgSelectors: scanSelectors },
     checkBudget,
   );
 
@@ -1450,12 +1492,27 @@ export async function assertPostBackAccepted(
   if (deferMessageCheck) {
     return;
   }
-  const allowedSuccess =
-    typeof expectedSuccessMessage === 'string' && expectedSuccessMessage.trim() !== ''
-      ? expectedSuccessMessage.trim()
-      : null;
+  const hasRequiredTarget = targetSelector !== '' && targetText !== '';
+  if (hasRequiredTarget) {
+    const targetMsg = check.messages.find((msg) => msg.selector === targetSelector);
+    if (!targetMsg || !targetMsg.exists || targetMsg.text === '') {
+      throw new DkCloudTransportError(
+        `Portal did not show the expected postback message "${targetText}" on ${targetSelector}.`,
+        { selector: targetSelector, reason: 'missing_postback_message' },
+      );
+    }
+    if (targetMsg.text !== targetText) {
+      throw new DkCloudTransportError(
+        `Portal returned an unexpected postback message after write on ${targetSelector}: "${targetMsg.text}".`,
+        { selector: targetSelector, reason: 'unexpected_postback_message' },
+      );
+    }
+  }
   for (const msg of check.messages) {
-    if (allowedSuccess !== null && msg.text === allowedSuccess) {
+    if (hasRequiredTarget && msg.selector === targetSelector) {
+      continue;
+    }
+    if (msg.text === '') {
       continue;
     }
     if (
@@ -1610,12 +1667,21 @@ export async function dispatchWrite(
   target: WriteTarget,
   options: DispatchWriteOptions,
 ): Promise<PostBackOutcome> {
-  if (options.deferMessageCheck !== true && typeof options.expectedSuccessMessage !== 'string') {
+  if (
+    options.deferMessageCheck !== true &&
+    (options.expectedSuccessMessage === undefined ||
+      options.expectedSuccessMessage === null ||
+      options.expectedSuccessMessage.selector.trim() === '')
+  ) {
     throw new DkCloudIncompleteReadError(
       'Portal contract is unverified (missing: acceptedSuccessMessages).',
       { reason: 'portal_contract_unverified', missing: ['acceptedSuccessMessages'] },
     );
   }
+  const messagePreClickPlan = buildMessagePreClickPlan(
+    options.expectedSuccessMessage,
+    options.deferMessageCheck === true,
+  );
   assertPageUsable(page);
   const effectiveAnswerDeadlineAt = options.answerDeadlineAt ?? options.deadlineAt;
   const clickDeadlineAt =
@@ -1780,6 +1846,7 @@ export async function dispatchWrite(
             answerBudget,
             correlationId,
             browserStartDeadlineAt,
+            messagePreClickPlan,
           );
           return;
         }
@@ -1798,6 +1865,7 @@ export async function dispatchWrite(
             answerBudget,
             correlationId,
             browserStartDeadlineAt,
+            messagePreClickPlan,
           );
           return;
         }
@@ -1808,6 +1876,7 @@ export async function dispatchWrite(
           answerBudget,
           correlationId,
           browserStartDeadlineAt,
+          messagePreClickPlan,
         );
       },
       {
@@ -3663,6 +3732,7 @@ async function executePreDispatchInPage(
   budget: PageBudget,
   timerSlotId?: string,
   startDeadlineAtOverride?: number,
+  messagePreClickPlan?: MessagePreClickPlan,
 ): Promise<void> {
   const answerDeadlineAt = resolvePageDeadline(budget);
   const startDeadlineAt = startDeadlineAtOverride ?? answerDeadlineAt;
@@ -3675,6 +3745,7 @@ async function executePreDispatchInPage(
       answerDeadlineAt: number;
       holidayPattern: RegExp;
       timerSlotId?: string;
+      messagePlan?: MessagePreClickPlan;
     },
     {
       spec: PreDispatchCheck | null;
@@ -3694,6 +3765,7 @@ async function executePreDispatchInPage(
       answerDeadlineAt: number;
       holidayPattern: RegExp;
       timerSlotId?: string;
+      messagePlan?: MessagePreClickPlan;
     }
   >(
     page,
@@ -3704,6 +3776,7 @@ async function executePreDispatchInPage(
       answerDeadlineAt: answerDeadline,
       holidayPattern,
       timerSlotId: slotId,
+      messagePlan,
     }): PreDispatchFailure | null => {
       const optionLabel = (opt: HTMLOptionElement | undefined): string => {
         if (!opt) {
@@ -4203,16 +4276,11 @@ async function executePreDispatchInPage(
         return { kind: 'deadline_exceeded', deadlineAt: deadline };
       }
       const clearStatusMessages = (): void => {
-        if (slotId === undefined) {
+        if (slotId === undefined || messagePlan === undefined) {
           return;
         }
         const snap: Record<string, string> = {};
-        for (const msgSel of [
-          '#lblMsg',
-          '#body_lblMsg',
-          '#tc_tpResidents_lblResidentsMsg',
-          '#tc_tpVendors_lblVendorsMsg',
-        ]) {
+        for (const msgSel of messagePlan.scanSelectors) {
           const msgEl = document.querySelector<HTMLElement>(msgSel);
           snap[msgSel] = (msgEl?.textContent ?? '').replace(/\s+/g, ' ').trim();
         }
@@ -4221,6 +4289,14 @@ async function executePreDispatchInPage(
         };
         win.__dkPreClickMessages = win.__dkPreClickMessages ?? {};
         win.__dkPreClickMessages[slotId] = snap;
+        // Clear only the contracted target label after snapshotting every label, so text left in the page never
+        // excuses it. The vendor tab can re-render its old text; directory writes are also proven by a fresh read.
+        if (messagePlan.clearSelector !== null) {
+          const targetMsgEl = document.querySelector<HTMLElement>(messagePlan.clearSelector);
+          if (targetMsgEl) {
+            targetMsgEl.textContent = '';
+          }
+        }
       };
       if (action.kind === 'click') {
         const targetEl =
@@ -4301,6 +4377,7 @@ async function executePreDispatchInPage(
       answerDeadlineAt,
       holidayPattern: HOLIDAY_TOGGLE_ONCLICK_PATTERN,
       timerSlotId,
+      messagePlan: messagePreClickPlan,
     },
     budget,
   );
@@ -4324,8 +4401,17 @@ async function runPreDispatchAndTrigger(
   budget: PageBudget,
   timerSlotId?: string,
   startDeadlineAt?: number,
+  messagePreClickPlan?: MessagePreClickPlan,
 ): Promise<void> {
-  await executePreDispatchInPage(page, check, trigger, budget, timerSlotId, startDeadlineAt);
+  await executePreDispatchInPage(
+    page,
+    check,
+    trigger,
+    budget,
+    timerSlotId,
+    startDeadlineAt,
+    messagePreClickPlan,
+  );
 }
 
 /** Discriminated operation passed to {@link writeFormControl}. */

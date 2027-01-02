@@ -7,6 +7,7 @@
 > Still unset (fail closed before writes or sends):
 >
 > - All settings `acceptedSuccessMessages` (settings pages were not write-tested live)
+> - `allowedTrackerSwitches.tracker1` and `allowedTrackerSwitches.tracker2` (both `false`)
 > - `sendSessionEvents.delta` (delta-send `SessionEvent` string not yet captured)
 >
 > `holidayToggleConfirm` is proven and enabled: `securityLevelWarning(this)` is verified before clicking, switching ON prompts with `TZ<digit>`, and switching OFF asks nothing.

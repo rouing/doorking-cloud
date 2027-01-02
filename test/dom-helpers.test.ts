@@ -48,6 +48,7 @@ import {
   startMockPortal,
   type MockPortalServer,
 } from './fixtures/mock-portal.ts';
+import { PRODUCTION_PORTAL_CONTRACT } from '../src/sdk/portal-contract.ts';
 import { SYNTHETIC_PORTAL_CONTRACT } from './fixtures/portal-contract.ts';
 
 describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
@@ -155,7 +156,10 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           msg.textContent = 'Resident Saved';
         }
       });
-      await assertPostBackAccepted(page, undefined, 'Resident Saved');
+      await assertPostBackAccepted(page, undefined, {
+        selector: '#lblMsg',
+        text: 'Resident Saved',
+      });
 
       // Without a matching contract value, even 'Resident Saved' stays indeterminate.
       await assert.rejects(
@@ -242,7 +246,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'alerting button',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               onDispatch: () => {
@@ -351,7 +355,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'delete resident with post-delete alert',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               confirmText: SYNTHETIC_PORTAL_CONTRACT.deleteConfirmTexts.resident ?? undefined,
@@ -399,7 +403,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'clean dismissed confirm',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               confirmText: 'Expected prompt',
@@ -601,7 +605,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'late button save',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               deadlineAt: Date.now() + 80,
@@ -644,7 +648,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'invalid save',
               startTimeoutMs: 10_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 10_000,
               onDispatch: () => {
@@ -790,7 +794,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'uncorrelated save',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               onDispatch: () => {
@@ -843,7 +847,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'no-op save after blur postback',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 250,
               onDispatch: () => {
@@ -917,7 +921,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: 'no-op grid commit with child editor blur',
                 startTimeoutMs: 5_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 250,
                 onDispatch: () => {
@@ -960,7 +964,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: 'save without beginRequest tracking',
                 startTimeoutMs: 5_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 5_000,
                 onDispatch: () => {
@@ -1058,7 +1062,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: selector,
                 startTimeoutMs: 5_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 500,
                 confirmText,
@@ -1112,7 +1116,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         {
           action: 'our begin with stray end',
           startTimeoutMs: 5_000,
-          expectedSuccessMessage: '',
+          expectedSuccessMessage: { selector: '#lblMsg', text: '' },
           finalCheck: NO_FIELD_FINAL_CHECK,
           answerTimeoutMs: 500,
         },
@@ -1233,7 +1237,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: selector,
                 startTimeoutMs: 5_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 500,
                 confirmText,
@@ -1295,7 +1299,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
         {
           action: 'slow navigation send',
           startTimeoutMs: 5_000,
-          expectedSuccessMessage: '',
+          expectedSuccessMessage: { selector: '#lblMsg', text: '' },
           finalCheck: NO_FIELD_FINAL_CHECK,
           answerTimeoutMs: 5_000,
           deadlineAt: nowOk + 600,
@@ -1326,7 +1330,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: 'slow navigation timeout',
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 5_000,
               deadlineAt: nowTimeout + 600,
@@ -1379,7 +1383,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
             {
               action: id,
               startTimeoutMs: 5_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
               answerTimeoutMs: 2_000,
               confirmText,
@@ -1615,7 +1619,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               {
                 action: tc.name,
                 startTimeoutMs: 5_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 finalCheck: NO_FIELD_FINAL_CHECK,
                 answerTimeoutMs: 200,
                 allowRedirect: tc.allowRedirect,
@@ -2208,7 +2212,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
                 action: 'late save check',
                 startTimeoutMs: 2_000,
                 answerTimeoutMs: 2_000,
-                expectedSuccessMessage: '',
+                expectedSuccessMessage: { selector: '#lblMsg', text: '' },
                 onDispatch: () => {
                   dispatched += 1;
                 },
@@ -2398,7 +2402,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 2_000,
               deadlineAt: Date.now() + 250,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               onDispatch: () => {
                 dispatched += 1;
               },
@@ -2472,7 +2476,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
-          expectedSuccessMessage: '',
+          expectedSuccessMessage: { selector: '#lblMsg', text: '' },
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -2536,7 +2540,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2603,7 +2607,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
-          expectedSuccessMessage: '',
+          expectedSuccessMessage: { selector: '#lblMsg', text: '' },
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -2660,7 +2664,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 250,
               deadlineAt: Date.now() + 250,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: {
                 kind: 'form',
                 screen: 'EE1Stall',
@@ -2735,7 +2739,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               startTimeoutMs: 250,
               answerTimeoutMs: 250,
               deadlineAt: Date.now() + 250,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2801,7 +2805,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2866,7 +2870,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -2968,7 +2972,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               answerTimeoutMs: 250,
               deadlineAt: startedAt + 250,
               confirmText: 'Delete item?',
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3076,7 +3080,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               answerTimeoutMs: 2_000,
               deadlineAt: Date.now() + 2_000,
               confirmText: 'Delete item?',
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3138,7 +3142,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
           onDispatch: () => {
             dispatched += 1;
           },
-          expectedSuccessMessage: '',
+          expectedSuccessMessage: { selector: '#lblMsg', text: '' },
           finalCheck: NO_FIELD_FINAL_CHECK,
         },
       );
@@ -3204,7 +3208,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               onDispatch: () => {
                 dispatched += 1;
               },
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               finalCheck: NO_FIELD_FINAL_CHECK,
             },
           ),
@@ -3712,7 +3716,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               action: 'saving test form',
               startTimeoutMs: 2_000,
               answerTimeoutMs: 2_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               onDispatch: () => {
                 dispatched = true;
               },
@@ -3759,7 +3763,7 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
               action: 'clicking vendor delete confirm',
               startTimeoutMs: 2_000,
               answerTimeoutMs: 2_000,
-              expectedSuccessMessage: '',
+              expectedSuccessMessage: { selector: '#lblMsg', text: '' },
               onDispatch: () => {
                 dispatched = true;
               },
@@ -3848,5 +3852,194 @@ describe('dom-helpers & session (D-03..D-08, D-10, D-11, D-20, D-21)', () => {
     } finally {
       await session.close();
     }
+  });
+
+  test('strict post-write message clearing, exact target matching, and non-target checks', async () => {
+    const runScenario = async (
+      setup: {
+        initial?: Record<string, string>;
+        onClick?: Record<string, string>;
+        onClickHtml?: Record<string, string>;
+      },
+      expectedSuccessMessage: { selector: string; text: string } | undefined,
+      deferMessageCheck = false,
+      repeat = false,
+    ): Promise<Record<string, string>> => {
+      const session = await openMockSession(browser, portal.baseUrl);
+      try {
+        const page = session.getPage();
+        await page.evaluate((cfg) => {
+          document.body.innerHTML =
+            '<span id="lblMsg"></span>' +
+            '<span id="lblSysInfoMsg"></span>' +
+            '<span id="lblHoldOpenMsg"></span>' +
+            '<span id="tc_tpVendors_lblVendorsMsg"></span>' +
+            '<button id="btnMsgTest" type="button">Save</button>';
+          window.Page_IsValid = true;
+          window.Page_Validators = [];
+          for (const [id, text] of Object.entries(cfg.initial ?? {})) {
+            const el = document.getElementById(id);
+            if (el) {
+              el.textContent = text;
+            }
+          }
+          const btn = document.getElementById('btnMsgTest');
+          if (btn) {
+            btn.onclick = () => {
+              for (const [id, text] of Object.entries(cfg.onClick ?? {})) {
+                const el = document.getElementById(id);
+                if (el) {
+                  el.textContent = text;
+                }
+              }
+              for (const [id, html] of Object.entries(cfg.onClickHtml ?? {})) {
+                const el = document.getElementById(id);
+                if (el) {
+                  el.innerHTML = html;
+                }
+              }
+              window.__fireEndRequest?.(null);
+            };
+          }
+        }, setup);
+        const opts = {
+          action: 'message check scenario',
+          startTimeoutMs: 5_000,
+          answerTimeoutMs: 5_000,
+          ...(expectedSuccessMessage !== undefined ? { expectedSuccessMessage } : {}),
+          ...(deferMessageCheck ? { deferMessageCheck: true } : {}),
+          finalCheck: NO_FIELD_FINAL_CHECK,
+        };
+        await dispatchWrite(page, { kind: 'click', locator: page.locator('#btnMsgTest') }, opts);
+        if (repeat) {
+          await dispatchWrite(page, { kind: 'click', locator: page.locator('#btnMsgTest') }, opts);
+        }
+        return await page.evaluate(() => {
+          const out: Record<string, string> = {};
+          for (const sel of [
+            '#lblMsg',
+            '#lblSysInfoMsg',
+            '#lblHoldOpenMsg',
+            '#tc_tpVendors_lblVendorsMsg',
+          ]) {
+            const el = document.querySelector(sel);
+            if (el) {
+              out[sel] = el.textContent ?? '';
+            }
+          }
+          return out;
+        });
+      } finally {
+        await session.close();
+      }
+    };
+
+    // Same text twice in a row passes after pre-click clearing each time.
+    await runScenario(
+      {
+        initial: { lblSysInfoMsg: 'System Information Saved' },
+        onClick: { lblSysInfoMsg: 'System Information Saved' },
+      },
+      { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
+      false,
+      true,
+    );
+
+    // Old text without refresh fails with missing_postback_message.
+    await assert.rejects(
+      () =>
+        runScenario(
+          { initial: { lblSysInfoMsg: 'System Information Saved' } },
+          { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudTransportError && err.details?.reason === 'missing_postback_message',
+    );
+
+    // Wrong non-empty text on the required label fails with unexpected_postback_message.
+    const vendorSaved = PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages.vendorSaved;
+    assert.ok(vendorSaved !== null);
+    await assert.rejects(
+      () =>
+        runScenario(
+          { onClick: { tc_tpVendors_lblVendorsMsg: 'Error: duplicate directory code' } },
+          vendorSaved,
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudTransportError &&
+        err.details?.reason === 'unexpected_postback_message' &&
+        err.details?.selector === vendorSaved.selector,
+    );
+
+    // Right text in the wrong label fails with missing_postback_message.
+    await assert.rejects(
+      () =>
+        runScenario(
+          { onClick: { lblMsg: 'System Information Saved' } },
+          { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudTransportError && err.details?.reason === 'missing_postback_message',
+    );
+
+    // Target success plus a new error in another label fails with unexpected_postback_message.
+    await assert.rejects(
+      () =>
+        runScenario(
+          {
+            onClick: {
+              lblSysInfoMsg: 'System Information Saved',
+              lblMsg: 'Error: busy',
+            },
+          },
+          { selector: '#lblSysInfoMsg', text: 'System Information Saved' },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudTransportError &&
+        err.details?.reason === 'unexpected_postback_message' &&
+        err.details?.selector === '#lblMsg',
+    );
+
+    // New text in a page-specific label under an empty contract fails closed.
+    await assert.rejects(
+      () =>
+        runScenario(
+          { onClick: { lblSysInfoMsg: 'Unexpected notice' } },
+          { selector: '#lblSysInfoMsg', text: '' },
+        ),
+      (err: unknown) =>
+        err instanceof DkCloudTransportError &&
+        err.details?.reason === 'unexpected_postback_message' &&
+        err.details?.selector === '#lblSysInfoMsg',
+    );
+
+    // Unchanged old 'Vendor Saved' during card delete passes and is not cleared.
+    const vendorAfter = await runScenario(
+      { initial: { tc_tpVendors_lblVendorsMsg: 'Vendor Saved' } },
+      { selector: '#tc_tpVendors_lblVendorsMsg', text: '' },
+    );
+    assert.equal(vendorAfter['#tc_tpVendors_lblVendorsMsg'], 'Vendor Saved');
+
+    // Hold Open <br> normalization collapses literal newlines to a space and adds none at <br>.
+    await runScenario(
+      {
+        onClickHtml: {
+          lblHoldOpenMsg:
+            "Hold\nOpen Information Saved to Cloud Database.<br>Use the 'Snd Data' button above to send to Entry System.",
+        },
+      },
+      {
+        selector: '#lblHoldOpenMsg',
+        text: "Hold Open Information Saved to Cloud Database.Use the 'Snd Data' button above to send to Entry System.",
+      },
+    );
+
+    // deferMessageCheck callers clear nothing before click.
+    const deferredAfter = await runScenario(
+      { initial: { lblMsg: 'Keep this receipt' } },
+      undefined,
+      true,
+    );
+    assert.equal(deferredAfter['#lblMsg'], 'Keep this receipt');
   });
 });

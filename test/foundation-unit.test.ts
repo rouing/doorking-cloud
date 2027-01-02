@@ -756,7 +756,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
       {
         action: 'save resident',
         startTimeoutMs: 5_000,
-        expectedSuccessMessage: '',
+        expectedSuccessMessage: { selector: '#lblMsg', text: '' },
         finalCheck: NO_FIELD_FINAL_CHECK,
         answerTimeoutMs: 5_000,
         deadlineAt: Date.now() + 5000,
@@ -802,7 +802,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'disabled save',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             deadlineAt: Date.now() + 100,
@@ -838,7 +838,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'late trial save',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             get deadlineAt() {
@@ -911,7 +911,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'delete resident',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -946,7 +946,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'unexpected alert',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -982,7 +982,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'duplicate confirm',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -1020,7 +1020,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'grid commit',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -1064,7 +1064,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'server rejected commit',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -1099,7 +1099,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'missing confirm delete',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             confirmText: 'Delete resident?',
@@ -1132,7 +1132,7 @@ describe('W-1, W-13, W-16, W-28: dispatchWrite and readOnclickConfirmText', () =
           {
             action: 'click timeout',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {
@@ -1386,7 +1386,7 @@ describe('Y-4: postback in progress refusal', () => {
           {
             action: 'blocked write',
             startTimeoutMs: 5_000,
-            expectedSuccessMessage: '',
+            expectedSuccessMessage: { selector: '#lblMsg', text: '' },
             finalCheck: NO_FIELD_FINAL_CHECK,
             answerTimeoutMs: 5_000,
             onDispatch: () => {

@@ -1277,6 +1277,13 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       const ownerId = window.__selectedOwnerId[tab] || (tab === 'resident' ? 'r1' : 'v1');
       const device = document.getElementById(m.devId).value;
       const notes = document.getElementById(m.noteId).value;
+      const setSavedMsg = () => {
+        const msgEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_lblResidentsMsg' : 'tc_tpVendors_lblVendorsMsg');
+        if (msgEl) {
+          msgEl.style.color = 'rgb(255, 0, 0)';
+          msgEl.textContent = tab === 'resident' ? 'Resident Saved' : 'Vendor Saved';
+        }
+      };
       const selectedId = window.__selectedDeviceId[tab];
       if (selectedId) {
         const selected = m.deviceList.find((item) => item.DeviceID === selectedId && item[m.ownerKey] === ownerId);
@@ -1286,6 +1293,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
           syncOwnerCards(tab, ownerId);
           syncDirectoryToServer();
           window.__renderDeviceGrid(tab, ownerId);
+          setSavedMsg();
           return;
         }
       }
@@ -1295,6 +1303,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
         syncOwnerCards(tab, ownerId);
         syncDirectoryToServer();
         window.__renderDeviceGrid(tab, ownerId);
+        setSavedMsg();
         return;
       }
       const rowId = tab + '_d' + (++window.__deviceSeq);
@@ -1304,11 +1313,7 @@ function renderMainPage(state: MockPortalState, synced?: SessionDirectorySnapsho
       syncOwnerCards(tab, ownerId);
       syncDirectoryToServer();
       window.__renderDeviceGrid(tab, ownerId);
-      const msgEl = document.getElementById(tab === 'resident' ? 'tc_tpResidents_lblResidentsMsg' : 'tc_tpVendors_lblVendorsMsg');
-      if (msgEl) {
-        msgEl.style.color = 'rgb(255, 0, 0)';
-        msgEl.textContent = tab === 'resident' ? 'Resident Saved' : 'Vendor Saved';
-      }
+      setSavedMsg();
     };
     window.__delDevice = (tab) => {
       const m = tabMeta(tab);
@@ -2062,6 +2067,7 @@ function renderPopup(
       body: `<!DOCTYPE html><html><head>${commonRuntimeScript()}</head><body>
         ${trackerHtml}
         <div id="relayRows"></div>
+        <span id="lblMsg"></span>
         <button id="btnSave" type="button" onclick="window.__saveRelays()">Save</button>
         <script>
           const __relayData = ${JSON.stringify(
@@ -2123,27 +2129,19 @@ function renderPopup(
             return p;
           }
           window.__toggleTracker = async () => {
-            const p = collectRelays();
             const t1El = document.getElementById('chkAddlRelaysTracker_1');
             const t2El = document.getElementById('chkAddlRelaysTracker_2');
-            const nextT1 = Boolean(t1El && t1El.checked);
-            const nextT2 = Boolean(t2El && t2El.checked);
-            if (!__t1 && nextT1) {
-              if (__relayData[1]) __relayData[1].time = '00';
-              p.set('r_1_time', '00');
-            }
-            if (!__t2 && nextT2) {
-              if (__relayData[2]) __relayData[2].time = '00';
-              p.set('r_2_time', '00');
-            }
-            __t1 = nextT1;
-            __t2 = nextT2;
+            __t1 = Boolean(t1El && t1El.checked);
+            __t2 = Boolean(t2El && t2El.checked);
             renderRelays();
-            await fetch('/__action?' + p);
             window.__fireEndRequest(null);
           };
           window.__saveRelays = async () => {
             await fetch('/__action?' + collectRelays());
+            const msgEl = document.getElementById('lblMsg');
+            if (msgEl) {
+              msgEl.textContent = 'Relays Saved';
+            }
             window.__fireEndRequest(null);
           };
           renderRelays();
@@ -2484,6 +2482,8 @@ export async function startMockPortal(): Promise<MockPortalServer> {
           : state.tracker2Enabled;
         const enablingT1 = !state.tracker1Enabled && nextT1;
         const enablingT2 = !state.tracker2Enabled && nextT2;
+        const disablingT1 = state.tracker1Enabled && !nextT1;
+        const disablingT2 = state.tracker2Enabled && !nextT2;
         state.tracker1Enabled = nextT1;
         state.tracker2Enabled = nextT2;
         for (let i = 0; i <= 18; i++) {
@@ -2509,6 +2509,28 @@ export async function startMockPortal(): Promise<MockPortalServer> {
         }
         if (enablingT2 && state.relays[2]) {
           state.relays[2].time = '00';
+        }
+        if (disablingT2) {
+          for (let i = 3; i <= 10; i++) {
+            const prev = state.relays[i] ?? {
+              header: String(i),
+              holdOpen: false,
+              description: `Relay ${i}`,
+              time: '',
+            };
+            state.relays[i] = { ...prev, description: `Relay ${i}` };
+          }
+        }
+        if (disablingT1) {
+          for (let i = 11; i <= 18; i++) {
+            const prev = state.relays[i] ?? {
+              header: String(i),
+              holdOpen: false,
+              description: `Relay ${i}`,
+              time: '',
+            };
+            state.relays[i] = { ...prev, description: `Relay ${i}` };
+          }
         }
       } else if (name === 'getTrackerState') {
         res.writeHead(200, { 'Content-Type': 'application/json' });

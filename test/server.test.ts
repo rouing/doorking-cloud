@@ -752,6 +752,33 @@ describe('sidecar auth and HTTP server', () => {
             singleLineInstructions: 'PRESS CALL',
           },
         },
+        // Mixing trackerEnabled with another defined SysInfo field is rejected.
+        {
+          stepId: 's-mixed-sysinfo-tracker',
+          kind: 'update_system_info',
+          data: {
+            trackerEnabled: true,
+            talkTime: '1:05',
+          },
+          expectedBefore: {
+            memory: '1',
+            talkTime: '1:00',
+            digitsInDirCode: '4',
+            antiPassBackEnabled: false,
+            serviceType: '1',
+            modelNumber: '1835',
+            areaCodes: '10',
+            areaCodesOptions: ['10'],
+            dialFirst: '',
+            relays: [],
+            transactionsEnabled: true,
+            interfaceWith: false,
+            trackerEnabled: false,
+            multipleSystems: false,
+            baudRate: '9600',
+            timeZone: '1',
+          },
+        },
       ];
 
       for (const badStep of badSteps) {

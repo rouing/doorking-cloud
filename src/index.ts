@@ -18,8 +18,11 @@ export {
   assertHolidayToggleContract,
   assertSendGridContract,
   assertSendSessionEventContract,
+  assertTrackerSwitchContract,
+  type AllowedTrackerSwitches,
   type DeleteConfirmTexts,
   type PortalContract,
+  type PostWriteMessageContract,
   type SendGridRowKey,
   type SendSessionEvents,
 } from './sdk/portal-contract.ts';

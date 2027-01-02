@@ -82,34 +82,54 @@ export interface SendSessionEvents {
 }
 
 /**
- * Known exact confirmation texts displayed by the portal message label after writes.
- * `null` means unproven; `''` means the live portal was proven to answer with an empty label.
+ * Exact post-write answer expectation for one portal trigger.
+ * - `null`: unproven (refuses before any write).
+ * - `text !== ''`: `selector` is cleared right before click and MUST match `text` afterward.
+ * - `text === ''`: nothing is cleared; any new text in any scanned label fails closed.
+ * Compared against `(el.textContent ?? '').replace(/\s+/g, ' ').trim()`.
+ */
+export interface PostWriteMessageContract {
+  selector: string;
+  text: string;
+}
+
+/** Per-board allowlist for `Relays.aspx` AutoPostBack Tracker checkboxes (click gives no text; `#btnSave` checks `relaysSaved`). */
+export interface AllowedTrackerSwitches {
+  tracker1: boolean;
+  tracker2: boolean;
+}
+
+/**
+ * Known exact confirmation labels and texts displayed by the portal after writes.
+ * `null` means unproven; `text: ''` means the live portal was proven to answer with no new text.
  */
 export interface AcceptedSuccessMessages {
-  residentSaved: string | null;
-  vendorSaved: string | null;
-  residentDeviceSaved: string | null;
-  vendorDeviceSaved: string | null;
-  residentDeviceDeleted: string | null;
-  vendorDeviceDeleted: string | null;
-  residentDeleted: string | null;
-  vendorDeleted: string | null;
-  residentSettingsSaved: string | null;
-  systemInfoSaved: string | null;
-  holdOpenSaved: string | null;
-  securityLevelSaved: string | null;
-  antiPassBackSaved: string | null;
-  scheduledTransfersSaved: string | null;
-  relaysSaved: string | null;
-  relayControlApplied: string | null;
-  deviceAssociationsSaved: string | null;
-  facilityCodesSaved: string | null;
-  holidayToggleSaved: string | null;
-  holidayScheduleSaved: string | null;
-  systemMessageSaved: string | null;
-  relayElevatorSaved: string | null;
-  elevatorReferencesSaved: string | null;
-  preferencesSaved: string | null;
+  residentSaved: PostWriteMessageContract | null;
+  vendorSaved: PostWriteMessageContract | null;
+  residentDeviceSaved: PostWriteMessageContract | null;
+  vendorDeviceSaved: PostWriteMessageContract | null;
+  residentDeviceDeleted: PostWriteMessageContract | null;
+  vendorDeviceDeleted: PostWriteMessageContract | null;
+  residentDeleted: PostWriteMessageContract | null;
+  vendorDeleted: PostWriteMessageContract | null;
+  residentSettingsSaved: PostWriteMessageContract | null;
+  systemInfoSaved: PostWriteMessageContract | null;
+  systemTrackerToggleSaved: PostWriteMessageContract | null;
+  systemSensitiveFieldsSaved: PostWriteMessageContract | null;
+  holdOpenSaved: PostWriteMessageContract | null;
+  securityLevelSaved: PostWriteMessageContract | null;
+  antiPassBackSaved: PostWriteMessageContract | null;
+  scheduledTransfersSaved: PostWriteMessageContract | null;
+  relaysSaved: PostWriteMessageContract | null;
+  relayControlApplied: PostWriteMessageContract | null;
+  deviceAssociationsSaved: PostWriteMessageContract | null;
+  facilityCodesSaved: PostWriteMessageContract | null;
+  holidayToggleSaved: PostWriteMessageContract | null;
+  holidayScheduleSaved: PostWriteMessageContract | null;
+  systemMessageSaved: PostWriteMessageContract | null;
+  relayElevatorSaved: PostWriteMessageContract | null;
+  elevatorReferencesSaved: PostWriteMessageContract | null;
+  preferencesSaved: PostWriteMessageContract | null;
 }
 
 /** Key identifying an action/screen post-write message contract entry. */
@@ -135,6 +155,8 @@ export interface PortalContract {
   deviceDeletes: DeviceDeleteContracts;
   /** Confirmation expectation for toggling `#chkHolidaysForSecurityLevels`. */
   holidayToggleConfirm: HolidayToggleContract | null;
+  /** Per-board allowlist for `Relays.aspx` Tracker expansion board switches. */
+  allowedTrackerSwitches: AllowedTrackerSwitches;
   /** Exact post-write success messages per screen/action (colour/class never decides). */
   acceptedSuccessMessages: AcceptedSuccessMessages;
 }
@@ -153,7 +175,9 @@ export interface PortalContract {
  *
  * Confirmed by live resident and vendor write tests (portal only, nothing sent):
  * - Resident save/card add answer `Resident Saved`; vendor save/card add answer `Vendor Saved`
- *   (rendered in the error colour; labels retain old text across subsequent actions).
+ *   (rendered in the error colour). The vendor label gets its old text back from the server with every
+ *   later postback, even when nothing is saved (verified 2027-01-01), so there the message is necessary
+ *   but no proof; the fresh list and form read after each step is.
  * - Resident card delete opens `tc_tpResidents_pnlResidentDeviceDeleteNonEnabled` (Yes/Cancel).
  * - Vendor card delete opens `tc_tpVendors_pnlVendorDeviceDelete` (Yes/No/Cancel); we always click
  *   `No` (`tc_tpVendors_btnVendorDeviceDeleteNo`) so deleted cards do not stay enabled.
@@ -208,17 +232,23 @@ export const PRODUCTION_PORTAL_CONTRACT: PortalContract = {
     enableConfirmPattern:
       /^Enabling Holidays for Security Levels will make\nTZ\d the Holiday schedule on All Security Levels\.\nAre you sure\?$/,
   },
+  allowedTrackerSwitches: {
+    tracker1: false,
+    tracker2: false,
+  },
   acceptedSuccessMessages: {
-    residentSaved: 'Resident Saved',
-    vendorSaved: 'Vendor Saved',
-    residentDeviceSaved: 'Resident Saved',
-    vendorDeviceSaved: 'Vendor Saved',
-    residentDeviceDeleted: '',
-    vendorDeviceDeleted: '',
-    residentDeleted: '',
-    vendorDeleted: '',
+    residentSaved: { selector: '#tc_tpResidents_lblResidentsMsg', text: 'Resident Saved' },
+    vendorSaved: { selector: '#tc_tpVendors_lblVendorsMsg', text: 'Vendor Saved' },
+    residentDeviceSaved: { selector: '#tc_tpResidents_lblResidentsMsg', text: 'Resident Saved' },
+    vendorDeviceSaved: { selector: '#tc_tpVendors_lblVendorsMsg', text: 'Vendor Saved' },
+    residentDeviceDeleted: { selector: '#tc_tpResidents_lblResidentsMsg', text: '' },
+    vendorDeviceDeleted: { selector: '#tc_tpVendors_lblVendorsMsg', text: '' },
+    residentDeleted: { selector: '#tc_tpResidents_lblResidentsMsg', text: '' },
+    vendorDeleted: { selector: '#tc_tpVendors_lblVendorsMsg', text: '' },
     residentSettingsSaved: null,
     systemInfoSaved: null,
+    systemTrackerToggleSaved: null,
+    systemSensitiveFieldsSaved: null,
     holdOpenSaved: null,
     securityLevelSaved: null,
     antiPassBackSaved: null,
@@ -368,17 +398,30 @@ export function assertHolidayToggleContract(contract: PortalContract): HolidayTo
   return holidayToggleConfirm;
 }
 
+/** Verifies that switching `board` on `Relays.aspx` is allowed by `contract.allowedTrackerSwitches`. */
+export function assertTrackerSwitchContract(
+  contract: PortalContract,
+  board: 'tracker1' | 'tracker2',
+): void {
+  if (!contract.allowedTrackerSwitches[board]) {
+    throwUnverified([`allowedTrackerSwitches.${board}`]);
+  }
+}
+
 /**
- * Resolves the contracted post-write message label for `key`.
- * `''` means proven empty and allowed; `null` means unproven and refuses before any write.
+ * Resolves the contracted post-write message label and text for `key`.
+ * `text: ''` means proven empty and allowed; `null` (or blank `selector`) means unproven and refuses before any write.
  */
 export function assertSuccessMessageContract(
   contract: PortalContract,
   key: WriteAnswerKey,
-): string {
+): PostWriteMessageContract {
   const value = contract.acceptedSuccessMessages[key];
-  if (value === null) {
+  if (value === null || value.selector.trim() === '') {
     throwUnverified([`acceptedSuccessMessages.${key}`]);
   }
-  return value.trim();
+  return {
+    selector: value.selector.trim(),
+    text: value.text.replace(/\s+/g, ' ').trim(),
+  };
 }

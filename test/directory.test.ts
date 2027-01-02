@@ -182,6 +182,8 @@ function createFakeDirectoryEnv(opts?: {
       onclick: "if (confirm('Delete device?')) { return true; }",
     },
     tc_tpResidents_btnNonEnabledDeviceDelete_Yes: { type: 'button' },
+    tc_tpResidents_lblResidentsMsg: { type: 'span' },
+    tc_tpVendors_lblVendorsMsg: { type: 'span' },
     tc_tpResidents_btn_Resident_Save: { type: 'button' },
     tc_tpResidents_btn_Resident_Delete: {
       type: 'button',
@@ -463,6 +465,23 @@ function createFakeDirectoryEnv(opts?: {
   const makeLocator = (selector: string): Locator => {
     const runRealClick = (el: FakeInput | null): void => {
       clicks.push({ selector, trial: false });
+      if (
+        el?.id === 'tc_tpResidents_btn_Resident_Save' ||
+        el?.id === 'tc_tpResidents_btn_Resident_DeviceAdd'
+      ) {
+        const msg = elements.get('tc_tpResidents_lblResidentsMsg');
+        if (msg) {
+          msg.textContent = 'Resident Saved';
+        }
+      } else if (
+        el?.id === 'tc_tpVendors_btn_Vendor_Save' ||
+        el?.id === 'tc_tpVendors_btn_Vendor_DeviceAdd'
+      ) {
+        const msg = elements.get('tc_tpVendors_lblVendorsMsg');
+        if (msg) {
+          msg.textContent = 'Vendor Saved';
+        }
+      }
       opts?.onClick?.(selector, false, elements);
       fireEndRequest(el);
     };

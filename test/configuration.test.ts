@@ -236,6 +236,7 @@ function createFakeConfigEnv(opts?: {
     new FakeInput('hdnUpdateWarning', { value: 'n' }),
     new FakeInput('hdnEntrySystemID', { value: '10001' }),
     new FakeInput('tvw_SelectedNode', { value: 'tvw_3' }),
+    new FakeInput('lblMsg', { type: 'span' }),
     new FakeInput('btnSave', { type: 'button' }),
     new FakeInput('btn_SysInfo_Save', { type: 'button' }),
     new FakeInput('btn_HoldOpen_Save', { type: 'button' }),
@@ -572,6 +573,12 @@ function createFakeConfigEnv(opts?: {
           });
         }
       }
+      if (el.id === 'btnSave' && currentUrl.includes('/Relays.aspx')) {
+        const msg = elements.get('lblMsg');
+        if (msg instanceof FakeInput) {
+          msg.textContent = 'Relays Saved';
+        }
+      }
       fireEndRequest(el);
     };
     const loc = {
@@ -606,11 +613,13 @@ function createFakeConfigEnv(opts?: {
     return loc as unknown as Locator;
   };
 
+  let currentUrl = 'https://access.doorking.com/Popup.aspx';
   const fakePage = {
-    url: () => 'https://access.doorking.com/Popup.aspx',
+    url: () => currentUrl,
     isClosed: () => false,
     setDefaultTimeout: () => {},
-    goto: async () => {
+    goto: async (url: string) => {
+      currentUrl = url;
       if (opts?.gotoDelayMs) {
         const realNow = Date.now;
         const shifted = realNow() + opts.gotoDelayMs;
@@ -1444,7 +1453,7 @@ describe('configuration unit regressions (W-1, W-2, W-12, W-13, W-17, W-18)', ()
         ...PRODUCTION_PORTAL_CONTRACT,
         acceptedSuccessMessages: {
           ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
-          holidayScheduleSaved: '',
+          holidayScheduleSaved: { selector: '#lblMsg', text: '' },
         },
       },
     });
@@ -2905,5 +2914,128 @@ describe('configuration (D-03, D-14..D-19, getActiveSendSlots)', () => {
     } finally {
       await session.close();
     }
+  });
+
+  test('SysInfo single-key resolver gates sensitive fields and Tracker toggle separately', async () => {
+    const gatedContract: PortalContract = {
+      ...PRODUCTION_PORTAL_CONTRACT,
+      acceptedSuccessMessages: {
+        ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+        systemInfoSaved: { selector: '#lblMsg', text: '' },
+      },
+    };
+    const sensitivePatches = [
+      { areaCodes: '10' },
+      { antiPassBackEnabled: true },
+      { transactionsEnabled: false },
+      { interfaceWith: true },
+      { multipleSystems: true },
+      { serviceType: '1' },
+      { baudRate: '9600' },
+      { timeZone: '1' },
+      { talkTime: '1:05', areaCodes: '10' },
+    ];
+    for (const patch of sensitivePatches) {
+      const env = createFakeConfigEnv({ contract: gatedContract });
+      await assert.rejects(
+        () => updateSystemInfo(env.session, '10001', patch),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified' &&
+          Array.isArray(err.details?.missing) &&
+          err.details.missing.includes('acceptedSuccessMessages.systemSensitiveFieldsSaved'),
+      );
+      assert.equal(env.clicks.length, 0);
+    }
+
+    const mixedEnv = createFakeConfigEnv({ contract: gatedContract });
+    await assert.rejects(
+      () => updateSystemInfo(mixedEnv.session, '10001', { trackerEnabled: true, talkTime: '1:05' }),
+      DkCloudValidationError,
+    );
+    assert.equal(mixedEnv.clicks.length, 0);
+
+    const lockedTrackerEnv = createFakeConfigEnv({ contract: gatedContract });
+    await assert.rejects(
+      () => updateSystemInfo(lockedTrackerEnv.session, '10001', { trackerEnabled: true }),
+      (err: unknown) =>
+        err instanceof DkCloudIncompleteReadError &&
+        err.details?.reason === 'portal_contract_unverified' &&
+        Array.isArray(err.details?.missing) &&
+        err.details.missing.includes('acceptedSuccessMessages.systemTrackerToggleSaved'),
+    );
+    assert.equal(lockedTrackerEnv.clicks.length, 0);
+
+    // talkTime alone passes when systemInfoSaved is set.
+    const normalEnv = createFakeConfigEnv({ contract: gatedContract });
+    await updateSystemInfo(normalEnv.session, '10001', { talkTime: '1:05' });
+    assert.deepEqual(
+      normalEnv.clicks.filter((c) => !c.trial).map((c) => c.selector),
+      ['#btn_SysInfo_Save'],
+    );
+    const talkTimeEl = normalEnv.elements.get('txtSysInfoTalkTime');
+    assert.ok(talkTimeEl instanceof FakeInput);
+    assert.equal(talkTimeEl.value, '1:05');
+
+    // trackerEnabled with explicit undefined talkTime routes through systemTrackerToggleSaved even with systemInfoSaved closed.
+    const trackerOpenEnv = createFakeConfigEnv({
+      contract: {
+        ...PRODUCTION_PORTAL_CONTRACT,
+        acceptedSuccessMessages: {
+          ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+          systemInfoSaved: null,
+          systemTrackerToggleSaved: { selector: '#lblMsg', text: '' },
+        },
+      },
+    });
+    await updateSystemInfo(trackerOpenEnv.session, '10001', {
+      trackerEnabled: true,
+      talkTime: undefined,
+    });
+    assert.deepEqual(
+      trackerOpenEnv.clicks.filter((c) => !c.trial).map((c) => c.selector),
+      ['#btn_SysInfo_Save'],
+    );
+    const trackerEl = trackerOpenEnv.elements.get('chkSysInfoTracker');
+    assert.ok(trackerEl instanceof FakeInput);
+    assert.equal(trackerEl.checked, true);
+  });
+
+  test('updateRelays refuses locked Tracker switches before opening Relays.aspx', async () => {
+    let opened = false;
+    const lockedSession = {
+      contract: {
+        ...PRODUCTION_PORTAL_CONTRACT,
+        acceptedSuccessMessages: {
+          ...PRODUCTION_PORTAL_CONTRACT.acceptedSuccessMessages,
+          relaysSaved: { selector: '#lblMsg', text: 'Relays Saved' },
+        },
+      },
+      buildPopupUrl: async () => {
+        opened = true;
+        throw new Error('Relays.aspx must not be opened for a locked Tracker switch');
+      },
+    } as unknown as DoorKingSession;
+
+    for (const options of [
+      { tracker1Enabled: true },
+      { tracker1Enabled: false },
+      { tracker2Enabled: true },
+      { tracker2Enabled: false },
+    ]) {
+      const board =
+        'tracker1Enabled' in options
+          ? 'allowedTrackerSwitches.tracker1'
+          : 'allowedTrackerSwitches.tracker2';
+      await assert.rejects(
+        () => updateRelays(lockedSession, '10001', [], options),
+        (err: unknown) =>
+          err instanceof DkCloudIncompleteReadError &&
+          err.details?.reason === 'portal_contract_unverified' &&
+          Array.isArray(err.details?.missing) &&
+          err.details.missing.includes(board),
+      );
+    }
+    assert.equal(opened, false);
   });
 });

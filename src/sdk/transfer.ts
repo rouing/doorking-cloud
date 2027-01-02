@@ -22,6 +22,7 @@ import {
   getSecurityLevel,
   getSystemInfo,
   getSystemMessage,
+  resolveSystemInfoAnswerKey,
   updateAntiPassBack,
   updateElevatorReferences,
   updateFacilityCodes,
@@ -83,6 +84,7 @@ import {
   assertSendGridContract,
   assertSendSessionEventContract,
   assertSuccessMessageContract,
+  assertTrackerSwitchContract,
   type SendGridRowKey,
   type WriteAnswerKey,
 } from './portal-contract.ts';
@@ -2110,7 +2112,7 @@ export async function executeApplyPlan(
       case 'delete_device':
         return step.tab === 'resident' ? 'residentDeviceDeleted' : 'vendorDeviceDeleted';
       case 'update_system_info':
-        return 'systemInfoSaved';
+        return resolveSystemInfoAnswerKey(step.data);
       case 'update_relays':
         return 'relaysSaved';
       case 'update_hold_open':
@@ -2139,6 +2141,13 @@ export async function executeApplyPlan(
       assertDeleteConfirmContract(session.contract, 'vendor');
     } else if (step.kind === 'delete_device') {
       assertDeviceDeleteContract(session.contract, step.tab);
+    } else if (step.kind === 'update_relays') {
+      if (step.options?.tracker1Enabled !== undefined) {
+        assertTrackerSwitchContract(session.contract, 'tracker1');
+      }
+      if (step.options?.tracker2Enabled !== undefined) {
+        assertTrackerSwitchContract(session.contract, 'tracker2');
+      }
     } else if (
       step.kind === 'update_holidays' &&
       step.config.holidaysForSecurityLevels !== step.expectedBefore.holidaysForSecurityLevels
